@@ -34,6 +34,7 @@ import pandas as pd
 
 from ashare.config import CACHE_DIR, OUT_DIR, Config
 from ashare import build_cache
+from ashare import corporate as cp
 from ashare import datasource as ds
 from ashare import extdata as ed
 from ashare import factors as fc
@@ -311,6 +312,8 @@ def main() -> int:
     ap.add_argument("--start", default="")
     ap.add_argument("--horizon", type=int, default=None)
     ap.add_argument("--rebalance", type=int, default=None)
+    ap.add_argument("--no-actions", action="store_true",
+                    help="不读取公司行为记录（持仓跨除权会拒绝估值，仅用于离线排查）")
     args = ap.parse_args()
 
     cfg = Config()
@@ -320,7 +323,14 @@ def main() -> int:
         cfg.label_horizon = args.horizon
     if args.rebalance:
         cfg.rebalance_every = args.rebalance
-    build_pipeline(cfg, use_cache=not args.no_cache, top_n=args.top_n)
+    actions = None
+    if not args.no_actions:
+        actions = cp.load_actions()
+        if actions.empty:
+            log.warning("没有公司行为记录（%s），持仓跨除权会拒绝估值", cp.DIVIDEND_DIR)
+        else:
+            log.info("公司行为记录：%d 条，覆盖 %d 个代码", len(actions), actions["code"].nunique())
+    build_pipeline(cfg, use_cache=not args.no_cache, top_n=args.top_n, corporate_actions=actions)
     cfg.save(OUT_DIR / "config_used.json")
     return 0
 

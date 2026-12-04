@@ -16,8 +16,9 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from ashare import selection, universe
-from ashare.config import CACHE_DIR, OUT_DIR, RAW_DIR, Config
-from ashare.datasource import to_tencent
+from ashare.config import CACHE_DIR, OUT_DIR, Config
+from ashare.datasource import load_cached, to_tencent
+from ashare.next_day_direction import estimate_direction
 
 SHANGHAI = timezone(timedelta(hours=8))
 PINNED = ('sh600795', 'sh601963')  # 已登记的人工观察标的，不占筛选名额
@@ -31,16 +32,19 @@ def valid_session(bar):
     return np.isfinite(values).all() and (values > 0).all() and low <= min(op, cl) <= max(op, cl) <= high
 
 
-def read_bars(raw, code):
+def read_bars(code):
     if not CODE.fullmatch(code):
         raise ValueError(f'不是有效的行情代码：{code}')
-    path = raw / f'{code}.csv'
-    if not path.is_file():
-        return pd.DataFrame(columns=BAR_FIELDS, index=pd.DatetimeIndex([]), dtype=float)
-    frame = pd.read_csv(path, usecols=['date', *BAR_FIELDS, 'code'], parse_dates=['date'])
-    if not frame.code.eq(code).all() or frame.date.duplicated().any():
-        raise ValueError(f'{code} 行情文件代码不符或出现重复交易日')
-    return frame.drop(columns='code').set_index('date').sort_index().astype(float)
+    frame = load_cached(code)
+    if frame is None:
+        return pd.DataFrame(columns=[*BAR_FIELDS, 'amount', 'adj_factor'], index=pd.DatetimeIndex([]), dtype=float)
+    return frame.set_index('date')
+
+
+class WatchStop(ValueError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
 
 
 def select_day(benchmark, date, mode, now):
@@ -48,11 +52,23 @@ def select_day(benchmark, date, mode, now):
     closed = benchmark.loc[:today]
     if now.astimezone(SHANGHAI).hour < 15:
         closed = closed.loc[closed.index < today]
+    requested = pd.Timestamp(date) if date else today if mode not in ('review', 'baseline') else None
+    if requested is not None:
+        if requested > today or requested == today and now.astimezone(SHANGHAI).hour < 15 and requested.weekday() < 5:
+            raise WatchStop('not_closed', '目标日期无已收盘行情')
+        if requested.weekday() >= 5:
+            raise WatchStop('non_trading_day', '周末无已收盘行情')
     if closed.empty:
         raise ValueError('没有已收盘的指数行情')
     latest = closed.index[-1]
-    day = (today if mode == 'record' else latest) if date is None else pd.Timestamp(date)
+    day = requested if requested is not None else latest
     if day not in closed.index:
+        evidence = OUT_DIR / 'simple_controls_20261121/inputs/evidence/baostock_calendar.csv'
+        if evidence.is_file():
+            flags = pd.read_csv(evidence, dtype=str)
+            target_flags = flags.loc[flags['calendar_date'] == day.date().isoformat(), 'is_trading_day']
+            if target_flags.tolist() == ['0']:
+                raise WatchStop('non_trading_day', '交易日历确认休市')
         raise ValueError(f'{day.date()} 无已收盘的指数日线，最新为 {latest.date()}；不沿用旧行情发新报告')
     if mode == 'record' and day != today:
         raise ValueError('正式观察只能登记上海当日的收盘行情；历史请预览')
@@ -78,7 +94,7 @@ def pick_scores(predictions, calendar, ttl):
         raise ValueError('评分日期不在指数交易日历，无法确认评分时效')
     age = len(calendar) - 1 - calendar.get_loc(score_date)
     if age >= ttl:
-        raise ValueError(f'最近评分为 {score_date.date()}、已过去 {age} 个交易日；达到 {ttl} 日更新间隔，暂停筛选')
+        raise WatchStop('stale_score', f'最近评分为 {score_date.date()}、已过去 {age} 个交易日；达到 {ttl} 日更新间隔，暂停筛选')
     row = available.loc[available.date == score_date, ['code', 'score']]
     if (row.code.duplicated().any() or not row.code.str.fullmatch(CODE, na=False).all()
             or not np.isfinite(row.score).all()):
@@ -108,11 +124,14 @@ def make_snapshot(day, pred, names, bench, load, cfg, pinned=None):
     volume = pd.DataFrame({code: df.volume for code, df in frames.items()}, index=b.index)
     close = close.where(np.isfinite(close) & (close > 0))
     volume = volume.where(np.isfinite(volume) & (volume >= 0))
-    mask = universe.build_mask({'close': close, 'volume': volume, 'amount': close * volume * 100},
+    amount = pd.DataFrame({c: f.amount for c, f in frames.items()})
+    factors = pd.DataFrame({c: f.adj_factor for c, f in frames.items()})
+    continuous = close * factors.div(factors.iloc[-1])
+    mask = universe.build_mask({'close': close, 'volume': volume, 'amount': amount},
                                names, cfg, universe_codes=list(names)).iloc[-1]
     rows, unknown = {}, []
     for code in codes:
-        window = close[code].tail(21)
+        window = continuous[code].tail(21)
         row = {'code': code, 'name': names.get(code, code), 'rank': ranked.get(code), 'state': 'unknown'}
         rows[code] = row
         if window.isna().any() or not valid_session(frames[code].loc[day]):
@@ -128,9 +147,11 @@ def make_snapshot(day, pred, names, bench, load, cfg, pinned=None):
                    state=('ineligible' if not mask[code] else 'strong' if strong else 'unconfirmed'))
     if pool and len(unknown) == len(pool):
         raise ValueError('候选池行情均缺失或不完整；不能将断更登记为空名单')
+    if unknown and not any(rows[c]['state'] == 'strong' for c in pool):
+        raise ValueError('部分候选行情不足，无法确认空名单')
     gate = selection.market_regime_hysteresis(b, cfg.regime_ma, cfg.regime_enter, cfg.regime_exit)
     score_bytes = scores.to_csv(index=False, lineterminator='\n', float_format='%.17g').encode()
-    return {'rule_version': 1, 'score_sha256': hashlib.sha256(score_bytes).hexdigest(),
+    return {'rule_version': 2, 'score_sha256': hashlib.sha256(score_bytes).hexdigest(),
             'date': day.date().isoformat(), 'score_date': score_date.date().isoformat(),
             'score_age': int(age), 'ranked_count': len(scores), 'screened_count': len(pool),
             'gate': bool(gate.iloc[-1]), 'index_close': float(b.iloc[-1]),
@@ -151,7 +172,19 @@ def validate_score_continuity(earlier, snapshot):
         raise ValueError('已使用的同日评分截面被改写，不能当作原评分继续发布')
 
 
-def render(snapshot, diff, previous):
+def direction_text(stats):
+    """把同一份结构化结果显示给直接运行收盘观察的用户。"""
+    if stats['up_rate'] is None:
+        return f"次日收盘方向暂缺估计（同条件 {stats['sample_count']} 次）。{stats['note']}"
+    text = (f"次日收盘上涨：历史同条件 {stats['up_count']}/{stats['sample_count']}"
+            f"（{stats['up_rate']:.1%}），该股历史基线 {stats['baseline_rate']:.1%}。")
+    if stats['brier'] is not None:
+        text += (f"样本外 {stats['oos_count']} 日，预测误差 {stats['brier']:.3f}，"
+                 f"基线 {stats['baseline_brier']:.3f}（越低越好）。")
+    return text + stats['note']
+
+
+def render(snapshot, diff, previous, direction=None):
     ranked = snapshot['ranked_count']
     reuse = '当日评分' if not snapshot['score_age'] else '沿用旧评分，不是今日新预测'
     gate = '开（不是买入指令）' if snapshot['gate'] else '关，仅观察、不新建仓'
@@ -168,6 +201,8 @@ def render(snapshot, diff, previous):
         tag = next((v for k, v in labels.items() if row['code'] in diff[k]), '观察')
         print(f"  [{tag}] {row['code']} {row['name']}，第 {row['rank']} 名，收 {row['close']:.2f}，"
               f"MA20 {row['ma20']:.2f}，5日 {row['r5']:+.2%}，20日 {row['r20']:+.2%}")
+        if direction is not None:
+            print('    ' + direction_text(direction[row['code']]))
     if not snapshot['matches']:
         print('没有已确认的趋势候选，不凑数。')
     if diff['lost']:
@@ -177,7 +212,7 @@ def render(snapshot, diff, previous):
         print('原观察卡（不占筛选名额）：' + '；'.join(f"{r['name']}：{states[r['state']]}" for r in snapshot['pinned']))
 
 
-def main():
+def main(argv=None, now=None):
     from ashare import watch_journal as journal
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--date', help='观察截至 YYYY-MM-DD；默认最新已收盘日，record 模式默认上海当天')
@@ -187,51 +222,71 @@ def main():
     for opt, meaning in [('baseline', '在空库登记最新缓存，明确标作基线'), ('record', '仅登记上海当天收盘后观察'),
                          ('review', '仅读取已登记事件并按截至日复核，不回填历史')]:
         group.add_argument(f'--{opt}', action='store_const', const=opt, dest='mode', help=meaning)
-    args = parser.parse_args()
-    cfg = Config.load(OUT_DIR/'config_used.json')
-    load = lru_cache(maxsize=512)(lambda code: read_bars(RAW_DIR, code))
-    bench = load(cfg.benchmark)
-    now = datetime.now(SHANGHAI)
-    day = select_day(bench, args.date, args.mode, now)
-    verify_calendar(bench, load('sh000905'), day)
-    history = [s for s in journal.load_history(args.db) if s['date'] <= day.date().isoformat()]
-    if args.mode == 'review':
-        def open_at(code, when):
-            bar = load(code)
-            if when not in bar.index or not bar.at[when, 'volume'] > 0:
-                return float('nan')
-            return float(bar.at[when, 'open'])
-        events = journal.review_events(history, bench.loc[:day].index, open_at, cfg.benchmark, horizon=cfg.label_horizon)
+    args = parser.parse_args(argv)
+    now = (now or datetime.now(SHANGHAI)).astimezone(SHANGHAI)
+    target = args.date or now.date().isoformat()
+    state = dict(target_date=target, market_date=None, score_date=None, gate=None)
+    try:
+        cutoff = min(pd.Timestamp(target), pd.Timestamp(now.date()) - pd.Timedelta(days=int(now.hour < 15)))
+        cfg = Config.load(OUT_DIR/'config_used.json')
+        load = lru_cache(maxsize=512)(read_bars)
+        bench = load(cfg.benchmark)
+        closed = bench.loc[:cutoff]
+        if not closed.empty:
+            state["market_date"] = closed.index[-1].date().isoformat()
+        day = select_day(bench, args.date, args.mode, now)
+        verify_calendar(bench, load('sh000905'), day)
+        history = [s for s in journal.load_history(args.db) if s['date'] <= day.date().isoformat()]
+        if args.mode == 'review':
+            def open_at(code, when):
+                bar = load(code)
+                if when not in bar.index or not bar.at[when, 'volume'] > 0:
+                    return float('nan')
+                return float(bar.at[when, 'open'] * bar.at[when, 'adj_factor'])
+            events = journal.review_events(history, bench.loc[:day].index, open_at, cfg.benchmark, horizon=cfg.label_horizon)
+            if args.json:
+                print(json.dumps(events, ensure_ascii=False, allow_nan=False, indent=2))
+            else:
+                print(f'截至 {day.date()}，观察事件 {len(events)}：' + '；'.join(
+                    f'{name} {sum(e["status"] == k for e in events)}' for k, name in
+                    [('pending', '未到期'), ('complete', '已复核'), ('missing', '端点缺行情')]))
+                print('用 --review --json 查看每笔股价涨跌、指数涨跌、差额及观察性质；不代表扣费组合收益。')
+            return 0
+        preds = pd.read_csv(OUT_DIR/'preds.csv', parse_dates=['date'], usecols=['date', 'code', 'score'])
+        master = pd.read_csv(CACHE_DIR/'master_list.csv', dtype={'code': str}).dropna(subset=['name'])
+        names = {to_tencent(r.code): r.name for r in master.itertuples() if r.kind == 'stock'}
+        available = preds.loc[preds.date <= day, 'date']
+        if not available.empty:
+            state['score_date'] = available.max().date().isoformat()
+        snap = make_snapshot(day, preds, names, bench, load, cfg)
+        # 当日已有登记时仍与上一笔更早的观察比较，不把自己当作「持续」。
+        earlier = [s for s in history if s['date'] < snap['date']]
+        validate_score_continuity(earlier, snap)
+        earlier = [s for s in earlier if s.get('rule_version', 1) == snap['rule_version']]
+        diff = journal.changes(earlier, snap)
+        direction = {r['code']: estimate_direction(load(r['code']), bench, day, cfg)
+                     for r in snap['matches']}
+        result = 'preview'
+        if args.mode in ('baseline', 'record'):
+            result = journal.save_snapshot(args.db, snap, baseline=args.mode == 'baseline', now=now)
+        previous = earlier[-1]['date'] if earlier else None
         if args.json:
-            print(json.dumps(events, ensure_ascii=False, allow_nan=False, indent=2))
+            print(json.dumps({**state, 'direction': direction, 'target_date': snap['date'], 'gate': snap['gate'],
+                              'watch_status': 'strategy_closed' if not snap['gate'] else 'candidates' if snap['matches'] else 'no_candidates',
+                              'mode': args.mode or 'preview', 'result': result, 'previous': previous,
+                              'snapshot': snap, 'changes': diff}, ensure_ascii=False, allow_nan=False, indent=2))
         else:
-            print(f'截至 {day.date()}，观察事件 {len(events)}：' + '；'.join(
-                f'{name} {sum(e["status"] == k for e in events)}' for k, name in
-                [('pending', '未到期'), ('complete', '已复核'), ('missing', '端点缺行情')]))
-            print('用 --review --json 查看每笔股价涨跌、指数涨跌、差额及观察性质；不代表扣费组合收益。')
-        return
-    preds = pd.read_csv(OUT_DIR/'preds.csv', parse_dates=['date'], usecols=['date', 'code', 'score'])
-    master = pd.read_csv(CACHE_DIR/'master_list.csv', dtype={'code': str}).dropna(subset=['name'])
-    names = {to_tencent(r.code): r.name for r in master.itertuples() if r.kind == 'stock'}
-    snap = make_snapshot(day, preds, names, bench, load, cfg)
-    # 当日已有登记时仍与上一笔更早的观察比较，不把自己当作「持续」。
-    earlier = [s for s in history if s['date'] < snap['date']]
-    validate_score_continuity(earlier, snap)
-    diff = journal.changes(earlier, snap)
-    result = 'preview'
-    if args.mode in ('baseline', 'record'):
-        result = journal.save_snapshot(args.db, snap, baseline=args.mode == 'baseline', now=now)
-    previous = earlier[-1]['date'] if earlier else None
-    if args.json:
-        print(json.dumps({'mode': args.mode or 'preview', 'result': result, 'previous': previous,
-                          'snapshot': snap, 'changes': diff}, ensure_ascii=False, allow_nan=False, indent=2))
-    else:
-        print(f'模式：{args.mode or "preview（只读预览）"}；{result}')
-        render(snap, diff, previous)
+            print(f'模式：{args.mode or "preview（只读预览）"}；{result}')
+            render(snap, diff, previous, direction)
+        return 0
+    except (ValueError, OSError) as exc:
+        status = getattr(exc, 'status', 'missing_data')
+        if args.json:
+            print(json.dumps({**state, 'watch_status': status, 'detail': str(exc)}, ensure_ascii=False))
+        else:
+            print(f'未生成报告：{exc}', file=sys.stderr)
+        return 2 if status in ('non_trading_day', 'not_closed') else 1
 
 
 if __name__ == '__main__':
-    try:
-        main()
-    except (ValueError, OSError) as exc:
-        sys.exit(f'未生成报告：{exc}')
+    raise SystemExit(main())

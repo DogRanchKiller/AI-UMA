@@ -50,6 +50,9 @@ _UA = {
 _BS_LOCK = Lock()
 _RAW_VERSION = "baostock_raw_v1"
 _BS_BAR_FIELDS = ("date", "code", "open", "high", "low", "close", "volume", "amount", "adjustflag")
+# 已知的上游单行缺陷：(证券, 日期) 上有成交量却返回 0 成交额这类矛盾，属于数据源问题。
+# 只放行明确登记过的行，其余仍整条拒绝；每次放行都写 warning，绝不静默修补。
+KNOWN_DEFECTS = CACHE_DIR / "known_source_defects.csv"
 
 
 @contextmanager
@@ -57,7 +60,9 @@ def _bs_session():
     # SDK 的 socket 和 user_id 都在模块全局；锁覆盖登录、所有分页、登出。
     import baostock as bs
 
-    with _BS_LOCK:
+    from .fetch_sources import sdk_transport
+
+    with _BS_LOCK, sdk_transport():
         if bs.login().error_code != "0":
             raise RuntimeError("BaoStock 登录失败")
         try:
@@ -127,9 +132,22 @@ def _roster_on(bs, day: date) -> tuple[frozenset[str], dict[str, str]]:
     return frozenset(to_tencent(code) for code, state, _ in rows if state == "0"), stocks
 
 
+def _roster_with_retry(bs, day: date, attempts: int = 3) -> tuple[frozenset[str], dict[str, str]]:
+    """目标日名册偶发失败；重试几次再判不可用，避免把暂停误成「停牌未证实」。"""
+    last: Exception | None = None
+    for i in range(attempts):
+        try:
+            return _roster_on(bs, day)
+        except Exception as exc:  # 网络或供应方短时不可用
+            last = exc
+            if i + 1 < attempts:
+                time.sleep(0.5 * (i + 1))
+    raise last if last else RuntimeError("名册查询失败")
+
+
 def _historical_halts(day: date) -> frozenset[str]:
     with _bs_session() as bs:
-        return _roster_on(bs, day)[0]
+        return _roster_with_retry(bs, day)[0]
 
 
 @dataclass
@@ -152,6 +170,11 @@ class MarketCalendar:
     def target(self) -> date:
         return self.sessions[-1].date()
 
+    def known_halt_days(self, code: str) -> set[date]:
+        """只读本批已取得的确证记录，不发起历史补查。"""
+        with self._lock:
+            return {day for day, halted in self.halted.items() if code in halted}
+
     def is_halted(self, code: str, day: date) -> bool:
         # BaoStock 的会话是进程共享的；同一历史日的状态不能在行情线程间重复登录查询。
         with self._lock:
@@ -164,7 +187,7 @@ class MarketCalendar:
             return code in self.halted[day]
 
 
-def resolve_market_calendar(cfg: Config, *, now: datetime | None = None) -> MarketCalendar:
+def calendar_bounds(cfg: Config, *, now: datetime | None = None) -> tuple[date, date]:
     """上海15:00（含）后可选当天，否则只考虑前一自然日及以前；缺日历即失败。"""
     clock = now if now is not None else datetime.now(SHANGHAI)
     clock = clock.astimezone(SHANGHAI) if clock.tzinfo is not None else clock.replace(tzinfo=SHANGHAI)
@@ -172,6 +195,11 @@ def resolve_market_calendar(cfg: Config, *, now: datetime | None = None) -> Mark
     if cfg.end_date:
         end = min(end, date.fromisoformat(cfg.end_date))
     start = min(date.fromisoformat(cfg.start_date), end - timedelta(days=31))
+    return start, end
+
+
+def resolve_market_calendar(cfg: Config, *, now: datetime | None = None) -> MarketCalendar:
+    start, end = calendar_bounds(cfg, now=now)
     with _bs_session() as bs:
         rows = _bs_rows(bs.query_trade_dates(start_date=start.isoformat(), end_date=end.isoformat()),
                         ("calendar_date", "is_trading_day"))
@@ -184,7 +212,7 @@ def resolve_market_calendar(cfg: Config, *, now: datetime | None = None) -> Mark
         if cal.target < date.fromisoformat(cfg.start_date):
             raise ValueError("请求起点晚于最近已收盘交易日")
         try:
-            cal.halted[cal.target], cal.stocks = _roster_on(bs, cal.target)
+            cal.halted[cal.target], cal.stocks = _roster_with_retry(bs, cal.target)
         except Exception as exc:
             log.warning("当日停牌状态不可用，缺行不能认定停牌：%s", exc)
             cal.halted[cal.target] = frozenset()
@@ -266,6 +294,48 @@ def industry_map(cfg: Config, force: bool = False) -> dict[str, str]:
 # --------------------------------------------------------------------------- #
 # 单只 K 线（不复权，成交额元、成交量手）
 # --------------------------------------------------------------------------- #
+_BLANK_TOKENS = frozenset({"", "nan", "none", "null"})
+
+
+def _is_blank(value) -> bool:
+    return str(value).strip().lower() in _BLANK_TOKENS
+
+
+def _normalize_halt_rows(df: pd.DataFrame, code: str) -> pd.DataFrame:
+    """把 BaoStock 的停牌行归零，其余缺量仍按数据缺失报错。
+
+    停牌当日 BaoStock 把 volume/amount 写成空字符串，并把 OHLC 四个价重复成同一个值；
+    pandas 的 ``pd.to_numeric`` 会把空串静默转成 NaN（不抛错），若不归零就会在
+    ``_validate_bars`` 里被判成"日线数值无效"，把正常的停牌表示误报为脏数据。
+
+    判据是"两列同时为空且四个价彼此相等"（当日无价格区间），不拿前收做比较：
+    长停牌期间供应方会在停牌中改掉这个重复价（实测 sh600027 2024-07-19..08-01 停牌，
+    07-25 起四个价由 6.08 变成 5.93），要求等于前收会把正常停牌判成脏数据；
+    而增量抓取的窗口若正好从停牌日开始，也取不到前一行。
+    缺量但四个价不相等（说明当天真的成交过，只是量没给）、或两列只有一侧为空，
+    都按来源数据损坏报错，不静默补零——把真缺口洗成零成交比直接失败更危险。
+    """
+    vol_blank = df["volume"].map(_is_blank)
+    amt_blank = df["amount"].map(_is_blank)
+    if (vol_blank != amt_blank).any():
+        raise ValueError(f"{code} 成交量为空但成交额有值（或相反），停牌形态不成立")
+    if not vol_blank.any():
+        return df
+    price = df[[*_PRICE_COLS]].apply(pd.to_numeric, errors="coerce")
+    flat = price.eq(price.iloc[:, [0]].to_numpy()).all(axis=1)
+    moved = vol_blank & ~flat
+    if moved.any():
+        days = "、".join(str(d) for d in df.loc[moved, "date"].head(3))
+        raise ValueError(f"{code} 有 {int(moved.sum())} 行无成交量但四个价不相等（如 {days}），"
+                         f"不能按停牌处理")
+    out = df.copy()
+    # 写字符串 "0" 而不是数字 0：pandas 3.0 会把这两列推断成不可变 str dtype，
+    # 直接赋整数会抛 TypeError；写成 "0" 后下游 pd.to_numeric(errors="raise") 仍然严格。
+    out.loc[vol_blank, "volume"] = "0"
+    out.loc[vol_blank, "amount"] = "0"
+    return out
+
+
 def fetch_kline(code: str, cfg: Config, *, start: date | None = None,
                 end: date | None = None) -> pd.DataFrame:
     """不复权 OHLC 搭配截至报价日已生效的累计后复权乘数；不回填未来事件。"""
@@ -277,9 +347,14 @@ def fetch_kline(code: str, cfg: Config, *, start: date | None = None,
     end = end or resolve_market_calendar(cfg).target
     is_index = tcode in {*REFERENCE_INDICES, to_tencent(cfg.benchmark)}
     with _bs_session() as bs:
-        rs = bs.query_history_k_data_plus(bs_code, ",".join(_BS_BAR_FIELDS), start_date=start.isoformat(),
+        # tradestatus 与行情同一次请求取回：0=停牌。它只用于本次校验，
+        # 不进缓存列（见下），避免改缓存 schema；有它就不必再按日回查全市场停牌表。
+        fields = (*_BS_BAR_FIELDS, "tradestatus")
+        rs = bs.query_history_k_data_plus(bs_code, ",".join(fields), start_date=start.isoformat(),
                                           end_date=end.isoformat(), frequency="d", adjustflag="3")
-        rows = _bs_rows(rs, _BS_BAR_FIELDS)
+        raw_rows = _bs_rows(rs, fields)
+        halt_dates = frozenset(row[0] for row in raw_rows if row[-1] == "0")
+        rows = [row[:-1] for row in raw_rows]
         events = []
         if rows and not is_index:
             # 从沪深开市之前起查，增量/短窗口也必须继承此前累计因子，而非重新锚为1。
@@ -291,6 +366,7 @@ def fetch_kline(code: str, cfg: Config, *, start: date | None = None,
         raise ValueError(f"{tcode} 未返回不复权日线")
     if not df.code.eq(bs_code).all() or any(c != bs_code for c, _, _ in events):
         raise ValueError(f"{tcode} 行情或复权因子证券代码不匹配")
+    df = _normalize_halt_rows(df, tcode)
     df["code"] = tcode
     df["volume"] = pd.to_numeric(df.volume, errors="raise") / 100.0
     df["date"] = pd.to_datetime(df.date, errors="raise")
@@ -304,7 +380,10 @@ def fetch_kline(code: str, cfg: Config, *, start: date | None = None,
         df["adj_factor"] = factor.reindex(df.date, method="ffill").fillna(1.0).to_numpy()
     frame = _dated_bars(df, tcode, start=start, end=end)
     _validate_bars(frame, is_index)
-    return frame.reset_index()
+    out = frame.reset_index()
+    # 把本次请求自带的停牌标记交给调用方：省掉逐日回查全市场停牌表（曾占抓取总时长的九成）。
+    out.attrs["halt_dates"] = frozenset(d for d in halt_dates if start.isoformat() <= d <= end.isoformat())
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -409,31 +488,79 @@ def _dated_bars(frame, code, *, start=None, end=None):
     return frame.sort_index()
 
 
+_DEFECT_CACHE: dict[float, frozenset[tuple[str, str, str]]] = {}
+
+
+def known_defects() -> frozenset[tuple[str, str, str]]:
+    """读登记过的上游单行缺陷 (证券, 日期, 字段)；文件不存在就不放行任何行。"""
+    if not KNOWN_DEFECTS.exists():
+        return frozenset()
+    try:
+        mtime = KNOWN_DEFECTS.stat().st_mtime
+        if mtime in _DEFECT_CACHE:
+            return _DEFECT_CACHE[mtime]
+        frame = pd.read_csv(KNOWN_DEFECTS, dtype=str)
+    except (OSError, ValueError, pd.errors.ParserError) as exc:
+        log.warning("已知缺陷清单读取失败，本次不放行任何行：%s", exc)
+        return frozenset()
+    need = {"code", "date", "field"}
+    if not need.issubset(frame.columns):
+        log.warning("已知缺陷清单缺少列 %s，本次不放行任何行", sorted(need - set(frame.columns)))
+        return frozenset()
+    table = frozenset(
+        (str(c).strip(), str(d).strip()[:10], str(f).strip())
+        for c, d, f in zip(frame["code"], frame["date"], frame["field"])
+    )
+    _DEFECT_CACHE[mtime] = table
+    return table
+
+
+def _check_amount_volume(frame) -> None:
+    """有成交必须同时有成交额，反之亦然；只放行登记过的单行缺陷。"""
+    inconsistent = (frame["amount"] == 0) != (frame["volume"] == 0)
+    if not inconsistent.any():
+        return
+    allowed = {(code, day) for code, day, col in known_defects() if col in ("amount", "volume")}
+    tolerated, rejected = [], []
+    for stamp in frame.index[inconsistent]:
+        pair = (str(frame.at[stamp, "code"]), pd.Timestamp(stamp).strftime("%Y-%m-%d"))
+        (tolerated if pair in allowed else rejected).append(pair)
+    for code, day in tolerated:
+        log.warning("%s %s 的量/额矛盾已登记为上游缺陷，按原值保留", code, day)
+    if rejected:
+        raise ValueError(f"成交量与成交额不匹配且未登记：{rejected[:3]}")
+
+
 def _validate_bars(frame, is_index):
     prices = frame[_PRICE_COLS].to_numpy(dtype=float)
     if (not np.isfinite(frame[[*_PRICE_COLS, "volume", "amount", "adj_factor"]]).all().all()
             or (prices <= 0).any() or (frame.volume < 0).any() or (frame.amount < 0).any()
-            or ((frame.amount == 0) != (frame.volume == 0)).any()
             or (frame.adj_factor <= 0).any() or (is_index and not frame.adj_factor.eq(1).all())
             or (frame.high < frame[["open", "close"]].max(axis=1)).any()
             or (frame.low > frame[["open", "close"]].min(axis=1)).any()):
         raise ValueError("日线数值无效、实际交易锚不为正或 OHLC 区间矛盾")
+    _check_amount_volume(frame)
 
 
-def _target_status(frame, code, cal, is_index):
+def _check_halt_conflicts(frame, days):
+    if days and frame.index[frame.volume > 0].isin(pd.DatetimeIndex(days)).any():
+        raise ValueError('已证实的停牌日出现成交记录，拒绝写入')
+
+
+def _target_status(frame, code, cal, is_index, proven_halt=()):
     target = pd.Timestamp(cal.target)
-    halted = not is_index and cal.is_halted(code, cal.target)
+    halted = not is_index and (cal.target.isoformat() in proven_halt or cal.is_halted(code, cal.target))
     has_row = target in frame.index
     if has_row and (not np.isfinite(frame.at[target, 'volume']) or frame.at[target, 'volume'] < 0):
         raise ValueError("目标日成交量无效")
     if not has_row or frame.at[target, 'volume'] == 0:
         if halted:
-            raise _Incomplete("suspended", "BaoStock 明确该证券目标日停牌，不生成价格行")
+            raise _Incomplete("suspended", "名册明确该证券目标日停牌，不生成价格行")
         if not has_row:
             raise _Incomplete("missing_target", "来源未返回目标日，停牌未证实；未写行情")
         raise _Incomplete("no_trade_unconfirmed", "目标日零成交量，不能证实有效报价或停牌")
     if halted:
-        raise _Incomplete("invalid", "供应方有成交，但 BaoStock 确认当日停牌；来源冲突")
+        raise _Incomplete("invalid", "供应方有成交，但名册确认当日停牌；来源冲突")
 
 
 def _check_session_dates(frame, cal):
@@ -443,11 +570,15 @@ def _check_session_dates(frame, cal):
         raise ValueError("日线含权威交易日历以外的日期")
 
 
-def _check_sessions(frame, code, cal, is_index, start):
+def _check_sessions(frame, code, cal, is_index, start, proven_halt=None):
     expected = cal.sessions[cal.sessions >= pd.Timestamp(start)]
     missing = expected.difference(frame.index[frame.volume > 0])
     for ts in missing:
-        if is_index or not cal.is_halted(code, ts.date()):
+        # proven_halt 来自同一份请求里的 tradestatus=0，是直接的停牌证据，
+        # 不必再按日回查全市场停牌快照（每天 5–11s）。
+        if is_index or (
+            ts.date().isoformat() not in (proven_halt or ()) and not cal.is_halted(code, ts.date())
+        ):
             raise _Incomplete("missing_sessions", f"{ts.date()} 缺有效日线且未证实停牌，保留旧缓存")
 
 
@@ -465,23 +596,53 @@ def save_fetch_table(frame: pd.DataFrame, path: Path, *, write_index=False):
         tmp.unlink(missing_ok=True)
 
 
-def _download_one(code: str, cfg: Config, force: bool, cal: MarketCalendar) -> dict:
+def _download_one(code: str, cfg: Config, force: bool, cal: MarketCalendar, sources=None) -> dict:
+    from .fetch_sources import align_overlap, guarded_call
+
     code = to_tencent(code)
     target = cal.target
     is_index = code in {*REFERENCE_INDICES, to_tencent(cfg.benchmark)}
     original_rows, last = 0, None
 
+    provider = sources.primary if sources else "baostock"
+    attempted = []
+    cache_source = "none"
+    observed = None
+
     def result(status, detail=""):
         return {"code": code, "target_date": str(target), "last_date": str(last) if last else None,
+                "source": "+".join(attempted) or "cache", "cache_source": cache_source,
                 "rows": original_rows, "status": status, "fresh": status in _FRESH, "detail": detail}
 
+    proven_halt = set()
+
     def request(start):
-        df = fetch_kline(code, cfg, start=start, end=target)
+        nonlocal observed
+        if provider not in attempted:
+            attempted.append(provider)
+        fetch = fetch_kline if provider == 'baostock' else sources.feed.fetch_kline
+        try:
+            if provider == 'baostock' and sources and sources.feed is not None:
+                df = guarded_call(fetch, code, cfg, start=start, end=target)
+            else:
+                df = fetch(code, cfg, start=start, end=target)
+        except (OSError, RuntimeError, ImportError) as exc:
+            raise _Incomplete('error', str(exc)) from exc
+        proven_halt.update(df.attrs.get('halt_dates', ()))
         if df.empty:
             df = pd.DataFrame(columns=_BAR_COLUMNS)
         out = _dated_bars(df, code, start=start, end=target)
         _check_session_dates(out, cal)
-        _target_status(out, code, cal, is_index)
+        out['source'] = provider
+        if provider == 'baostock':
+            observed = out
+        elif observed is not None and not observed.empty:
+            _validate_bars(observed, is_index)
+            _validate_bars(out, is_index)
+            out = align_overlap(observed, out)
+            out = pd.concat([observed, out.loc[~out.index.isin(observed.index)]]).sort_index()
+        _check_halt_conflicts(out, proven_halt)
+        _target_status(out, code, cal, is_index, proven_halt)
         _validate_bars(out, is_index)
         return out
 
@@ -491,7 +652,15 @@ def _download_one(code: str, cfg: Config, force: bool, cal: MarketCalendar) -> d
         start = date.fromisoformat(cfg.start_date)
         repair = False
         if path.exists():
-            old = _dated_bars(pd.read_csv(path), code)
+            raw = pd.read_csv(path)
+            old = _dated_bars(raw, code)
+            if 'source' in raw:
+                if not raw.source.isin(['baostock', 'tushare']).all():
+                    raise ValueError('缓存含无效来源')
+                old['source'] = raw.set_index(pd.to_datetime(raw.date)).source
+            else:
+                old['source'] = 'baostock'  # 此版本目录的旧文件只由 BaoStock 写入。
+            cache_source = '+'.join(sorted(old.source.unique()))
             if old.empty:
                 raise ValueError("已有缓存无可校验的历史日线")
             original_rows, last = len(old), old.index[-1].date()
@@ -506,38 +675,68 @@ def _download_one(code: str, cfg: Config, force: bool, cal: MarketCalendar) -> d
                     raise
                 repair = True  # 仅在完整重取且旧日期全部覆盖后允许修复。
             if not repair and not force and last == target:
+                _check_halt_conflicts(old, cal.known_halt_days(code))
                 _target_status(old, code, cal, is_index)
                 if is_index:
                     _check_sessions(old, code, cal, True, start)
                 return result("cached", "已有目标日完整有效的日线")
 
-        if old is not None and not force:
-            # 锚在同源最近三条可观察日线上。历史价格或累计因子修订时须全量重取。
-            anchors = old.index[-3:]
-            incoming = request(anchors[0].date())
-            shared = incoming.reindex(anchors)
-            if not anchors.isin(incoming.index).all():
-                raise _Incomplete("incomplete_history", "供应方短页遗漏历史锚点，不能验证历史连续性")
-            if ((old.loc[anchors, 'volume'] > 0) & (shared.volume == 0)).any():
-                raise ValueError("历史锚点从有成交变为零量；拒绝增量覆盖，请核对停牌或全量行情")
-            anchors_cols = [*_PRICE_COLS, "adj_factor"]
-            prices_changed = not np.allclose(old.loc[anchors, anchors_cols], shared[anchors_cols], rtol=0, atol=1e-10)
-            if not prices_changed:
-                out = pd.concat([old.loc[old.index < anchors[0]], incoming])
-                _check_sessions(out, code, cal, is_index, start if is_index else last + timedelta(days=1))
-                status = "incremental"
+        def prepare():
+            incremental = old is not None and not force
+            cross = old is not None and (provider == 'tushare' or old.source.eq('tushare').any())
+            anchors = old.index[-3:] if incremental else None
+            if cross and incremental:
+                traded = old.index[old.volume > 0][-3:]
+                if traded.empty:
+                    raise ValueError('跨源缓存无成交锚点，拒绝接续')
+                anchors = old.index[old.index >= min(traded[0], anchors[0])]
+            incoming = request(anchors[0].date() if incremental else start)
+            if cross:
+                if repair:
+                    raise ValueError('拒绝以跨源行情修复损坏的缓存')
+                required = anchors if incremental else old.index
+                for ts in required.difference(incoming.index):
+                    # BaoStock 可记录零量停牌行，而 Tushare 当日无行。只为确证停牌保留旧行。
+                    if (is_index or old.at[ts, 'volume'] != 0 or old.at[ts, 'amount'] != 0 or
+                            (ts.date().isoformat() not in proven_halt and not cal.is_halted(code, ts.date()))):
+                        raise _Incomplete('incomplete_history', f'来源缺少历史日期 {ts.date()} 且不能确证零量停牌')
+                incoming = align_overlap(old, incoming)
+                out = pd.concat([old, incoming.loc[~incoming.index.isin(old.index)]]).sort_index()
+                status = 'incremental' if incremental else 'full'
+            elif incremental:
+                if not anchors.isin(incoming.index).all():
+                    raise _Incomplete('incomplete_history', '供应方短页遗漏历史锚点，不能验证历史连续性')
+                shared = incoming.loc[anchors]
+                if ((old.loc[anchors, 'volume'] > 0) & (shared.volume == 0)).any():
+                    raise ValueError('历史锚点从有成交变为零量，拒绝覆盖')
+                cols = [*_PRICE_COLS, 'adj_factor']
+                if np.allclose(old.loc[anchors, cols], shared[cols], rtol=0, atol=1e-10):
+                    out = pd.concat([old.loc[old.index < anchors[0]], incoming])
+                    status = 'incremental'
+                else:
+                    out, status = request(start), 'rebased'
             else:
-                out, status = request(start), "rebased"
-        else:
-            out, status = request(start), "full"
-        if status != "incremental":
-            if old is not None and not old.index.isin(out.index).all():
-                raise _Incomplete("incomplete_history", "全量结果缺少已有历史日期，拒绝替换旧缓存")
-            # 个股上市前不要求报价；旧缓存前的未知历史不当作追补成功的依据。
-            first_needed = start if is_index else out.index[0].date()
-            _check_sessions(out, code, cal, is_index, first_needed)
+                out, status = incoming, 'full'
+            if status != 'incremental' and old is not None and not old.index.isin(out.index).all():
+                raise _Incomplete('incomplete_history', '全量结果缺少已有历史日期，拒绝替换旧缓存')
+            needed = start if is_index else (last + timedelta(days=1) if incremental and status == 'incremental'
+                                             else out.index[0].date())
+            _check_sessions(out, code, cal, is_index, needed, proven_halt)
+            _check_halt_conflicts(out, cal.known_halt_days(code) | {date.fromisoformat(d) for d in proven_halt})
+            _validate_bars(out, is_index)
+            return out, status
+
+        try:
+            out, status = prepare()
+        except _Incomplete as exc:
+            if (not sources or sources.feed is None or provider != 'baostock' or
+                    exc.status not in ('error', 'missing_target', 'missing_sessions', 'incomplete_history')):
+                raise
+            provider = 'tushare'
+            out, status = prepare()
         path.parent.mkdir(parents=True, exist_ok=True)
         save_fetch_table(out, path, write_index=True)
+        cache_source = '+'.join(sorted(out.source.unique()))
         original_rows, last = len(out), target
         return result(status)
     except _Incomplete as exc:
@@ -549,16 +748,18 @@ def _download_one(code: str, cfg: Config, force: bool, cal: MarketCalendar) -> d
 
 
 def download_all(codes: Iterable[str], cfg: Config, force: bool = False, workers: int = 12,
-                 *, calendar: MarketCalendar | None = None) -> pd.DataFrame:
+                 *, calendar: MarketCalendar | None = None, sources=None) -> pd.DataFrame:
     """全批只解析一次收盘目标；rows 是保留的实际行数，不是行情已新的标记。"""
-    cal = calendar if calendar is not None else resolve_market_calendar(cfg)
+    cal = calendar
+    if cal is None:
+        cal = sources.calendar(cfg) if sources is not None else resolve_market_calendar(cfg)
     codes = list(dict.fromkeys(to_tencent(c) for c in codes))
     if workers < 1 or not codes:
         raise ValueError("工作线程与证券清单均须非空")
     recs = []
     t0 = time.time()
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        futures = [ex.submit(_download_one, c, cfg, force, cal) for c in codes]
+        futures = [ex.submit(_download_one, c, cfg, force, cal, sources) for c in codes]
         for n, fut in enumerate(as_completed(futures), 1):
             recs.append(fut.result())
             if n % 200 == 0 or n == len(codes):
@@ -569,11 +770,20 @@ def download_all(codes: Iterable[str], cfg: Config, force: bool = False, workers
 def load_panel(
     codes: Sequence[str], cfg: Config, min_rows: int = 60
 ) -> dict[str, pd.DataFrame]:
-    """从缓存读取面板数据。"""
+    """从缓存读取面板数据。
+
+    只读新版 BaoStock 缓存：从未下载、或只留着旧腾讯文件的标的直接跳过，
+    不拿旧 schema 顶替（那会静默改掉成交额与复权口径）。跳过的旧文件留原样并告警。
+    """
     panel: dict[str, pd.DataFrame] = {}
     for c in codes:
-        df = load_cached(c)
+        tcode = to_tencent(c)
+        if not _cache_path(tcode).exists():
+            if (RAW_DIR / f"{tcode}.csv").exists():
+                log.warning("%s 仅剩旧腾讯缓存，未纳入面板；请用 01_fetch 重新下载", tcode)
+            continue
+        df = load_cached(tcode)
         if df is None or len(df) < min_rows:
             continue
-        panel[to_tencent(c)] = df
+        panel[tcode] = df
     return panel

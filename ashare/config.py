@@ -31,6 +31,13 @@ class Config:
     exclude_st: bool = True             # 剔除 ST / *ST
     exclude_star: bool = True           # 剔除科创板(688)，涨跌幅规则不同
     exclude_bse: bool = True            # 剔除北交所
+    # 剔除创业板(300/301/302)。用户不交易创业板；旧回测约 31% 的持仓名额落在创业板，
+    # 结果对实际可操作的组合没有代表性。冻结的历史产物不受此开关影响。
+    exclude_gem: bool = True
+    # 持仓遇到除权、但公告条款与累计复权因子对不上（或缺独立记录）时的处理：
+    # "raise" 中止回测（原严格口径，冻结产物按此生成）；
+    # "factor" 按因子连续性折算股数继续，并把每一笔记入诊断，供隔离对比使用。
+    corporate_mismatch: str = "raise"
 
     # ---------- 因子 / 标签 ----------
     label_horizon: int = 10             # 预测未来 N 个交易日超额收益

@@ -90,7 +90,31 @@ def _validate_matrices(mats: dict[str, pd.DataFrame]) -> None:
         if not np.where(present, np.isfinite(values) & valid, np.isnan(values)).all():
             raise ValueError(f"{field} 包含无效值或缺失值")
     if ((mats["amount"] == 0) != (mats["volume"] == 0)).any().any():
-        raise ValueError("amount 与 volume 零值不一致")
+        rejected = _unregistered_zero_mismatch(mats)
+        if rejected:
+            raise ValueError(f"amount 与 volume 零值不一致：{rejected[:3]}")
+
+
+def _unregistered_zero_mismatch(mats: dict[str, pd.DataFrame]) -> list[tuple[str, str]]:
+    """零成交与零成交额必须同时出现；只放行数据层登记过的上游单行缺陷。
+
+    停牌行在抓取阶段已被归一成 volume=amount=0，走到这里仍不一致的只可能是
+    供应方单行错误，因此必须有登记记录才允许进面板，且原值不改。
+    """
+    from . import datasource as ds          # 延迟导入：数据层只依赖 config，此处避免反向耦合
+
+    allowed = {(code, day) for code, day, col in ds.known_defects()
+               if col in ("amount", "volume")}
+    amount_zero = (mats["amount"] == 0).to_numpy()
+    volume_zero = (mats["volume"] == 0).to_numpy()
+    close = mats["close"]
+    rejected = []
+    for row, col in zip(*np.nonzero(amount_zero != volume_zero)):
+        code = str(close.columns[col])
+        day = pd.Timestamp(close.index[row]).strftime("%Y-%m-%d")
+        if (code, day) not in allowed:
+            rejected.append((code, day))
+    return rejected
 
 
 def build_matrices(panel: dict[str, pd.DataFrame]) -> dict[str, pd.DataFrame]:

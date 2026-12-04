@@ -36,7 +36,8 @@ class Result:
         return self.row is not None
 
     def get_row_data(self):
-        return [self.row[f] for f in self.fields]
+        # 存档 fixture 采集于 tradestatus 参与请求之前；这些行都是正常交易日。
+        return [self.row[f] if f in self.row else '1' for f in self.fields]
 
 
 def test_each_cached_matrix_amount_matches_szse_daily_turnover(tmp_path, monkeypatch):

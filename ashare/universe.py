@@ -73,7 +73,16 @@ def build_mask(
         if star:
             ok[star] = False
 
+    # 创业板
+    if cfg.exclude_gem:
+        gem = [c for c in close.columns if c.startswith(GEM_PREFIXES)]
+        if gem:
+            ok[gem] = False
+
     return ok.fillna(False)
+
+
+GEM_PREFIXES = ("sz300", "sz301", "sz302")
 
 
 def limit_pct_by_code(codes: list[str]) -> pd.Series:

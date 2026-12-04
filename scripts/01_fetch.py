@@ -20,6 +20,7 @@ import pandas as pd
 
 from ashare import datasource as ds
 from ashare.config import CACHE_DIR, Config
+from ashare.fetch_sources import Sources
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s | %(message)s")
 log = logging.getLogger('fetch')
@@ -55,6 +56,8 @@ def main() -> int:
     ap.add_argument('--force', action='store_true', help='全量重取；须保留全部旧历史覆盖')
     ap.add_argument('--workers', type=int, default=16)
     ap.add_argument('--start', default='', help='覆盖开始日期，如 2019-01-01')
+    ap.add_argument('--source', choices=['auto', 'baostock', 'tushare'], default='auto',
+                    help='默认优先 BaoStock，有 TUSHARE_TOKEN 时允许切换')
     args = ap.parse_args()
     if args.workers < 1 or (args.limit is not None and args.limit < 1):
         ap.error('--workers / --limit 须为正整数')
@@ -62,7 +65,8 @@ def main() -> int:
     if args.start:
         cfg.start_date = args.start
     try:
-        cal = ds.resolve_market_calendar(cfg)
+        sources = Sources.configured(args.source)
+        cal = sources.calendar(cfg)
         master = CACHE_DIR / 'master_list.csv'
         names = {ds.to_tencent(c): n for c, n in cal.stocks.items()}
         if args.record:
@@ -83,9 +87,11 @@ def main() -> int:
         requested = set(codes) | indices
         log.info('目标 %s；股票 %d 只、必需指数 %d 个，范围=%s', cal.target, len(codes), len(indices),
                  '子集（不可登记）' if args.limit else ('目标日全市场' if names else '本地缓存名册'))
-        stat = ds.download_all(sorted(requested), cfg, force=args.force, workers=args.workers, calendar=cal)
+        stat = ds.download_all(sorted(requested), cfg, force=args.force, workers=args.workers, calendar=cal, sources=sources)
         if set(stat.code) != requested or stat.code.duplicated().any() or not stat.target_date.eq(str(cal.target)).all():
             raise ValueError('下载统计未逐项覆盖本批证券、日期；不能报告完成')
+        stat['calendar_source'] = sources.calendar_source
+        stat['roster_source'] = sources.roster_source if names else 'local_cache'
         stat['scope'] = 'subset' if args.limit else ('market' if names else 'cached_roster')
         ds.save_fetch_table(stat, CACHE_DIR / 'fetch_stats.csv')
         accepted_halt = stat.status.eq('suspended') & ~stat.code.isin(indices)

@@ -34,3 +34,15 @@ __pycache__/
 # 系统
 Thumbs.db
 .DS_Store
+
+# 根目录运维脚本与排障残留（本地使用，不入库）
+/.*.py
+/.*.txt
+/.probe_*
+/.pytest-tmp/
+/.pytest-session-*/
+pytest-cache-files-*/
+*.part
+# 隔离运行目录体积大；只收文档引用的公司行为核验样本
+/runs/*
+!/runs/corporate-300274-20210528/

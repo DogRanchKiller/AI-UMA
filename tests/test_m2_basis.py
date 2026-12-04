@@ -106,13 +106,16 @@ def test_unknown_or_inconsistent_terms_reject_held_action(field, value):
         replay(market(), [0], corporate_actions=pd.DataFrame([event(**{field: value})]))
 
 
-def test_conflicting_records_and_wrong_factor_do_not_authorize_entitlements():
-    with pytest.raises(ValueError, match='重复冲突'):
-        replay(market(), [0], corporate_actions=pd.DataFrame([event(), event(dividCashPsBeforeTax='.4')]))
+def test_conflicting_records_are_settled_only_by_the_factor():
+    rows = pd.DataFrame([event(), event(dividCashPsBeforeTax='.4')])
+    # 因子与登记口径一致：候选里只有一条能和累计因子对账，可以直接定案
+    assert replay(market(), [0], corporate_actions=rows).diagnostics['已登记持仓权益事件数'] == 1
     mats = market()
     mats['adj_factor'].iloc[3:, 0] = 1.7
     with pytest.raises(ValueError, match='累计因子折算参考价不符'):
         replay(mats, [0], corporate_actions=pd.DataFrame([event()]))
+    with pytest.raises(ValueError, match='拒绝估值'):
+        replay(mats, [0], corporate_actions=rows)   # 两条候选都不与因子吻合，不得记账
 
 
 def test_pingan_gross_receivable_matches_independent_announced_cash_not_price_ratio():

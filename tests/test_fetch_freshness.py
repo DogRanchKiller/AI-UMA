@@ -264,7 +264,7 @@ def quote_sdk(monkeypatch, events, *, fail_page=None, row_flag='3'):
         rows = []
         for day in (FRI, MON, TUE):
             raw = dict(date=str(day), code=code, open='9', high='11', low='8', close='10',
-                       volume='12345', amount='116700.52', adjustflag=row_flag)
+                       volume='12345', amount='116700.52', adjustflag=row_flag, tradestatus='1')
             if start_date <= str(day) <= end_date:
                 rows.append([raw[k] for k in fields.split(',')])
         return response('quotes', fields.split(','), rows)
@@ -333,6 +333,24 @@ def test_sdk_session_is_exclusive_across_quotes_calendar_and_halts(env, monkeypa
         results = list(pool.map(run, actions))
     assert len(results[0]) == len(results[1]) == 2
     assert results[2].target == MON and results[3] == frozenset() and not owner
+
+
+def test_proven_halt_dates_skip_market_wide_halt_lookup():
+    days = pd.DatetimeIndex(['2026-11-18', '2026-11-19', '2026-11-20'])
+    frame = pd.DataFrame({'volume': [1., 0., 1.], 'adj_factor': [1., 1., 1.]}, index=days)
+    asked = []
+
+    class Cal:
+        sessions = days
+
+        def is_halted(self, code, day):
+            asked.append(day)
+            return True
+
+    ds._check_sessions(frame, STOCK, Cal(), False, days[0], frozenset({'2026-11-19'}))
+    assert asked == []  # 同一份请求已给出 tradestatus=0，不再回查全市场停牌表。
+    ds._check_sessions(frame, STOCK, Cal(), False, days[0])
+    assert asked == [days[1].date()]  # 没有自带证据时仍按日核实。
 
 
 @pytest.mark.parametrize('where', ['quotes', 'events'])
@@ -410,8 +428,9 @@ def test_legacy_negative_qfq_file_is_preserved_and_never_served(env, monkeypatch
     legacy = path.parent / f'{STOCK}.csv'
     bars(STOCK, [FRI], [-2.919]).drop(columns=['amount', 'adj_factor']).to_csv(legacy, index=False)
     before = legacy.read_bytes()
+    assert ds.load_panel([STOCK], cfg, min_rows=1) == {}  # 只跳过，不拿旧 schema 顶替
     with pytest.raises(ValueError, match='旧腾讯缓存'):
-        ds.load_panel([STOCK], cfg, min_rows=1)
+        ds.load_cached(STOCK)  # 直接读这一只时仍然明确报错，不静默放过
     quote_sdk(monkeypatch, [])
     assert sync(STOCK, cfg).status == 'full'
     assert ds.load_cached(STOCK).open.tolist() == [9., 9.]

@@ -50,6 +50,16 @@ def test_st_and_star_excluded():
     assert last["sh600000"] and last["sz000001"]
 
 
+@pytest.mark.parametrize("code", ["sz300001", "sz301001", "sz302132"])
+def test_gem_excluded_by_default(code):
+    mats = _mats(n=320, codes=("sh600000", code))
+    names = {c: "正常股份" for c in mats["close"].columns}
+    cfg = Config(min_list_days=250)
+    assert not uv.build_mask(mats, names, cfg).iloc[-1][code], "创业板应被剔除"
+    cfg.exclude_gem = False
+    assert uv.build_mask(mats, names, cfg).iloc[-1][code], "关闭开关后应保留"
+
+
 def test_liquidity_filter():
     mats = _mats(n=320)
     mats["amount"] = mats["amount"] * 0.001  # 成交额极低

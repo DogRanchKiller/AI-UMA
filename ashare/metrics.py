@@ -53,7 +53,11 @@ def summarize(equity: pd.Series, benchmark: pd.Series | None = None) -> dict:
         "夏普比率": sharpe,
         "最大回撤": mdd,
         "卡玛比率": (ann / abs(mdd)) if mdd and mdd < 0 else float("nan"),
+        # 日胜率把空仓日（收益恰为 0）也算作“没赢”。闸门关闭时组合长期空仓，
+        # 这个数会被压到很低，不能代表持仓时的胜负，所以另给持仓日胜率。
         "日胜率": float((ret > 0).mean()) if len(ret) else float("nan"),
+        "持仓日胜率": _invested_win_rate(ret),
+        "空仓日占比": float((ret.abs() < 1e-12).mean()) if len(ret) else float("nan"),
         "交易日数": int(len(ret)),
     }
     if benchmark is not None and len(benchmark.dropna()) > 1:
@@ -71,6 +75,11 @@ def summarize(equity: pd.Series, benchmark: pd.Series | None = None) -> dict:
             "最大回撤": mdd,
         })
     return out
+
+
+def _invested_win_rate(ret: pd.Series) -> float:
+    live = ret[ret.abs() >= 1e-12]
+    return float((live > 0).mean()) if len(live) else float("nan")
 
 
 def _monthly_win_rate(ret: pd.Series, b_ret: pd.Series) -> float:

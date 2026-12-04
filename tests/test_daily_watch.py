@@ -18,7 +18,7 @@ def market():
     codes = [f'sh60{i:04d}' for i in range(120)]
     close = np.linspace(5, 10, len(days))
     bar = pd.DataFrame({'close': close, 'open': close, 'high': close + .1, 'low': close - .1,
-                        'volume': 100_000.0}, index=days)
+                        'volume': 100_000.0, 'amount': 100_000_000., 'adj_factor': 1.}, index=days)
     idx = np.linspace(2000, 1500, len(days))
     bench = pd.DataFrame({'open': idx, 'close': idx, 'low': idx - 1, 'high': idx + 1,
                           'volume': 100_000.0}, index=days)
@@ -80,7 +80,7 @@ def test_invalid_score_snapshot_rejected(market, case):
 def test_unknown_and_ineligible_are_not_weak_trend(market):
     days, codes, names, pred, bar, bench, cfg = market
     a, b, c, d, e, f = codes[:6]
-    no_bar = bar.drop(days[-1]); sparse = bar.drop(days[-10]); halted = bar.copy(); halted.iloc[-1,-1]=0
+    no_bar = bar.drop(days[-1]); sparse = bar.drop(days[-10]); halted = bar.copy(); halted.loc[days[-1], 'volume'] = 0
     flat = bar.copy(); flat[['open', 'low', 'high', 'close']] = 7.; names[d] = '*ST样本'
     samples = {a:no_bar, b:sparse, c:halted, e:flat}
     snap = M['make_snapshot'](days[-1], pred, names, bench, lambda code: samples.get(code,bar), cfg, pinned=(c,d,e))
@@ -149,7 +149,9 @@ def test_date_cannot_silently_backfill_or_publish_before_close():
     before = datetime(2026,11,20,6,59,tzinfo=timezone.utc)
     with pytest.raises(ValueError,match='无已收盘'):
         M['select_day'](b,None,'record',before)
-    assert M['select_day'](b,None,None,before) == dates[0]
+    with pytest.raises(ValueError, match='无已收盘'):
+        M['select_day'](b,None,None,before)
+    assert M['select_day'](b,'2026-11-19',None,before) == dates[0]
     after = datetime(2026,11,20,7,1,tzinfo=timezone.utc)
     assert M['select_day'](b,None,'record',after) == dates[1]
     weekend = datetime(2026,11,21,8,tzinfo=timezone.utc)
@@ -161,18 +163,52 @@ def test_date_cannot_silently_backfill_or_publish_before_close():
     with pytest.raises(ValueError, match='上海当日'):
         M['select_day'](b,'2026-11-20','record',weekend)
     with pytest.raises(ValueError,match='没有已收盘'):
-        M['select_day'](b.iloc[0:0],None,None,before)
+        M['select_day'](b.iloc[0:0],None,None,after)
 
 
-def test_quote_files_never_resolve_external_codes_and_detect_corruption(tmp_path):
-    assert M['read_bars'](tmp_path,'sh600795').empty
-    with pytest.raises(ValueError,match='有效'):
-        M['read_bars'](tmp_path,'../unexpected')
-    data = 'date,open,close,low,high,volume,code\n2026-11-20,1,2,1,2,3,sh601963\n'
-    (tmp_path/'sh600795.csv').write_text(data,encoding='utf8')
-    with pytest.raises(ValueError,match='代码不符'):
-        M['read_bars'](tmp_path,'sh600795')
+def test_quote_files_never_resolve_external_codes_and_detect_corruption(tmp_path, monkeypatch):
+    from ashare import datasource
+    monkeypatch.setattr(datasource, 'RAW_DIR', tmp_path)
+    read = M['read_bars']
+    assert read('sh600795').empty
+    with pytest.raises(ValueError, match='有效'):
+        read('../unexpected')
+    data = 'date,open,close,low,high,volume,amount,adj_factor,code\n2026-11-20,1,2,1,2,3,5,1,sh601963\n'
+    (tmp_path/'sh600795.csv').write_text(data, encoding='utf8')
+    with pytest.raises(ValueError, match='旧'):
+        read('sh600795')
+    dest = tmp_path/'baostock_raw_v1'/'sh600795.csv'
+    dest.parent.mkdir(); dest.write_text(data, encoding='utf8')
+    with pytest.raises(ValueError, match='代码不符'):
+        read('sh600795')
     data = data.replace('sh601963','sh600795')
-    (tmp_path/'sh600795.csv').write_text(data + data.splitlines()[1]+'\n',encoding='utf8')
-    with pytest.raises(ValueError,match='重复'):
-        M['read_bars'](tmp_path,'sh600795')
+    dest.write_text(data + data.splitlines()[1]+'\n', encoding='utf8')
+    with pytest.raises(ValueError, match='重复'):
+        read('sh600795')
+
+
+@pytest.mark.parametrize('flag,closed', [('0', True), ('1', False), ('', False)])
+def test_missing_weekday_needs_calendar_evidence(tmp_path, monkeypatch, flag, closed):
+    select = M['select_day']
+    monkeypatch.setitem(select.__globals__, 'OUT_DIR', tmp_path)
+    path = tmp_path / 'simple_controls_20261121/inputs/evidence/baostock_calendar.csv'
+    path.parent.mkdir(parents=True)
+    path.write_text('calendar_date,is_trading_day\n2026-10-01,' + flag, encoding='utf8')
+    bench = pd.DataFrame({'close': [10]}, index=pd.to_datetime(['2026-09-30']))
+    with pytest.raises(ValueError) as err:
+        select(bench, '2026-10-01', None, datetime(2026, 10, 2, tzinfo=timezone.utc))
+    assert (getattr(err.value, 'status', '') == 'non_trading_day') == closed
+
+
+def test_split_adjusted_trend_uses_real_turnover(market):
+    days, codes, names, pred, bar, bench, cfg = market
+    split = bar.copy()
+    split.loc[days[-5]:, ['open','close','low','high']] /= 2
+    split.loc[days[-5]:, 'adj_factor'] = 2
+    illiquid = split.copy(); illiquid['amount'] = 1
+    cfg.min_amount_ma20 = 1000
+    snap = M['make_snapshot'](days[-1], pred, names, bench,
+        lambda c: illiquid if c == codes[0] else split, cfg, pinned=(codes[0],))
+    assert snap['rule_version'] == 2 and snap['pinned'][0]['state'] == 'ineligible'
+    assert snap['matches'][0]['code'] == codes[1]
+    assert snap['matches'][0]['r5'] == pytest.approx(bar.close.iloc[-1]/bar.close.iloc[-6]-1)
