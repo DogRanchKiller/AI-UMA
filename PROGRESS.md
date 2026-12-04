@@ -160,5 +160,12 @@
 
 - 新增 `scripts/run_flow_watch.cmd`、`scripts/register_flow_task.ps1`（照 `register_auto_task.ps1` 的写法）。已注册任务「AI股市分析-收盘资金日报」：工作日 18:00、当前用户登录时运行、错过后开机补跑；回执逐次追加到 `data/flow_delivery/scheduled.log`，成品仍按日归档在 `data/flow_watch/`。不再依赖 Claude 应用在线，但电脑须开机并登录。
 - 验证：21:27 手动跑入口得 `insufficient_data`（东财全行情 ProxyError、数据宝 ConnectionError，退出 1）；21:30 由计划任务程序 `Start-ScheduledTask` 触发，`LastTaskResult=0`，回执 `status=ok`、`publication=retained`（覆盖与 12/04 现行版相同，保留原版，287 只有效）。下次自动触发 2026-12-07 18:00，届时才算第一次准点实测。
-- 限制：自动模式证据不足时只留尝试记录，不会自行改用 `--article-url` 重跑；12/03 那类情况仍需人工补跑。卸载：`pwsh -File scripts/register_flow_task.ps1 -Unregister`。
+- 限制：自动模式证据不足时只留尝试记录，不会自行改用 `--article-url` 重跑；12/03 那类情况仍需人工补跑（已于同日修复，见下节）。卸载：`pwsh -File scripts/register_flow_task.ps1 -Unregister`。
+
+## 2026-12-04 资金日报：自动发现的坏文章逐篇排除
+
+- 根因：栏目自动发现的候选文章走的是与 `--article-url` 相同的原子校验，12/03 一篇没有榜单表格的食品饮料文章让另外 7 篇合格文章一起作废，只能人工补跑。另外，自动重跑时 `primary_error`、`discovery_pages` 每次不同，`_prefer` 把它们当事实比较，找到更多文章的重跑也升级不了现行版。
+- 修改：`flow_feed._from_articles` 增加 `skip_bad`，仅 `fetch_snapshot` 的自动发现路径开启。逐篇不合格的候选排除，URL 和原因写入 `evidence.skipped_articles`，覆盖备注注明篇数；全部不合格仍失败。显式 `--article-url` 仍是全有或全无。`18_flow_watch._source_facts` 比较前去掉发现过程字段，事实少于现行版时仍保留旧版。
+- 验证：新增 3 个离线用例（12/03 情形、全部不合格、重跑升级与不降级）；全量 `python -m pytest tests -q` **990 passed**。未联网实测，下一次真实检验是 12/07 18:00 的计划任务。
+- 另查到：15:10「每日收盘流程」任务注册时带 `--skip-fetch`，缓存停在 11/25，11/26 起每个交易日都以「无已收盘的指数日线」失败（`data/auto/history.csv`）。即使恢复取数，最近一次 `02_build` 也在 2021-05-28 sz300274 跨除权估值处停止（`output/build_final.err`），没有新评分，按 M2 规则也不在原目录重算。这条链在 M2 发布前跑不通。
 

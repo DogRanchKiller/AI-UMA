@@ -32,6 +32,7 @@ MARKET_FIELDS = {'date_fields': 'f297=交易日；f124=报价时间(Unix秒)',
                  'units': 'f62=主力净流入元；fltt=2 的 f3=百分点', 'industry_field': 'f100=东方财富所属行业（非概念）'}
 ARTICLE_FIELDS = {'funds_header': '主力资金流量（万元）', 'industry_classification': '申万一级',
                   'publisher': '证券时报网·数据宝（东方财富转载）'}
+DISCOVERY_KEYS = ('primary_error', 'discovery_url', 'discovery_column', 'discovery_pages', 'skipped_articles')
 READ_NOTE = {
     'published': '本次成品已发布，阅读 current.markdown；current.snapshot 可用于重放。',
     'unchanged': '与现行成品相同，不是新名单；需要查阅时读取 current.markdown。',
@@ -325,6 +326,9 @@ def _source_facts(snapshot):
         return None
     facts['rows'] = by_code
     evidence = facts['evidence'] = dict(facts['evidence'])
+    # 发现过程（主源报错、翻过的页、被排除的候选）每次都可能不同，不是已核事实。
+    for key in DISCOVERY_KEYS:
+        evidence.pop(key, None)
     if 'articles' in evidence:
         evidence['articles'] = {item['url']: item for item in evidence['articles']}
         facts.pop('source_url', None)  # 已逐篇核验，top URL 只是其中一篇。

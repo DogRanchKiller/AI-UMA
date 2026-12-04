@@ -8,7 +8,7 @@ data/inbox/
   ext/    股东户数 / 业绩预告 / 龙虎榜          → python scripts/09_fetch_ext.py（构建时同样合并）
 ```
 
-支持 `.csv`（UTF-8，可带 BOM）、`.xlsx`。所有列先按文本读入，代码前导零不会丢。以 `~$` 或 `.` 开头的文件忽略。
+支持 `.csv`（UTF-8，可带 BOM）、`.xlsx`（需 openpyxl）、`.xls`（需 xlrd）；这两个库未写进 requirements.txt，缺库时该文件拒收并写明原因。所有列先按文本读入，代码前导零不会丢。以 `~$` 或 `.` 开头的文件忽略。
 
 ## 合并规则
 

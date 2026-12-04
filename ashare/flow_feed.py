@@ -336,7 +336,8 @@ def _parse_article(raw, url, day):
     return rows, proof
 
 
-def _from_articles(day, urls, deadline):
+def _from_articles(day, urls, deadline, skip_bad=False):
+    """skip_bad 只给栏目自动发现的候选用：逐篇不合格的排除并留原因，其余照常核验。"""
     if isinstance(urls, (str, bytes)):
         raise FlowFeedError("urls 必须是原文 URL 列表")
     urls = list(islice(urls, _MAX_ARTICLES + 1))
@@ -350,10 +351,18 @@ def _from_articles(day, urls, deadline):
         try:
             return _parse_article(_read(u, None, deadline), u, day)
         except FlowFeedError as exc:
+            if skip_bad:
+                return None, {"url": u, "reason": str(exc)}
             raise FlowFeedError(f"原文 {u}：{exc}") from exc
 
+    parsed = _parallel(read_one, urls, deadline)
+    skipped = [proof for items, proof in parsed if items is None]
+    parsed = [pair for pair in parsed if pair[0] is not None]
+    if not parsed:
+        raise FlowFeedError("候选原文均未通过核验：" + "；".join(f"{s['url']}：{s['reason']}" for s in skipped))
+
     rows, articles, totals, seen = [], [], {}, set()
-    for items, proof in _parallel(read_one, urls, deadline):
+    for items, proof in parsed:
         sector = proof["sector"]
         if sector in totals:
             raise FlowFeedError(f"重复行业原文：{sector}")
@@ -366,9 +375,13 @@ def _from_articles(day, urls, deadline):
             rows.append(item)
     note = (f"仅已核验的 {len(articles)} 篇申万行业报道、{len(rows)} 只榜内个股；非沪深全市场/非主板全集。"
             "行业净额取原文全天值（有四舍五入，包含榜外股票及非主板）；未见行业/股票不作零。")
-    return {"as_of": day.isoformat(), "source": "证券时报·数据宝（东方财富转载）", "source_url": urls[0],
+    evidence = dict(_evidence(day), articles=articles, units="表头万元×10000=元；涨跌幅为百分点")
+    if skipped:
+        note += f" 另有 {len(skipped)} 篇候选未通过核验、已排除，其行业不作零。"
+        evidence["skipped_articles"] = skipped
+    return {"as_of": day.isoformat(), "source": "证券时报·数据宝（东方财富转载）", "source_url": articles[0]["url"],
             "coverage": "partial", "coverage_note": note, "rows": rows, "sector_totals": totals,
-            "evidence": dict(_evidence(day), articles=articles, units="表头万元×10000=元；涨跌幅为百分点")}
+            "evidence": evidence}
 
 
 def fetch_articles(as_of: str, urls: Iterable[str]) -> dict:
@@ -436,7 +449,7 @@ def fetch_snapshot(as_of: str) -> dict:
     try:
         deadline = time.monotonic() + 18
         urls, checked = _discover(day, deadline)
-        snapshot = _from_articles(day, urls, deadline)
+        snapshot = _from_articles(day, urls, deadline, skip_bad=True)
     except FlowFeedError as exc:
         raise FlowFeedError(f"{day} 无可核收盘数据；东财全行情：{primary_error}；数据宝：{exc}") from exc
     snapshot["evidence"].update(primary_error=primary_error, discovery_url=_NEWS, discovery_column=354,

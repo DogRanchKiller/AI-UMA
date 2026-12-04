@@ -283,6 +283,34 @@ def test_discover_uses_sort_key_not_edited_showtime_and_verifies_body(monkeypatc
     assert snapshot['evidence']['articles'][0]['url'] == URL and '不跨源拼接' in snapshot['coverage_note']
 
 
+def discovered(monkeypatch, mapping):
+    def read(url, params, deadline):
+        if url == ff._MARKET:
+            raise ff.FlowFeedError('HTTP 503')
+        return mapping[url].encode()
+    monkeypatch.setattr(ff, '_read', read)
+    monkeypatch.setattr(ff, '_discover', lambda day, deadline: (sorted(mapping), [24]))
+
+
+def test_discovered_candidate_without_valid_tables_is_skipped_not_fatal(monkeypatch):
+    # 2026-12-03：栏目发现的食品饮料一文正文没有榜单，原子校验让其余 7 篇也作废。
+    bad = article(URL, '通信').replace('通信行业资金流出榜', '计算机行业资金流出榜')
+    discovered(monkeypatch, {URL: bad, URL2: article(URL2)})
+    snapshot = ff.fetch_snapshot(AS_OF)
+    assert [a['url'] for a in snapshot['evidence']['articles']] == [URL2] and snapshot['source_url'] == URL2
+    (skip,) = snapshot['evidence']['skipped_articles']
+    assert skip['url'] == URL and '标题不一致' in skip['reason']
+    assert '1 篇候选未通过核验' in snapshot['coverage_note'] and snapshot['sector_totals'] == {'电子': -531200}
+    with pytest.raises(ff.FlowFeedError, match='标题不一致'):
+        ff.fetch_articles(AS_OF, [URL, URL2])  # 显式指定的文章仍是全有或全无
+
+
+def test_discovered_candidates_all_invalid_still_fail_with_reasons(monkeypatch):
+    discovered(monkeypatch, {URL: article().replace(POS, ''), URL2: article(URL2).replace('（数据宝）', '')})
+    with pytest.raises(ff.FlowFeedError, match=r'东财全行情：HTTP 503；数据宝：候选原文均未通过核验.*署名'):
+        ff.fetch_snapshot(AS_OF)
+
+
 @pytest.mark.parametrize('news', [dict(code='1', data=dict(page_index=0, list=[])),
                                   dict(code='1', data=dict(page_index=32, list=[dict(showTime=AS_OF+' 16:00:00')])),
                                   dict(code='1', data=dict(page_index=32, list=[dict(showTime='?')])),

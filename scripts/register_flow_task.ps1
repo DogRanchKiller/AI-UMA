@@ -10,7 +10,8 @@
   * 休市日由 18_flow_watch.py 自己判断并跳过（退出码 0）。
   * 机器关机/休眠错过 18:00 时，开机后补跑一次（StartWhenAvailable）。
   * 以当前用户身份、仅登录时运行，不需要管理员权限，也不需要保存密码。
-  * 自动模式证据不足时只留尝试记录（退出码 1），不会自行改用 --article-url 重跑。
+  * 自动发现的行业文章逐篇核验，不合格的排除并记入 skipped_articles，其余照常发布；
+    全部不合格或两个来源都不可用时只留尝试记录（退出码 1）。
 
 .EXAMPLE
   pwsh -File scripts/register_flow_task.ps1 -WhatIf

@@ -435,6 +435,23 @@ def test_partial_then_full_can_upgrade_but_partial_or_error_never_downgrades(tmp
         assert manifest.read_bytes() == pointer
 
 
+def test_auto_rerun_with_more_articles_upgrades_despite_different_discovery_trail(tmp_path, capsys):
+    first = article_snapshot()
+    first['evidence'].update(primary_error='网络错误 ProxyError', discovery_pages=[23, 24],
+                             skipped_articles=[{'url': SECOND_ARTICLE, 'reason': '缺流入/流出榜'}])
+    src = save_input(tmp_path, first)
+    _, initial = run(capsys, tmp_path, '--input', src)
+    later = article_snapshot((ARTICLE, SECOND_ARTICLE))
+    later['evidence'].update(primary_error='网络错误 ConnectionError', discovery_pages=[24, 25])
+    save_input(tmp_path, later)
+    _, bigger = run(capsys, tmp_path, '--input', src)
+    assert initial['publication'] == 'published'
+    assert bigger['publication'] == 'published' and bigger['current']['eligible_rows'] == 2
+    save_input(tmp_path, first)
+    _, smaller = run(capsys, tmp_path, '--input', src)
+    assert smaller['publication'] == 'retained' and smaller['current'] == bigger['current']
+
+
 def test_disjoint_partial_does_not_displace_another_but_verified_superset_can(tmp_path, capsys):
     src = save_input(tmp_path, article_snapshot())
     _, first = run(capsys, tmp_path, '--input', src)
