@@ -207,6 +207,23 @@ def fetch_lhb(cfg: Config, force: bool = False) -> pd.DataFrame:
 
 
 # --------------------------------------------------------------------------- #
+# 网络来源 + data/inbox 外部文件
+# --------------------------------------------------------------------------- #
+def load_ext(name: str, cfg: Config, force: bool = False) -> tuple[pd.DataFrame, list[str]]:
+    """网络/缓存结果并入 data/inbox/ext 下同类文件；inbox 行不写回网络缓存。
+
+    返回 (合并结果, 被拒文件说明)。被拒文件整份不用，其余照常。
+    """
+    from .inbox import merge_ext
+
+    fetch = {"holder": fetch_holder, "forecast": fetch_forecast, "lhb": fetch_lhb}[name]
+    out, errors = merge_ext(name, fetch(cfg, force=force))
+    if name == "forecast":
+        out["fc_score"] = out["fc_type"].map(_FORECAST_SCORE).fillna(0)
+    return out, errors
+
+
+# --------------------------------------------------------------------------- #
 # 转成日频因子宽表（严格按公告日可用）
 # --------------------------------------------------------------------------- #
 def _to_daily(
@@ -256,9 +273,9 @@ def build_ext_factors(
     cfg: Config, calendar: pd.DatetimeIndex, force: bool = False
 ) -> dict[str, pd.DataFrame]:
     """构造外部数据因子宽表，列名与价格矩阵一致（腾讯风格代码）。"""
-    holder = fetch_holder(cfg, force)
-    forecast = fetch_forecast(cfg, force)
-    lhb = fetch_lhb(cfg, force)
+    holder, _ = load_ext("holder", cfg, force)
+    forecast, _ = load_ext("forecast", cfg, force)
+    lhb, _ = load_ext("lhb", cfg, force)
 
     fac: dict[str, pd.DataFrame] = {}
 

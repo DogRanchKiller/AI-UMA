@@ -655,7 +655,7 @@ def _download_one(code: str, cfg: Config, force: bool, cal: MarketCalendar, sour
             raw = pd.read_csv(path)
             old = _dated_bars(raw, code)
             if 'source' in raw:
-                if not raw.source.isin(['baostock', 'tushare']).all():
+                if not raw.source.isin(['baostock', 'tushare', 'inbox']).all():
                     raise ValueError('缓存含无效来源')
                 old['source'] = raw.set_index(pd.to_datetime(raw.date)).source
             else:
@@ -683,7 +683,8 @@ def _download_one(code: str, cfg: Config, force: bool, cal: MarketCalendar, sour
 
         def prepare():
             incremental = old is not None and not force
-            cross = old is not None and (provider == 'tushare' or old.source.eq('tushare').any())
+            # inbox 行（data/inbox 导入）与 Tushare 一样要按重叠日逐列核对后才能接续。
+            cross = old is not None and (provider == 'tushare' or old.source.ne('baostock').any())
             anchors = old.index[-3:] if incremental else None
             if cross and incremental:
                 traded = old.index[old.volume > 0][-3:]

@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
 RAW_DIR = DATA_DIR / "raw"
 CACHE_DIR = DATA_DIR / "cache"
+INBOX_DIR = DATA_DIR / "inbox"  # 用户放入的外部 CSV/Excel，见 docs/inbox.md
 OUT_DIR = ROOT / "output"
 
 for _d in (DATA_DIR, RAW_DIR, CACHE_DIR, OUT_DIR):
