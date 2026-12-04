@@ -1,7 +1,8 @@
 """体检：四种买点在 2019 年以来主板上的历史表现。
 
-用的是盘后名单同一套判定和卖出规则（patterns），回答「这套做法过去到底赚不赚钱」，
+用的是盘后名单同一套判定和每天记账的那一种卖出规则（patterns），回答「这套做法过去到底赚不赚钱」，
 以及「次日高开 / 低开（集合竞价结果）之后哪种更好」。结果写到 复盘/体检.md。
+同一份历史顺带跑规则实验（rules）：多种买法、卖法在不同情况下的表现，写到 复盘/规则.md。
 
 不是组合回测：每个信号单独算一笔，不考虑资金够不够、同一天能买几只。
 """
@@ -13,7 +14,7 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
-from . import bars, paths, patterns, track
+from . import bars, paths, patterns, rules, track
 from .report import _pctv
 
 KEYS = ['first', 'top', 'ladder', 'pullback', 'breakout', 'all']
@@ -31,10 +32,13 @@ def history(log=print) -> pd.DataFrame:
     return pd.concat([old, new], ignore_index=True)
 
 
-def run(log=print, seed: int = 0) -> pd.DataFrame:
+def load(log=print) -> pd.DataFrame:
     b = history(log)
     log(f'{len(b)} 行，{b["code"].nunique()} 只，{b["date"].min()} 到 {b["date"].max()}；计算形态……')
-    f = patterns.signals(patterns.features(b))
+    return patterns.signals(patterns.features(b))
+
+
+def run(f: pd.DataFrame, log=print, seed: int = 0) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
     parts = []
     for key in KEYS:
@@ -113,16 +117,10 @@ def render(t: pd.DataFrame, generated: datetime) -> str:
 
 
 def main(log=print) -> str:
-    t = run(log)
+    f = load(log)
+    t = run(f, log)
     out = paths.DATA / 'checkup_trades.csv.gz'
     t.drop(columns='row').to_csv(out, index=False, compression='gzip')
-    gaps = _summary(t, 'gap_label')
-    gaps = gaps[gaps['gap_label'] != ''][['list', 'gap_label', 'done', 'rule', 'win']].dropna()
-    gaps = gaps.sort_values(['list', 'gap_label'], key=lambda s: s.map({g: i for i, g in enumerate(track.GAP_ORDER)})
-                            if s.name == 'gap_label' else s)
-    tmp = paths.DATA / 'checkup_gap.csv.tmp'
-    gaps.to_csv(tmp, index=False, encoding='utf-8-sig')
-    os.replace(tmp, paths.DATA / 'checkup_gap.csv')
     total = _summary(t, None)[['list', 'n', 'done', 'rule', 'win']]
     tmp = paths.DATA / 'checkup_total.csv.tmp'
     total.to_csv(tmp, index=False, encoding='utf-8-sig')
@@ -131,4 +129,6 @@ def main(log=print) -> str:
     paths.REPORTS.mkdir(parents=True, exist_ok=True)
     (paths.REPORTS / '体检.md').write_text(text, encoding='utf-8')
     log(f'体检完成：{paths.REPORTS / "体检.md"}')
+    log(f'规则实验：{len(rules.ENTRIES)} 种买法 × {len(rules.EXITS)} 种卖法 × {len(rules.STOPS)} 档止损……')
+    rules.save(rules.run(f, log), (f['date'].min(), f['date'].max()), log)
     return text

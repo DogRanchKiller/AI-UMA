@@ -1,0 +1,440 @@
+"""规则实验：不同情况下，哪种买法、卖法在历史上站得住。
+
+买法、卖法都取自用户自己的习惯（docs/RETROSPECTIVE.md）：
+- 买：当天尾盘（收盘价，涨停股就是排板）、当天盘中碰到涨停就打板（后来炸板的也算买到）、
+  次日开盘（竞价）、次日盘中涨停时打板、次日回落 3% 低吸。
+- 卖：短线的（不涨停就收盘卖、拿到第 2 / 3 天）；「默认拿 3 天，还在上升趋势就放长」的；
+  「趋势没走完就一直拿」的（出现长上影或放量滞涨、盘中跌破前一天最低价、收盘跌破 5 日 / 10 日线、
+  以上见顶信号任一，才卖）。
+- 止损 -7% / -10%。无论哪种卖法，收盘涨停都继续拿；最多拿 60 个交易日；跌停封死卖不出，顺延。
+
+情况只用买入那一刻已经知道的信息：信号当天的情绪、次日开盘高低（竞价结果）、连板数。
+「站得住」：2019–2022、2023–2026 两段分开看都赚钱，都好过「随便买一只用同样做法」，
+每段至少 40 个交易日，全期按天平均的 t 值 ≥ 2；而且按笔平均也赚钱、去掉最好的 5% 交易日两段仍赚钱
+（防止靠一两只暴涨股撑起来）。平均都是「按天平均」：先算每天所有信号的平均，
+再对天平均，免得某一天几百只信号扎堆（比如 2024-09-30）决定结果。
+
+和体检一样，每个信号单独算一笔，不是账户收益。主力净流出、封单、分时、板块联动没有历史数据，这里检验不了。
+"""
+from __future__ import annotations
+
+import os
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+
+from . import paths, patterns, recap, track
+
+ENTRIES = {'close': '当天尾盘买', 'open': '次日开盘买', 'board': '次日涨停时打板', 'dip': '次日回落 3% 低吸',
+           'hit': '当天碰到涨停就打板'}
+EXITS = {'weak': '不涨停就收盘卖', 'hold2': '拿到第 2 天收盘', 'hold3': '拿到第 3 天收盘',
+         'shadow': '出现长上影或放量滞涨才卖', 'prevlow': '盘中跌破前一天最低价才卖',
+         'ma5': '收盘跌破 5 日线才卖', 'ma10': '收盘跌破 10 日线才卖',
+         'combo': '破前低、长上影、放量滞涨、破 5 日线任一才卖',
+         'ext5': '默认拿 3 天，还在 5 日线上升趋势就放长',
+         'ext10': '默认拿 3 天，还在 10 日线上升趋势就放长'}
+DEFAULT_DAYS = 3
+SHORT = ('weak', 'hold2', 'hold3')     # 其余是「趋势没走完就拿」
+STOPS = (-0.07, -0.10)
+SETUPS = ['top', 'ladder', 'first', 'pullback', 'breakout']
+LIMIT_SETUPS = ('top', 'ladder', 'first')   # 信号日收在涨停价，尾盘买就是排板
+# 当天打板：盘中碰到涨停价就按涨停价买，后来炸板的也算买到了。比「只算收盘封住的」更接近实际成交。
+HIT_SETUPS = ['hit_first', 'hit_ladder']
+TITLES = {'top': '最高板（龙头）', 'ladder': '连板（2 板及以上）', 'first': '首板', 'pullback': '涨停后回调',
+          'breakout': '放量突破', 'hit_first': '当天首板打板（昨天没涨停）',
+          'hit_ladder': '当天连板打板（昨天涨停）', 'all': '随便买一只'}
+KINDS = {'all': '不分情况', 'mood': '当天情绪', 'gap': '次日开盘', 'boards': '连板数', 'sealed': '打板之后'}
+INFO_KINDS = ('sealed',)   # 买的时候还不知道，只用来看结果怎么来的，不参与挑做法
+COND_ORDER = ['全部', '偏强', '一般', '偏弱', *track.GAP_ORDER, '2板', '3板', '4板及以上', '封住', '炸板']
+SPLIT = '2023-01-01'
+MIN_DAYS = 40
+MIN_T = 2.0
+TRIM = 0.05
+DIP = 0.97
+SHADOW = 0.03
+SAMPLE_ALL = 0.03
+MAX_HOLD = 60
+W = MAX_HOLD + 2                   # 信号日、买入日、之后最多 60 天
+CURRENT = ('open', 'weak', -0.07)  # 每天记账用的那一种
+FWD = ('o', 'h', 'l', 'c', 'lu_a', 'zt', 'one_word', 'touch', 'open_lu', 'locked', 'below5', 'below10', 'up5', 'up10', 'shadow', 'stall')
+RULES_CSV = 'rules.csv'
+
+
+def prepare(f: pd.DataFrame) -> pd.DataFrame:
+    """在 patterns.signals 的结果上加卖出判断要用的列（原地修改并返回）。"""
+    f['ma5'] = f.groupby('code', sort=False)['c'].transform(lambda s: s.rolling(5).mean())
+    f['below5'] = (f['c'] < f['ma5']).to_numpy(bool)
+    f['below10'] = (f['c'] < f['ma10']).to_numpy(bool)
+    for n in (5, 10):  # 均线向上
+        f[f'up{n}'] = (f[f'ma{n}'] > f.groupby('code', sort=False)[f'ma{n}'].shift()).to_numpy(bool)
+    f['shadow'] = ((f['high'] - np.maximum(f['open'], f['close'])) / f['preclose'] >= SHADOW).to_numpy(bool)
+    f['stall'] = ((f['volume'] >= f['v5'] * 2) & (f['pct'] < 0.02) & ~f['zt']).to_numpy(bool)
+    f['touch'] = f['high'] >= f['lu'] - 1e-3
+    f['open_lu'] = f['open'] >= f['lu'] - 1e-3
+    f['locked'] = (f['high'] - f['low'] < 1e-3) & (f['low'] <= f['ld'] + 1e-3)
+    f['lu_a'] = f['lu'] * f['adj']
+    return f
+
+
+def day_moods(f: pd.DataFrame) -> pd.Series:
+    """每天的情绪，和每日复盘同一标准（recap.mood），只是涨停、炸板由日线推算。"""
+    live = (f['n'] > 5).to_numpy()  # 新股头几天不限涨幅，不算
+    zt = f['zt'].to_numpy(bool) & live
+    touch = f['touch'].to_numpy(bool) & live
+    prev = f.groupby('code', sort=False)['zt'].shift(fill_value=False).to_numpy(bool) & live
+    d = pd.DataFrame({'date': f['date'], 'zt': zt, 'touch': touch})
+    g = d.groupby('date')
+    n_touch = g['touch'].sum()
+    rate = ((n_touch - g['zt'].sum()) / n_touch.where(n_touch > 0)).round(3)
+    avg = (f['pct'][prev] * 100).groupby(f['date'][prev]).mean().reindex(rate.index)
+
+    def one(a, r):
+        return recap.mood({'y_zt_avg': None if pd.isna(a) else a, 'zb_rate': None if pd.isna(r) else r})
+    return pd.Series([one(a, r) for a, r in zip(avg, rate)], index=rate.index)
+
+
+def forward(f: pd.DataFrame, rows) -> dict:
+    """每个信号行往后 W 天的行情矩阵（信号数 × W）；ok 表示那一天还是同一只股票、有行情。"""
+    rows = np.asarray(rows, dtype=np.int64)
+    n = len(f)
+    pos = rows[:, None] + np.arange(W)
+    ok = pos < n
+    pos = np.minimum(pos, n - 1)
+    code = pd.factorize(f['code'])[0]
+    ok &= code[pos] == code[rows][:, None]
+    M = {'ok': ok}
+    for k in FWD:
+        M[k] = f[k].to_numpy()[pos]
+    return M
+
+
+def buy(M: dict, entry: str) -> tuple[int, np.ndarray]:
+    """返回 (买入在第几天：0 = 信号日，1 = 次日, 复权买入价)；买不到、没触发为 NaN。"""
+    if entry == 'close':
+        return 0, np.where(M['one_word'][:, 0], np.nan, M['c'][:, 0])  # 一字板排不到
+    if entry == 'hit':
+        return 0, np.where(M['touch'][:, 0] & ~M['one_word'][:, 0], M['lu_a'][:, 0], np.nan)
+    o, l = M['o'][:, 1], M['l'][:, 1]
+    if entry == 'open':
+        px = np.where(M['open_lu'][:, 1], np.nan, o)                   # 开盘就涨停，买不进
+    elif entry == 'board':
+        px = np.where(M['touch'][:, 1] & ~M['one_word'][:, 1], M['lu_a'][:, 1], np.nan)
+    elif entry == 'dip':
+        level = M['c'][:, 0] * DIP
+        px = np.where(o <= level, o, np.where(l <= level, level, np.nan))
+    else:
+        raise ValueError(entry)
+    return 1, np.where(M['ok'][:, 1], px, np.nan)
+
+
+def gap(M: dict) -> np.ndarray:
+    return np.where(M['ok'][:, 1], M['o'][:, 1] / M['c'][:, 0] - 1, np.nan)
+
+
+def sell(M: dict, b0: int, px: np.ndarray, exit: str, stop: float) -> tuple[np.ndarray, np.ndarray]:
+    """按卖法逐日往后走（A 股 T+1：买入第二天起才能卖）。返回 (扣成本后的收益, 持有天数)；
+    没买到或行情还不够的为 NaN。盘中几个价位同时触发时，按先碰到的（最高的那个）成交，开盘就低于它则按开盘。"""
+    N = len(px)
+    ret, hold = np.full(N, np.nan), np.full(N, np.nan)
+    alive = ~np.isnan(px)
+    stop_px = px * (1 + stop)
+    for k in range(1, MAX_HOLD + 1):
+        t = b0 + k
+        alive &= M['ok'][:, t]                     # 后面没有行情了：结果待定
+        can = alive & ~M['locked'][:, t]           # 跌停封死卖不出，顺延
+        o, l, c = M['o'][:, t], M['l'][:, t], M['c'][:, t]
+        level = np.where(l <= stop_px, stop_px, -np.inf)
+        if exit in ('prevlow', 'combo'):
+            prev_low = M['l'][:, t - 1]
+            level = np.maximum(level, np.where(l < prev_low * (1 - 1e-6), prev_low, -np.inf))
+        intraday = can & (level > -np.inf)
+        last = k == MAX_HOLD
+        rest = can & ~intraday & (~M['zt'][:, t] | last)   # 收盘涨停就继续拿
+        if exit == 'weak':
+            at_close = rest
+        elif exit in ('hold2', 'hold3'):
+            at_close = rest & (k >= int(exit[-1]) or last)
+        elif exit in ('ma5', 'ma10'):
+            at_close = rest & (M['below' + exit[2:]][:, t] | last)
+        elif exit == 'prevlow':
+            at_close = rest & last
+        elif exit == 'shadow':
+            at_close = rest & (M['shadow'][:, t] | M['stall'][:, t] | last)
+        elif exit == 'combo':
+            at_close = rest & (M['shadow'][:, t] | M['stall'][:, t] | M['below5'][:, t] | last)
+        elif exit in ('ext5', 'ext10'):
+            # 前 3 天只在见顶信号时卖；第 3 天起，趋势还在（站在均线上、均线向上、比买价高）才继续拿
+            n = exit[3:]
+            trend = ~M['below' + n][:, t] & M['up' + n][:, t] & (c > px)
+            at_close = rest & (M['shadow'][:, t] | M['stall'][:, t] | last | ((k >= DEFAULT_DAYS) & ~trend))
+        else:
+            raise ValueError(exit)
+        price = np.where(intraday, np.minimum(o, level), c)
+        done = intraday | at_close
+        ret[done] = price[done] / px[done] - 1 - patterns.COST
+        hold[done] = k
+        alive &= ~done
+        if not alive.any():
+            break
+    return ret, hold
+
+
+def _gap_labels(g: np.ndarray) -> np.ndarray:
+    bins = [track.GAPS[0][0]] + [hi for _, hi, _ in track.GAPS]
+    lab = pd.cut(pd.Series(g), bins=bins, right=False, labels=track.GAP_ORDER)
+    return lab.astype(object).where(lab.notna(), '').to_numpy()
+
+
+def _aggregate(base: pd.DataFrame, px, ret, hold, kinds) -> pd.DataFrame:
+    d = base.assign(trig=~np.isnan(px), ret=ret, hold=hold, win=ret > 0)
+    out = []
+    for kind in kinds:
+        x = d.assign(cond='全部') if kind == 'all' else d.drop(columns='cond', errors='ignore').rename(columns={kind: 'cond'})
+        x = x[x['cond'] != '']
+        keys = ['setup', 'cond']
+        s = x.groupby(keys).agg(signals=('trig', 'size'), trig=('trig', 'mean'))
+        tr = x[x['ret'].notna()]
+        s = s.join(tr.groupby(keys).agg(n=('ret', 'size'), trade_mean=('ret', 'mean'), win=('win', 'mean'),
+                                        hold=('hold', 'mean')))
+        daily = tr.groupby(keys + ['half', 'date'])['ret'].mean()
+        full = daily.groupby(level=[0, 1]).agg(['mean', 'std', 'size'])
+        s['mean'], s['days'] = full['mean'], full['size']
+        s['t'] = full['mean'] / (full['std'] / np.sqrt(full['size']))
+        halves = daily.groupby(level=[0, 1, 2]).agg(['mean', 'size'])
+        m = halves['mean'].unstack('half').reindex(columns=['early', 'late'])
+        n = halves['size'].unstack('half').reindex(columns=['early', 'late'])
+        s['early'], s['late'] = m['early'], m['late']
+        s['early_days'], s['late_days'] = n['early'].fillna(0), n['late'].fillna(0)
+        # 去掉最好的 5% 的交易日再算：防止整段结果靠一两只暴涨股撑着
+        top = daily.groupby(level=[0, 1, 2]).rank(ascending=False, pct=True) <= TRIM
+        trim = daily[~top].groupby(level=[0, 1, 2]).mean().unstack('half').reindex(columns=['early', 'late'])
+        s['early_trim'], s['late_trim'] = trim['early'], trim['late']
+        out.append(s.reset_index().assign(kind=kind))
+    return pd.concat(out, ignore_index=True)
+
+
+def _judge(res: pd.DataFrame) -> pd.DataFrame:
+    for col in ('mean', 'early', 'late', 'early_trim', 'late_trim', 'trade_mean', 'win', 'trig'):
+        res[col] = (res[col] * 100).round(2)
+    res['hold'], res['t'] = res['hold'].round(1), res['t'].round(2)
+    for col in ('n', 'days', 'early_days', 'late_days'):
+        res[col] = res[col].fillna(0).astype(int)
+    keys = ['entry', 'exit', 'stop', 'kind', 'cond']
+    base = res[res['setup'] == 'all'].set_index(keys)
+    # 连板数、打板之后这两种情况随便买一只没有，对照用它不分情况的结果；当天打板对照「随便一只尾盘买」
+    own = ~res['kind'].isin(['boards', 'sealed'])
+    idx = pd.MultiIndex.from_arrays([res['entry'].replace('hit', 'close'), res['exit'], res['stop'],
+                                     res['kind'].where(own, 'all'), res['cond'].where(own, '全部')])
+    for col in ('early', 'late', 'mean'):
+        res['base_' + col] = base[col].reindex(idx).to_numpy()
+    res['score'] = res[['early', 'late']].min(axis=1)
+    res['sure'] = ~(res['entry'].isin(['board', 'hit']) | ((res['entry'] == 'close') & res['setup'].isin(LIMIT_SETUPS)))
+    res['positive'] = ((res['early'] > 0) & (res['late'] > 0) & (res['early_days'] >= MIN_DAYS)
+                       & (res['late_days'] >= MIN_DAYS) & (res['t'] >= MIN_T) & (res['trade_mean'] > 0)
+                       & (res['early_trim'] > 0) & (res['late_trim'] > 0))
+    res['stable'] = (res['positive'] & (res['setup'] != 'all') & ~res['kind'].isin(INFO_KINDS)
+                     & (res['early'] > res['base_early']) & (res['late'] > res['base_late']))
+    cols = ['setup', 'kind', 'cond', 'entry', 'exit', 'stop', 'stable', 'sure', 'positive', 'score', 'early', 'late',
+            'base_early', 'base_late', 'mean', 'base_mean', 't', 'trade_mean', 'early_trim', 'late_trim', 'win', 'hold', 'trig', 'n', 'days',
+            'early_days', 'late_days', 'signals']
+    return res[cols]
+
+
+def run(f: pd.DataFrame, log=print, seed: int = 0) -> pd.DataFrame:
+    """f：patterns.signals 之后的历史全量表。返回每个 名单 × 情况 × 买法 × 卖法 × 止损 一行。"""
+    prepare(f)
+    moods = day_moods(f)
+    g = f.groupby('code', sort=False)
+    prev_zt = g['zt'].shift(fill_value=False).to_numpy(bool)
+    prev_boards = g['boards'].shift(fill_value=0).to_numpy()
+    hit = ((f['n'] >= patterns.MIN_BARS) & f['touch'] & ~f['one_word']).to_numpy(bool)
+    masks = {k: f[k].to_numpy(bool) for k in SETUPS} | {'hit_first': hit & ~prev_zt, 'hit_ladder': hit & prev_zt}
+    rng = np.random.default_rng(seed)
+    rows, setup = [], []
+    for key, mask in masks.items():
+        r = np.flatnonzero(mask)
+        rows.append(r)
+        setup += [key] * len(r)
+    pool = np.flatnonzero((f['n'] >= patterns.MIN_BARS).to_numpy())
+    r = np.sort(rng.choice(pool, int(len(pool) * SAMPLE_ALL), replace=False))
+    rows.append(r)
+    setup += ['all'] * len(r)
+    rows, setup = np.concatenate(rows), np.array(setup)
+    M = forward(f, rows)
+    date = pd.Series(f['date'].to_numpy()[rows])
+    is_hit = np.isin(setup, HIT_SETUPS)
+    # 盘中打板时当天情绪还不知道，用前一天的
+    mood = np.where(is_hit, date.map(moods.shift()), date.map(moods))
+    bd = np.where(setup == 'hit_ladder', prev_boards[rows] + 1, f['boards'].to_numpy()[rows])
+    base = pd.DataFrame({'setup': setup, 'date': date.to_numpy(), 'half': np.where(date < SPLIT, 'early', 'late'),
+                         'mood': pd.Series(mood).fillna('不明').to_numpy(), 'gap': _gap_labels(gap(M)),
+                         'boards': [('4板及以上' if b >= 4 else f'{b}板') if s in ('ladder', 'hit_ladder') else ''
+                                    for s, b in zip(setup, bd)],
+                         'sealed': np.where(is_hit, np.where(f['zt'].to_numpy(bool)[rows], '封住', '炸板'), '')})
+    parts = []
+    for entry in ENTRIES:
+        sel = is_hit if entry == 'hit' else ~is_hit
+        b0, px = buy(M, entry)
+        px = np.where(sel, px, np.nan)
+        kinds = (['all', 'mood', 'boards'] + (['gap'] if b0 == 1 else [])  # 尾盘买的时候还不知道次日开盘
+                 + (['sealed'] if entry == 'hit' else []))
+        for exit in EXITS:
+            for stop in STOPS:
+                ret, hold = sell(M, b0, px, exit, stop)
+                parts.append(_aggregate(base[sel], px[sel], ret[sel], hold[sel], kinds)
+                             .assign(entry=entry, exit=exit, stop=stop))
+        log(f'  {ENTRIES[entry]}：算完 {len(EXITS) * len(STOPS)} 种卖法')
+    return _judge(pd.concat(parts, ignore_index=True))
+
+
+def _p(v) -> str:
+    return '—' if v is None or pd.isna(v) else f'{v:+.2f}%'
+
+
+def name(r) -> str:
+    star = '' if r['sure'] else '＊'   # 按涨停价成交：排不到的往往是封得最死、后来最好的那些
+    return f"{ENTRIES[r['entry']]}{star}，{EXITS[r['exit']]}，止损 {abs(r['stop']) * 100:.0f}%"
+
+
+def best(res: pd.DataFrame, setup: str, kind: str, cond: str, k: int = 3, sure: bool = True) -> pd.DataFrame:
+    """站得住的做法，按两段里较差那段排序。sure：只要成交有保证的（不按涨停价买）。"""
+    part = res[(res['setup'] == setup) & (res['kind'] == kind) & (res['cond'] == cond) & res['stable']
+               & (res['sure'] == sure)]
+    return part.sort_values('score', ascending=False).head(k)
+
+
+def describe(r) -> str:
+    """一行说清：做法、两段结果、随便买同样做法的结果。"""
+    return (f"{name(r)}：2019–22 {_p(r['early'])}、2023–26 {_p(r['late'])}"
+            f"（随便买一只同样做法 {_p(r['base_early'])} / {_p(r['base_late'])}），"
+            f"赚钱 {r['win']:.0f}%，平均拿 {r['hold']:.1f} 天")
+
+
+def _cond_title(kind: str, cond: str, setup: str = '') -> str:
+    if kind == 'all':
+        return '不分情况'
+    return f"{'前一天情绪' if kind == 'mood' and setup in HIT_SETUPS else KINDS[kind]}{cond}"
+
+
+def _row(r) -> str:
+    return (f"| {_cond_title(r['kind'], r['cond'], r['setup'])} | {name(r)} | {_p(r['early'])} | {_p(r['late'])} "
+            f"| {_p(r['base_early'])} / {_p(r['base_late'])} | {r['win']:.0f}% | {r['hold']:.1f} "
+            f"| {r['trig']:.0f}% | {r['n']}（{r['days']}天） |")
+
+
+HEADER = ['| 情况 | 做法 | 2019–22 | 2023–26 | 随便买同样做法 | 赚钱比例 | 平均拿几天 | 买到的比例 | 笔数（天数） |',
+          '|---|---|---|---|---|---|---|---|---|']
+
+
+def _sealed(part: pd.DataFrame, top: pd.DataFrame) -> list[str]:
+    """不分情况结果最好的那种做法（没有就用每天记账那种卖法），按打板后封住 / 炸板拆开。"""
+    if len(top):
+        r = top.iloc[0]
+        rule = (r['entry'], r['exit'], r['stop'])
+    else:
+        rule = ('hit', CURRENT[1], CURRENT[2])
+    rows = part[(part['kind'] == 'sealed') & (part['entry'] == rule[0]) & (part['exit'] == rule[1])
+                & (part['stop'] == rule[2])]
+    if rows.empty:
+        return ['没有数据。']
+    return [*HEADER, *[_row(r) for _, r in rows.sort_values('cond', key=lambda c: c.map(COND_ORDER.index)).iterrows()]]
+
+
+def render(res: pd.DataFrame, span: tuple[str, str], generated: datetime, top: int = 3) -> str:
+    tested = res[res['setup'] != 'all']
+    L = ['# 规则实验：不同情况下，哪种买法、卖法站得住（沪深主板）', '',
+         f'数据：{span[0]} 到 {span[1]} 的日线。生成于 {generated:%Y-%m-%d %H:%M}。', '',
+         '不再只用一种固定的买卖规则：把你说过的几种买入时间、几种卖出信号全部组合起来，'
+         '按不同情况分开，找出历史上站得住的做法。', '',
+         '## 怎么算的', '',
+         '- 买法：' + '；'.join(ENTRIES.values()) + '。尾盘买 = 信号当天收盘价；'
+         '当天打板 = 当天盘中碰到涨停价就按涨停价买，后来炸板的也算买到（只用于「当天首板 / 连板打板」两节）；'
+         '次日打板 = 次日盘中碰到涨停价就按涨停价买，'
+         '没碰到不买；低吸 = 次日跌到信号日收盘价 -3% 就买（开盘已经更低按开盘价），没跌到不买。',
+         '- 卖法：' + '；'.join(EXITS.values()) + '。前三种是 1–3 天的短线。'
+         '「默认拿 3 天、上升趋势就放长」：前 3 天只在长上影、放量滞涨或止损时卖；第 3 天起只要收盘还站在均线上、'
+         '均线向上、价格高于买入价就继续拿，否则当天收盘卖。其余几种是「上涨趋势没走完就一直拿」，'
+         '只在出现见顶信号时卖。长上影 = 上影线超过昨收的 3%；放量滞涨 = 量是前 5 日均量 2 倍以上、涨不到 2%、没涨停。',
+         f'- 止损 -7% 和 -10% 各算一遍。所有卖法都是收盘涨停就继续拿；最多拿 {MAX_HOLD} 个交易日；'
+         '跌停封死卖不出，顺延。每笔扣 0.2% 成本。',
+         '- 情况只用买入那一刻已经知道的：信号当天的情绪（偏强 / 一般 / 偏弱，和每天复盘同一标准，历史上由日线推算涨停和炸板）；'
+         '次日开盘高低（竞价结果，只用于次日买的做法）；连板数。当天打板的用前一天的情绪（盘中还不知道当天收盘的情绪）。',
+         '- 收益是按天平均：先算每天所有信号的平均，再对天平均，免得某一天几百只信号扎堆决定结果。',
+         f'- 「站得住」：2019–2022 和 2023–2026 两段分开看都赚钱，两段都好过「随便买一只用同样做法」，'
+         f'每段至少 {MIN_DAYS} 个交易日，全期 t 值 ≥ {MIN_T:.0f}（按天算，粗略说就是不太像运气）；'
+         f'按笔平均也赚钱；去掉最好的 {TRIM * 100:.0f}% 的交易日以后两段仍然赚钱（不是靠一两只暴涨股撑起来的）。',
+         f'- 一共试了 {len(tested)} 个组合（名单 × 情况 × 买法 × 卖法 × 止损），站得住 {int(tested["stable"].sum())} 个。'
+         '试得多总会碰上几个碰巧好看的；两段分开验证能挡掉大部分，挡不掉全部。站得住的意思只是「历史上没被推翻」。', '',
+         '## 这里检验不了的', '',
+         '- 主力净流出就卖：没有历史上每天的主力资金。只能从开始用起每天记账积累（见每日复盘「这些名单以前怎么样」）。',
+         '- 封单大小、分时走势、板块联动、盘中看到的东西：同样没有历史数据。',
+         '- 按涨停价成交的做法（尾盘排板、当天 / 次日打板，标 ＊）单独列：历史日线只知道收在涨停价，不知道你能不能排到。'
+         '实际排不到的往往是封得最死、后来走得最好的，排到的往往是要开板的，所以这类结果偏乐观，不和别的混在一起排。',
+         '- 每个信号单独算一笔，不是账户收益；同一天信号很多时实际只能买几只。', '']
+    for setup in SETUPS + HIT_SETUPS:
+        part = res[res['setup'] == setup]
+        sure = setup not in HIT_SETUPS     # 当天打板一律按涨停价成交，没有「有保证」的
+        cur = part[(part['kind'] == 'all') & (part['entry'] == CURRENT[0]) & (part['exit'] == CURRENT[1])
+                   & (part['stop'] == CURRENT[2])]
+        L += [f'## {TITLES[setup]}', '']
+        if len(cur):
+            c = cur.iloc[0]
+            L += [f"每天记账用的那一种（次日开盘买，不涨停就收盘卖，止损 7%）：2019–22 {_p(c['early'])}，"
+                  f"2023–26 {_p(c['late'])}。", '']
+        L += HEADER
+        for kind in KINDS:
+            for cond in COND_ORDER:
+                cell = part[(part['kind'] == kind) & (part['cond'] == cond)]
+                if cell.empty or cell['n'].max() == 0:
+                    continue
+                if kind in INFO_KINDS:
+                    continue
+                good = best(res, setup, kind, cond, top, sure=sure)
+                if good.empty:
+                    L.append(f'| {_cond_title(kind, cond, setup)} | 没有站得住的做法 | | | | | | | |')
+                else:
+                    L += [_row(r) for _, r in good.iterrows()]
+        if setup in LIMIT_SETUPS:
+            limit = best(res, setup, 'all', '全部', top, sure=False)
+            L += ['', '要按涨停价成交才成立的（尾盘排板、次日打板；成交没保证，结果偏乐观。'
+                  '把盘中碰到涨停、后来炸板的也算进来就不赚了，见下面「当天首板 / 连板打板」两节）：', '']
+            L += ([*HEADER, *[_row(r) for _, r in limit.iterrows()]] if len(limit) else ['没有。'])
+        if setup in HIT_SETUPS:
+            whole = part[part['kind'] == 'all'].sort_values('score', ascending=False)
+            sealed = part[(part['kind'] == 'sealed') & (part['entry'] == 'hit') & (part['exit'] == CURRENT[1])
+                          & (part['stop'] == CURRENT[2])].set_index('cond')['n']
+            if len(whole):
+                L += ['', f'不分情况、结果最好的一种：{describe(whole.iloc[0])}。']
+            if sealed.sum():
+                L.append(f"打板以后炸板的占 {sealed.get('炸板', 0) / sealed.sum() * 100:.0f}%。")
+            L += ['', '打板以后封住和炸板分开看（买的时候不知道，只用来看结果是怎么来的）：', '']
+            L += _sealed(part, whole.head(1))
+        L.append('')
+    alone = res[(res['setup'] == 'all') & res['positive']].sort_values('score', ascending=False).head(5)
+    L += ['## 对照：随便买一只也赚钱的情况', '']
+    if alone.empty:
+        L += ['没有。也就是说，上面站得住的做法，赚的不是「那种行情下买什么都赚」的钱。', '']
+    else:
+        L += ['这些情况下随便买一只用同样做法也赚，说明主要是行情本身，不是名单的功劳：', '', *HEADER]
+        L += [_row(r) for _, r in alone.iterrows()] + ['']
+    return '\n'.join(L) + '\n'
+
+
+def save(res: pd.DataFrame, span: tuple[str, str], log=print) -> str:
+    paths.DATA.mkdir(parents=True, exist_ok=True)
+    tmp = paths.DATA / (RULES_CSV + '.tmp')
+    res.to_csv(tmp, index=False, encoding='utf-8-sig')
+    os.replace(tmp, paths.DATA / RULES_CSV)
+    text = render(res, span, datetime.now())
+    paths.REPORTS.mkdir(parents=True, exist_ok=True)
+    (paths.REPORTS / '规则.md').write_text(text, encoding='utf-8')
+    log(f"规则实验完成：站得住 {int(res['stable'].sum())} 个，见 {paths.REPORTS / '规则.md'}")
+    return text
+
+
+def load(path=None) -> pd.DataFrame | None:
+    path = path or paths.DATA / RULES_CSV
+    if not os.path.exists(path):
+        return None
+    return pd.read_csv(path, encoding='utf-8-sig', dtype={'cond': str})

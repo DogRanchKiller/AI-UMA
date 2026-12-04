@@ -115,3 +115,20 @@ def test_history_line_compares_with_random():
     assert '明显好过「随便买一只」的：最高板' in line and '比随便买还差的：连板' in line
     assert '首板' in line.split('。')[0]
     assert '没有一个名单明显好过' in report._history(h[h['list'] != 'top'])[0]
+
+
+def _rule(**kw):
+    r = dict(setup='pullback', kind='mood', cond='偏强', entry='dip', exit='weak', stop=-0.1, stable=True, sure=True,
+             score=0.8, early=0.8, late=1.1, base_early=0.68, base_late=0.36, win=52.0, hold=1.1)
+    return r | kw
+
+
+def test_daily_report_lists_rules_for_todays_mood():
+    res = pd.DataFrame([_rule(), _rule(setup='first', entry='board', sure=False, score=0.5),
+                        _rule(setup='first', entry='close', sure=False, score=2.0),   # 尾盘排板：盘后已经过去，不列
+                        _rule(setup='ladder', cond='偏弱')])
+    out = '\n'.join(report._rules_today(res, '偏强'))
+    assert '次日回落 3% 低吸，不涨停就收盘卖，止损 10%：2019–22 +0.80%' in out
+    assert '次日涨停时打板＊' in out and '当天尾盘买' not in out
+    assert '**连板**：这种情况下历史上没有站得住的做法' in out
+    assert '还没算' in report._rules_today(None, '偏强')[0]

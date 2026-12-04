@@ -18,7 +18,7 @@ def env(tmp_path, monkeypatch):
                       ('REPORTS', '复盘')):
         monkeypatch.setattr(paths, name, tmp_path / rel)
     monkeypatch.setattr(daily, 'INFO', tmp_path / 'data/info.csv')
-    monkeypatch.setattr(daily, 'CHECKUP_GAP', tmp_path / 'data/checkup_gap.csv')
+    monkeypatch.setattr(daily, 'RULES', tmp_path / 'data/rules.csv')
     monkeypatch.setattr(daily, 'CHECKUP_TOTAL', tmp_path / 'data/checkup_total.csv')
     monkeypatch.delenv('ASHARE_REPORT_COPY_DIR', raising=False)
     monkeypatch.setattr(daily, 'MIN_SNAPSHOT', 1)
@@ -152,3 +152,17 @@ def test_missed_days_are_caught_up(env, monkeypatch):
     assert (env / 'data' / 'daily' / str(prev) / 'summary.json').exists()
     assert not (env / 'data' / 'daily' / str(TODAY) / 'summary.json').exists()
     assert (env / '复盘' / '最新.md').read_text(encoding='utf-8').startswith(f'# {prev.month}月{prev.day}日')
+
+
+def test_gap_hints_from_rules(env):
+    base = dict(kind='gap', exit='weak', stop=-0.07, stable=True, early=1.0, late=0.8, base_early=0.1,
+                base_late=0.0, win=50.0, hold=1.2)
+    res = pd.DataFrame([base | dict(setup='first', cond='高开', entry='open', sure=True, score=0.8),
+                        base | dict(setup='first', cond='高开', entry='board', sure=False, score=2.0),
+                        base | dict(setup='breakout', cond='低开', entry='board', sure=False, score=0.5)])
+    daily._write_csv(res, daily.RULES)
+    rows = pd.DataFrame({'list': ['first', 'first', 'breakout', 'ladder'], 'label': ['高开', '平开', '低开', '高开']})
+    hints = daily.gap_hints(rows)
+    assert hints['first'][0].startswith('平开：历史上没有') and '次日开盘买，' in hints['first'][1]
+    assert '次日涨停时打板＊' in hints['breakout'][0]
+    assert hints['ladder'] == ['高开：历史上没有站得住的做法']

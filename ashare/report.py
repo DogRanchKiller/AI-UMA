@@ -5,6 +5,7 @@ from datetime import date, datetime
 
 import pandas as pd
 
+from . import rules
 from .patterns import PATTERNS
 
 WEEK = '一二三四五六日'
@@ -135,7 +136,7 @@ def auction_section(day: str, rows: pd.DataFrame, hints: dict | None = None) -> 
         out.append(f"| {LIST_TITLES.get(r['list'], r['list'])} | {r['name']} | {r['code'][2:]} | {_pctv(r['pct'])} "
                    f"| {_amt(r['amount'])} | {_num(r['ratio'] * 100 if pd.notna(r['ratio']) else None, '{:.1f}%')} | {r['label']} |")
     if hints:
-        out += ['', '历史上同类名单按次日开盘分组的结果（见 体检.md）：']
+        out += ['', '今早这几种开盘情况下，历史上站得住的做法（见 复盘/规则.md；＊ = 要按涨停价成交，排不排得到没保证）：']
         out += [f'- {LIST_TITLES.get(k, k)}：' + '；'.join(v) for k, v in hints.items()]
     return out + ['']
 
@@ -163,8 +164,34 @@ def _history(h: pd.DataFrame | None) -> list[str]:
     return [line + '名单只是帮你缩小范围，本身不是买入理由；详见 复盘/体检.md。']
 
 
+RULE_LISTS = {'top': '最高板', 'ladder': '连板', 'first': '首板', 'pullback': '涨停后回调', 'breakout': '放量突破',
+              'hit_first': '明天盘中首板打板', 'hit_ladder': '明天盘中连板打板'}
+NEXT_DAY = ('open', 'board', 'dip', 'hit')   # 盘后才看报告：当天尾盘已经过去
+
+
+def _rules_today(res: pd.DataFrame | None, mood: str) -> list[str]:
+    """规则实验里，和今天同样情绪下各名单站得住的做法（每种最多两条，成交有保证的排前面）。"""
+    if res is None or res.empty:
+        return ['还没算：运行一次 `python -m ashare checkup`。']
+    out = [f'今天情绪「{mood}」。历史上同样情绪下，两段（2019–22、2023–26）分开看都赚钱、都好过随便买一只的做法：', '']
+    for key, title in RULE_LISTS.items():
+        part = res[(res['setup'] == key) & (res['kind'] == 'mood') & (res['cond'] == mood) & res['stable']
+                   & res['entry'].isin(NEXT_DAY)]
+        part = part.sort_values(['sure', 'score'], ascending=False).head(2)
+        if part.empty:
+            out.append(f'- **{title}**：这种情况下历史上没有站得住的做法。')
+        else:
+            out.append(f'- **{title}**：')
+            out += [f'  - {rules.describe(r)}' for _, r in part.iterrows()]
+    out += ['', '＊ = 要按涨停价成交，排不排得到没保证，结果偏乐观。尾盘排板（按收盘价买涨停股）历史上看着赚，'
+            '但把盘中碰到涨停、后来炸板的也算上就不赚了，所以这里不列；全部结果见 复盘/规则.md。'
+            '站得住只是「历史上没被推翻」，不是买入信号。']
+    return out
+
+
 def daily(s: dict, trend: list[dict], lists: dict, track_summary, generated: datetime,
-          auction: list[str] | None = None, history: pd.DataFrame | None = None) -> str:
+          auction: list[str] | None = None, history: pd.DataFrame | None = None,
+          rule_res: pd.DataFrame | None = None) -> str:
     L = [f"# {_day(s['day'])} 主板复盘", '']
     if auction:
         L += auction
@@ -197,8 +224,10 @@ def daily(s: dict, trend: list[dict], lists: dict, track_summary, generated: dat
         df = lists[key]
         L += [f'### {title}：{len(df)} 只', '']
         L += (_table(df, cols) if len(df) else ['今天没有。']) + ['']
+    L += ['## 今天这种情绪下，历史上站得住的做法', ''] + _rules_today(rule_res, s['mood']) + ['']
     L += ['## 这些名单以前怎么样', '',
-          '算法：名单出来后的下一个交易日开盘买入；第 2 天起盘中跌到 -7% 止损，收盘涨停就继续拿，'
+          '记账固定用一种做法，为了前后可比一直不变（不代表推荐这种做法，不同做法的比较见上一节）：'
+          '名单出来后的下一个交易日开盘买入；第 2 天起盘中跌到 -7% 止损，收盘涨停就继续拿，'
           '否则当天收盘卖。已扣 0.2% 成本。', ''] + _track(track_summary) + [''] + _history(history) + ['']
     L += ['## 说明', '',
           '- 情绪：昨天涨停的今天平均涨 ≥2% 且炸板率 ≤30% 记「偏强」；平均为负或炸板率 ≥45% 记「偏弱」；其余「一般」。',

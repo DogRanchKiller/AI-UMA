@@ -12,10 +12,10 @@ from datetime import date, datetime, time, timedelta
 
 import pandas as pd
 
-from . import bars, paths, patterns, recap, report, sources, track
+from . import bars, paths, patterns, recap, report, rules, sources, track
 
 INFO = paths.DATA / 'info.csv'      # 代码 → 名称、行业，取自最近的快照
-CHECKUP_GAP = paths.DATA / 'checkup_gap.csv'
+RULES = paths.DATA / rules.RULES_CSV
 CHECKUP_TOTAL = paths.DATA / 'checkup_total.csv'
 MIN_SNAPSHOT = 1000                 # 东财快照少于这么多只，当作没取全，改用腾讯
 
@@ -167,7 +167,7 @@ def publish(day: date, r: dict, f: pd.DataFrame) -> str:
     t = track.evaluate(track.load_picks(), f)
     track.save_track(t)
     text = report.daily(r['summary'], _summaries(str(day)), r['lists'], track.summarize(t), datetime.now(),
-                        history=_read_csv(CHECKUP_TOTAL))
+                        history=_read_csv(CHECKUP_TOTAL), rule_res=rules.load(RULES))
     _write_text(text, paths.REPORTS / f'{day}.md')
     _latest(text)
     return text
@@ -258,15 +258,19 @@ def _prev_recap(before: date) -> str | None:
     return days[0] if days else None
 
 
-def gap_hints() -> dict:
-    """体检里「按次日开盘分组」的结果，给早盘竞价表做参照。"""
-    g = _read_csv(CHECKUP_GAP)
-    if g is None:
+def gap_hints(rows: pd.DataFrame) -> dict:
+    """规则实验里「按次日开盘分组」站得住的做法，只列今早名单里出现的开盘情况；成交有保证的优先。"""
+    res = rules.load(RULES)
+    if res is None:
         return {}
     out = {}
-    for key, part in g[g['list'].isin(list(report.LIST_TITLES))].groupby('list', sort=False):
-        out[key] =[f"{r['gap_label']}后平均 {r['rule']:+.2f}%（赚钱 {r['win']:.0f}%）"
-                    for _, r in part.iterrows()]
+    for key, part in rows.groupby('list', sort=False):
+        for label in [g for g in track.GAP_ORDER if g in set(part['label'])]:
+            good = rules.best(res, key, 'gap', label, 1)
+            if good.empty:
+                good = rules.best(res, key, 'gap', label, 1, sure=False)
+            text = rules.describe(good.iloc[0]) if len(good) else '历史上没有站得住的做法'
+            out.setdefault(key, []).append(f'{label}：{text}')
     return out
 
 
@@ -291,7 +295,7 @@ def auction(now: datetime | None = None) -> date:
     rows['ratio'] = rows['amount'] / rows['code'].map(prev_amt)
     rows['label'] = (rows['pct'] / 100).map(track.gap_label)
     _write_csv(rows, paths.day_dir(day) / 'auction_picks.csv')
-    section = report.auction_section(str(day), rows, gap_hints())
+    section = report.auction_section(str(day), rows, gap_hints(rows))
     base = (paths.REPORTS / f'{prev}.md').read_text(encoding='utf-8')
     title, rest = base.split('\n', 1)
     _latest('\n'.join([title, '', *section, rest.lstrip('\n')]))
