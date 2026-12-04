@@ -1,0 +1,339 @@
+"""四个日常命令：close（盘后复盘）、midday（午间资金）、auction（早盘竞价）、backfill（补历史）。
+
+全部可重跑：同一天再跑一次会覆盖当天的结果，不会重复记账。
+是不是交易日由行情自己的日期判断（快照里的交易日、涨停池返回的日期），不靠节假日表。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from datetime import date, datetime, time, timedelta
+
+import pandas as pd
+
+from . import bars, paths, patterns, recap, report, sources, track
+
+INFO = paths.DATA / 'info.csv'      # 代码 → 名称、行业，取自最近的快照
+CHECKUP_GAP = paths.DATA / 'checkup_gap.csv'
+CHECKUP_TOTAL = paths.DATA / 'checkup_total.csv'
+MIN_SNAPSHOT = 1000                 # 东财快照少于这么多只，当作没取全，改用腾讯
+
+
+class Skip(Exception):
+    """不是该运行的时候（非交易日、时间不对）。退出码 0。"""
+
+
+def log(msg: str) -> None:
+    line = f'[{datetime.now():%m-%d %H:%M:%S}] {msg}'
+    print(line, flush=True)
+    paths.LOG.parent.mkdir(parents=True, exist_ok=True)
+    with open(paths.LOG, 'a', encoding='utf-8') as fh:
+        fh.write(line + '\n')
+
+
+def _write_csv(df: pd.DataFrame, path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + '.tmp')
+    df.to_csv(tmp, index=False, encoding='utf-8-sig')
+    os.replace(tmp, path)
+
+
+def _write_text(text: str, path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + '.tmp')
+    tmp.write_text(text, encoding='utf-8')
+    os.replace(tmp, path)
+
+
+def _read_csv(path):
+    return pd.read_csv(path, dtype={'code': str}, encoding='utf-8-sig') if os.path.exists(path) else None
+
+
+def load_info() -> pd.DataFrame:
+    if not os.path.exists(INFO):
+        return pd.DataFrame(columns=['code', 'name', 'industry'])
+    return _read_csv(INFO).drop_duplicates('code', keep='last').reset_index(drop=True)
+
+
+def _update_info(snap: pd.DataFrame) -> pd.DataFrame:
+    old = load_info()
+    new = snap[['code', 'name', 'industry']].drop_duplicates('code', keep='last').copy()
+    new['industry'] = new['industry'].fillna('')
+    if len(old):
+        keep = old.set_index('code')['industry']
+        new['industry'] = new['industry'].where(new['industry'].fillna('') != '', new['code'].map(keep))
+        new = pd.concat([old[~old['code'].isin(new['code'])], new], ignore_index=True)
+    _write_csv(new.sort_values('code'), INFO)
+    return new
+
+
+def take_snapshot() -> tuple[pd.DataFrame, str]:
+    """东财快照，失败时退回腾讯（没有资金和行业）。返回 (表, 来源)。"""
+    try:
+        snap = sources.snapshot()
+        if len(snap) >= MIN_SNAPSHOT:
+            return snap, '东财'
+        log(f'东财快照只有 {len(snap)} 只，改用腾讯')
+    except Exception as exc:
+        log(f'东财快照失败（{type(exc).__name__}），改用腾讯')
+    codes = load_info()['code'].tolist() or sorted(bars.load()['code'].unique())
+    return sources.snapshot_qq(codes), '腾讯（无主力资金、无行业）'
+
+
+def _data_day(snap: pd.DataFrame) -> date:
+    return snap['trade_date'].mode().iloc[0]
+
+
+def _pools(day: date) -> dict:
+    out = {}
+    zt_ok = False
+    for kind in ('zt', 'zb', 'dt', 'yzt'):  # zt 必须在最前
+        cached = paths.day_dir(day) / f'{kind}.csv'
+        try:
+            got, df = sources.pool(kind, day)
+        except Exception as exc:
+            log(f'{kind} 池取数失败（{type(exc).__name__}）')
+            got, df = None, None
+        if kind == 'zt':
+            zt_ok = got == day
+        elif got is None and df is not None and zt_ok:
+            got = day  # 涨停池查得到，这个池子是空的：那天确实没有（比如没有跌停）
+        if got == day:
+            _write_csv(df, cached)
+            out[kind] = df
+            if len(df):
+                _update_info(df)
+        else:
+            out[kind] = _read_csv(cached)
+    return out
+
+
+def ensure_bars(through: date, log=log) -> pd.DataFrame:
+    """本地日线补到 through（含）为止缺的交易日。"""
+    b = bars.load()
+    if b.empty:
+        start = (through - timedelta(days=220)).isoformat()
+        log(f'本地日线为空，从 {paths.SEED} 起步（{start} 起）')
+        b = bars.seed(start)
+    days = sources.trade_days(date.fromisoformat(b['date'].max()) - timedelta(days=40), through)
+    miss = bars.missing_days(b, days, b['date'].min())
+    if miss:
+        log(f'补日线：{miss[0]} 到 {miss[-1]}，共 {len(miss)} 天')
+        new = bars.fetch_days(sorted(b['code'].unique()), min(miss), max(miss), log)
+        new = new[new['date'].astype(str).isin({str(d) for d in miss})]
+        b = bars.upsert(b, new)
+        bars.save(b)
+    gaps = bars.holes(b, days)[:50]
+    if gaps:
+        log(f'补个股漏掉的日子：{len(gaps)} 处')
+        parts = [bars.fetch_days([code], beg, end, log) for code, beg, end in gaps]
+        parts = [p for p in parts if len(p)]
+        if parts:
+            b = bars.upsert(b, pd.concat(parts, ignore_index=True))
+            bars.save(b)
+    return b
+
+
+def _features(b: pd.DataFrame) -> pd.DataFrame:
+    # 只用最近 120 个交易日，够算形态和名单的事后结果，也快
+    keep = bars.dates(b)[-120:]
+    return patterns.signals(patterns.features(b[b['date'].isin(keep)]))
+
+
+def _summaries(upto: str, n: int = 5) -> list[dict]:
+    rows = []
+    for d in sorted(p.name for p in paths.DAILY.glob('????-??-??') if p.name <= upto)[-n:]:
+        f = paths.DAILY / d / 'summary.json'
+        if f.exists():
+            rows.append(json.loads(f.read_text(encoding='utf-8')))
+    return rows
+
+
+def process_day(day: date, f: pd.DataFrame, snap=None, mid=None, pools=None) -> dict:
+    """整理一天并落盘；返回 recap。"""
+    pools = pools if pools is not None else _pools(day)
+    r = recap.build(str(day), f, pools, snap, mid, load_info())
+    d = paths.day_dir(day)
+    rows = [df.assign(list=k) for k, df in r['lists'].items() if len(df)]
+    _write_csv(pd.concat(rows, ignore_index=True) if rows else pd.DataFrame(columns=['list', *recap.LIST_COLS]),
+               d / 'picks.csv')
+    _write_text(json.dumps(r['summary'], ensure_ascii=False, indent=1, default=str), d / 'summary.json')
+    track.record(str(day), r['lists'])
+    return r
+
+
+def publish(day: date, r: dict, f: pd.DataFrame) -> str:
+    t = track.evaluate(track.load_picks(), f)
+    track.save_track(t)
+    text = report.daily(r['summary'], _summaries(str(day)), r['lists'], track.summarize(t), datetime.now(),
+                        history=_read_csv(CHECKUP_TOTAL))
+    _write_text(text, paths.REPORTS / f'{day}.md')
+    _latest(text)
+    return text
+
+
+def _latest(text: str) -> None:
+    path = paths.REPORTS / '最新.md'
+    _write_text(text, path)
+    target = paths.copy_dir()
+    if target:
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, target / '最新.md')
+        except OSError as exc:
+            log(f'复制到 {target} 失败：{exc}')
+
+
+SOURCE_RANK = {'': 0, '腾讯（无主力资金、无行业）': 1, '东财': 2}
+
+
+def _catch_up(before: date) -> list[date]:
+    """before 之前两周内没整理过的交易日（那几天电脑没开），用涨停池历史和本地日线补上。"""
+    days = [d for d in sources.trade_days(before - timedelta(days=14), before - timedelta(days=1))
+            if d < before and not (paths.day_dir(d) / 'summary.json').exists()]
+    if not days:
+        return []
+    f = _features(ensure_bars(days[-1]))
+    done = []
+    for d in days:
+        if str(d) not in set(f['date']):
+            log(f'{d} 本地没有日线，补不了')
+            continue
+        r = process_day(d, f, _read_csv(paths.day_dir(d) / 'market.csv'), _read_csv(paths.day_dir(d) / 'midday.csv'))
+        done.append((d, r))
+        log(f"补上没整理的 {d}：情绪{r['summary']['mood']}，涨停{r['summary']['zt']}")
+    if done:
+        publish(done[-1][0], done[-1][1], f)
+    return [d for d, _ in done]
+
+
+def close(force: bool = False, now: datetime | None = None) -> date:
+    now = now or datetime.now()
+    snap, src = take_snapshot()
+    day = _data_day(snap)
+    if day == now.date() and now.time() < time(15, 0) and not force:
+        _catch_up(day)
+        raise Skip('还没收盘，15:00 之后再跑')
+    d = paths.day_dir(day)
+    if (d / 'summary.json').exists() and not force:
+        before = (d / 'source.txt').read_text(encoding='utf-8').strip() if (d / 'source.txt').exists() else ''
+        if SOURCE_RANK.get(src, 0) <= SOURCE_RANK.get(before, 0):
+            raise Skip(f'{day} 已经整理过')
+    _catch_up(day)
+    log(f'收盘复盘 {day}，快照 {len(snap)} 只（{src}）')
+    _write_csv(snap, d / 'market.csv')
+    _write_text(src, d / 'source.txt')
+    _update_info(snap)
+    b = ensure_bars(day - timedelta(days=1))
+    b = bars.upsert(b, bars.from_snapshot(snap, day))
+    bars.save(b)
+    f = _features(b)
+    mid = _read_csv(d / 'midday.csv')
+    r = process_day(day, f, snap, mid)
+    publish(day, r, f)
+    s = r['summary']
+    log(f"完成：情绪{s['mood']}，涨停{s['zt']}，首板{len(r['lists']['first'])}，"
+        f"回调{len(r['lists']['pullback'])}，突破{len(r['lists']['breakout'])}")
+    return day
+
+
+def midday(now: datetime | None = None) -> date:
+    now = now or datetime.now()
+    if not time(11, 30) <= now.time() < time(13, 0):
+        raise Skip('午间快照只在 11:30–13:00 之间取')
+    snap, src = take_snapshot()
+    day = _data_day(snap)
+    if day != now.date():
+        raise Skip('今天不是交易日')
+    if src != '东财':
+        raise Skip('东财不可用，午间没有主力资金数据，跳过')
+    _write_csv(snap[['code', 'name', 'pct', 'amount', 'net_main']], paths.day_dir(day) / 'midday.csv')
+    log(f'午间快照 {day}：{len(snap)} 只，主板主力净额 {snap["net_main"].sum() / 1e8:+.1f} 亿')
+    return day
+
+
+def _prev_recap(before: date) -> str | None:
+    days = [d['day'] for d in _summaries(str(before - timedelta(days=1)), 1)]
+    return days[0] if days else None
+
+
+def gap_hints() -> dict:
+    """体检里「按次日开盘分组」的结果，给早盘竞价表做参照。"""
+    g = _read_csv(CHECKUP_GAP)
+    if g is None:
+        return {}
+    out = {}
+    for key, part in g[g['list'].isin(list(report.LIST_TITLES))].groupby('list', sort=False):
+        out[key] =[f"{r['gap_label']}后平均 {r['rule']:+.2f}%（赚钱 {r['win']:.0f}%）"
+                    for _, r in part.iterrows()]
+    return out
+
+
+def auction(now: datetime | None = None) -> date:
+    now = now or datetime.now()
+    if not time(9, 25) <= now.time() < time(9, 30):
+        raise Skip('竞价结果只在 9:25–9:30 之间取')
+    snap, src = take_snapshot()
+    day = _data_day(snap)
+    if day != now.date():
+        raise Skip('今天不是交易日')
+    _write_csv(snap[['code', 'name', 'pct', 'close', 'amount']], paths.day_dir(day) / 'auction.csv')
+    _catch_up(day)  # 昨天盘后没跑的话先补上，不然没有名单可对照
+    prev = _prev_recap(day)
+    if not prev:
+        raise Skip('没有前一个交易日的复盘，竞价表无从对照')
+    picks = _read_csv(paths.DAILY / prev / 'picks.csv')
+    market = _read_csv(paths.DAILY / prev / 'market.csv')
+    rows = picks[picks['list'].isin(['ladder', 'first', 'pullback', 'breakout'])][['list', 'code', 'name']]
+    rows = rows.merge(snap[['code', 'pct', 'amount']], on='code', how='inner')
+    prev_amt = market.set_index('code')['amount'] if market is not None else pd.Series(dtype=float)
+    rows['ratio'] = rows['amount'] / rows['code'].map(prev_amt)
+    rows['label'] = (rows['pct'] / 100).map(track.gap_label)
+    _write_csv(rows, paths.day_dir(day) / 'auction_picks.csv')
+    section = report.auction_section(str(day), rows, gap_hints())
+    base = (paths.REPORTS / f'{prev}.md').read_text(encoding='utf-8')
+    title, rest = base.split('\n', 1)
+    _latest('\n'.join([title, '', *section, rest.lstrip('\n')]))
+    log(f'竞价 {day}：对照 {prev} 名单 {len(rows)} 只（{src}）')
+    return day
+
+
+def backfill(n: int = 15, force: bool = False) -> list[date]:
+    """用涨停池历史（约一个月）和本地日线，把最近 n 个交易日的复盘补出来。"""
+    today = date.today()
+    days = sources.trade_days(today - timedelta(days=n * 2 + 20), today)
+    if days and days[-1] == today and datetime.now().time() < time(15, 0):
+        days = days[:-1]
+    days = days[-n:]
+    if len(load_info()) < MIN_SNAPSHOT:  # 第一次用：先取一次快照，拿到全部名称和行业
+        _update_info(take_snapshot()[0])
+    b = ensure_bars(days[-1])
+    f = _features(b)
+    done = []
+    for d in days:
+        if (paths.day_dir(d) / 'summary.json').exists() and not force:
+            continue
+        if str(d) not in set(f['date']):
+            log(f'{d} 本地没有日线，跳过')
+            continue
+        snap = _read_csv(paths.day_dir(d) / 'market.csv')
+        mid = _read_csv(paths.day_dir(d) / 'midday.csv')
+        r = process_day(d, f, snap, mid)
+        done.append(d)
+        log(f"补 {d}：情绪{r['summary']['mood']}，涨停{r['summary']['zt']}")
+    last = days[-1]
+    summary = paths.day_dir(last) / 'summary.json'
+    if summary.exists():
+        r = {'summary': json.loads(summary.read_text(encoding='utf-8')), 'lists': _lists(last)}
+        publish(last, r, f)
+    return done
+
+
+def _lists(day: date) -> dict:
+    p = _read_csv(paths.day_dir(day) / 'picks.csv')
+    out = {}
+    for key in ('ladder', 'first', 'pullback', 'breakout'):
+        part = p[p['list'] == key].drop(columns='list') if p is not None else pd.DataFrame(columns=recap.LIST_COLS)
+        out[key] = part.reset_index(drop=True)
+    return out

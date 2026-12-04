@@ -1,0 +1,40 @@
+"""HTTP 取数：先直连，失败再走系统代理。
+
+本机环境变量里配了本地代理（HTTP_PROXY），东财接口经代理时常报 ProxyError；
+国内行情站直连更稳，所以默认 trust_env=False，直连失败才退回系统代理。
+"""
+from __future__ import annotations
+
+import time
+
+import requests
+
+HEADERS = {'User-Agent': 'Mozilla/5.0', 'Referer': 'https://quote.eastmoney.com/'}
+TIMEOUT = 10
+RETRIES = 3
+
+_sessions: dict[bool, requests.Session] = {}
+
+
+def _session(trust_env: bool) -> requests.Session:
+    if trust_env not in _sessions:
+        s = requests.Session()
+        s.trust_env = trust_env
+        s.headers.update(HEADERS)
+        _sessions[trust_env] = s
+    return _sessions[trust_env]
+
+
+def get_json(url: str, params: dict | None = None, *, retries: int = RETRIES):
+    """GET 并解析 JSON；每轮先直连再代理，全部失败抛出最后一个异常。"""
+    last = None
+    for attempt in range(retries):
+        for trust_env in (False, True):
+            try:
+                r = _session(trust_env).get(url, params=params, timeout=TIMEOUT)
+                r.raise_for_status()
+                return r.json()
+            except (requests.RequestException, ValueError) as exc:
+                last = exc
+        time.sleep(0.5 * (attempt + 1))
+    raise last
