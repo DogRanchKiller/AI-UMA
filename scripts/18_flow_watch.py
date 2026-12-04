@@ -354,6 +354,10 @@ def _prefer(attempt, previous, day_dir):
         return True  # 同一已核输入换 limit 或规则重算；旧成品仍在不可变版本目录。
     if attempt['coverage'] == 'full':
         return attempt['eligible_rows'] >= previous['eligible_rows']
+    # 全行情只缺少数无报价个股时也是 partial，但它是逐只取数的全清单，比文章披露的榜内样本完整；
+    # 有效行更多才换，反方向（文章顶替全行情）仍走下方超集规则，不会成立。
+    if 'articles' in old['evidence'] and 'articles' not in new['evidence']:
+        return attempt['eligible_rows'] > previous['eligible_rows']
     # 同一局部样本可增加原始凭据字段、重算规则；不同局部样本只在旧证据完整保留且有效行增加时升级。
     old_facts, new_facts = _source_facts(old), _source_facts(new)
     if old_facts is None or new_facts is None or not _includes(new_facts, old_facts):

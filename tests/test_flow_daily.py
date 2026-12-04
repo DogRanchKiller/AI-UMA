@@ -452,6 +452,20 @@ def test_auto_rerun_with_more_articles_upgrades_despite_different_discovery_trai
     assert smaller['publication'] == 'retained' and smaller['current'] == bigger['current']
 
 
+def test_market_partial_with_more_rows_replaces_article_sample_but_never_the_reverse(tmp_path, capsys):
+    src = save_input(tmp_path, article_snapshot((ARTICLE, SECOND_ARTICLE)))
+    _, articles = run(capsys, tmp_path, '--input', src)
+    save_input(tmp_path, snapshot())  # 全行情但只有 1 只有效：不比 2 只文章样本多
+    _, thinner = run(capsys, tmp_path, '--input', src)
+    assert thinner['publication'] == 'retained' and thinner['current'] == articles['current']
+    save_input(tmp_path, snapshot(codes=('600000', '600001', '600002')))
+    _, market = run(capsys, tmp_path, '--input', src)
+    assert market['publication'] == 'published' and market['current']['eligible_rows'] == 3
+    save_input(tmp_path, article_snapshot((ARTICLE, SECOND_ARTICLE)))
+    _, back = run(capsys, tmp_path, '--input', src)
+    assert back['publication'] == 'retained' and back['current'] == market['current']
+
+
 def test_disjoint_partial_does_not_displace_another_but_verified_superset_can(tmp_path, capsys):
     src = save_input(tmp_path, article_snapshot())
     _, first = run(capsys, tmp_path, '--input', src)
