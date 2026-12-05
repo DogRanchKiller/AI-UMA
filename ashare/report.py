@@ -47,6 +47,8 @@ def _flow(r) -> str:
 
 def headline(s: dict) -> str:
     parts = [f"涨停 {s['zt']} 家，跌停 {s['dt']} 家"]
+    if s.get('zb') is not None:
+        parts.append(f"炸板 {s['zb']} 家")
     if s.get('zb_rate') is not None:
         parts.append(f"炸板率 {_rate(s['zb_rate'])}（摸到涨停又被砸开的比例）")
     line = '，'.join(parts) + '。'

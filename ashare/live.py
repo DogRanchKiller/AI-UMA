@@ -268,7 +268,8 @@ async function run(k) {
   } catch (e) {
     s.fails += 1;
     s.error = why(e, k);
-    s.next = Math.max(nextAt(Date.now(), s.day), Date.now() + Math.min(MIN * 2 ** (s.fails - 1), 10 * MIN));
+    // 取不到不等于休市：按手上没有数据排下一次，不然 9:35 以后断一次网就要等到下一个交易日
+    s.next = Math.max(nextAt(Date.now(), ''), Date.now() + Math.min(MIN * 2 ** (s.fails - 1), 10 * MIN));
   }
   s.busy = false;
   lockButton();
@@ -299,6 +300,8 @@ const val = v => '<b class="' + tone(v) + '">' + yi(v) + '</b>';
 const md = d => d.slice(5) + ' 周' + WEEK[new Date(d + 'T00:00:00Z').getUTCDay()];
 const hms = ms => new Date(ms + H8).toISOString().slice(11, 19);
 const hm = ms => hms(ms).slice(0, 5);
+// 不是今天的数据时写清是哪一刻的：取数时那天已经收盘就写「收盘」，不然写当时取数的时刻（比如页面在后台放了一夜、今天还没取到）
+const asOf = s => md(s.day) + (bj(s.at).day > s.day || bj(s.at).min >= 900 ? ' 收盘' : ' ' + hm(s.at) + ' 时');
 const abs1 = v => (Math.abs(v) >= 1000 ? Math.abs(v).toFixed(0) : Math.abs(v).toFixed(1)) + ' 亿';
 const way = v => v > 0 ? '流入' : '流出';
 const amt = v => Math.abs(v) < CFG.flat ? '基本没动' : way(v) + ' ' + abs1(v);
@@ -478,7 +481,7 @@ function moodLines() {
 function listLines() {
   const d = S.data, q = S.quotes, rows = uniqueRows();
   if (!d) return ['没有名单数据。'];
-  if (!rows.length) return [md(d.day) + ' 没有选出名单。'];
+  if (!rows.length) return [d.day ? md(d.day) + ' 没有选出名单。' : '还没有复盘，没有名单。'];
   const head = rows.length + ' 只（' + LISTS.map(([k, t]) => [t, listRows().filter(r => r.list === k).length])
     .filter(x => x[1]).map(x => x[0] + ' ' + x[1]).join('、') + '）';
   if (!q.data) return [head + '：' + (q.error ? '行情取不到，' + esc(q.error) : '正在取行情…')];
@@ -493,7 +496,7 @@ function listLines() {
     const part = ofList(k);
     if (!part.length) return '';
     return t + ' ' + part.length + ' 只' + (k === 'ladder' || k === 'first'
-      ? '继续涨停 ' + part.filter(x => state(x) === 'zt').length + ' 只' : '平均 ' + pc(mean(part.map(x => x.pct))));
+      ? (fresh() ? '继续涨停 ' : '现在封住涨停 ') + part.filter(x => state(x) === 'zt').length + ' 只' : '平均 ' + pc(mean(part.map(x => x.pct))));
   }).filter(Boolean);
   if (per.length) lines.push(per.join('；') + '。');
   return lines;
@@ -531,13 +534,16 @@ function listChanges() {
 function changeLines() {
   const p = poolChanges(), l = listChanges();
   if (!p && !l) return null;
-  const at = Math.min(...[p, l].filter(Boolean).map(x => x.at)), lines = [];
+  const lines = [];
   if (p) lines.push('全市场新封涨停 ' + p.sealed + ' 只' + (p.resealed ? '（其中回封 ' + p.resealed + ' 只）' : '') +
                     '，新炸板 ' + p.broke + ' 只，新跌停 ' + p.fell + ' 只' + (p.opened ? '，打开跌停 ' + p.opened + ' 只' : '') + '。');
   if (l) lines.push(l.ev.length ? '名单里：' + l.ev.slice(0, 8).map(([name, t, c]) => esc(name) + ' <span class="' + c + '">' +
                     t + '</span>').join('；') + (l.ev.length > 8 ? '；另有 ' + (l.ev.length - 8) + ' 只有变化' : '') + '。'
                                   : '名单里没有封住、炸开、跌停的变化，封单也没有翻倍或减半的。');
-  lines[0] = '和 ' + hm(at) + ' 比：' + lines[0];
+  const at = [p, l].filter(Boolean).map(x => hm(x.at));
+  lines[0] = '和 ' + at[0] + ' 比：' + lines[0];
+  // 池子和名单行情各自拿更早的一次来比，两次不是同一分钟时名单那句另写
+  if (at.length === 2 && at[1] !== at[0]) lines[1] = lines[1].replace(/^名单里/, '名单里（和 ' + at[1] + ' 比）');
   return lines;
 }
 """
@@ -554,10 +560,14 @@ function statusBox() {
                         p === 'pre' ? '还没开盘 · 9:30 以后每分钟更新' : '已收盘';
   else if (p === 'pre' || (trading && now.min < 575)) {
     text = (p === 'pre' ? '还没开盘' : '等今天第一分钟的数据') + ' · 先显示 ' + md(latest) + ' 的数据';
-  } else text = '休市 · 显示最近一个交易日 ' + md(latest) + ' 的数据';
+  } else if (p === 'closed' || keys.some(k => S[k].day && S[k].at && bj(S[k].at).day === now.day && bj(S[k].at).min >= 575)) {
+    // 周末，或者今天 9:35 以后取到了、给的还是旧数据
+    text = '休市 · 显示最近一个交易日 ' + md(latest) + ' 的数据';
+  } else text = '今天的数据还没取到 · 先显示 ' + md(latest) + ' 的数据';
   const errs = keys.filter(k => S[k].error).map(k => {
     const s = S[k], again = s.next - Date.now() <= 15 * MIN ? '，' + hm(s.next) + ' 自动再试' : '，可以按「现在刷新」再试';
-    return '<li>' + SOURCES[k][0] + '：' + esc(s.error) + again + (s.at ? '。显示的是 ' + hm(s.at) + ' 取到的数' : '') + '</li>';
+    const got = s.at ? (bj(s.at).day === now.day ? '' : md(bj(s.at).day) + ' ') + hm(s.at) : '';
+    return '<li>' + SOURCES[k][0] + '：' + esc(s.error) + again + (got ? '。显示的是 ' + got + ' 取到的数' : '') + '</li>';
   });
   if (CFG.online && S.dataError) errs.push('<li>名单和点评：' + esc(S.dataError) + '</li>');
   $('status').className = 'status ' + (errs.length ? 'bad' : live && trading ? 'live' : 'idle');
@@ -725,7 +735,7 @@ function poolBox() {
       if (g && g[0] === x.boards) g[1].push(x.name); else groups.push([x.boards, [x.name]]);
     }
     const names = ns => ns.slice(0, 8).map(esc).join('、') + (ns.length > 8 ? ' 等 ' + ns.length + ' 只' : '');
-    lines.push('<b>' + (p.day === today() ? '现在封住的连板' : md(p.day) + ' 收盘封住的连板') + '</b>' +
+    lines.push('<b>' + (p.day === today() ? '现在封住的连板' : asOf(p) + '封住的连板') + '</b>' +
       (groups.length ? groups.map(([b, ns]) => '<span class="lb">' + b + ' 板</span>' + names(ns)).join('；') : '没有') +
       '；首板 ' + d.zt.filter(x => x.boards < 2).length + ' 只。');
     const y = yzt(p.day);
@@ -758,13 +768,13 @@ function stockRow(r, x, b) {
 function listBox() {
   const d = S.data, q = S.quotes, b = base('quotes'), body = $('list-body');
   if (!d || !listRows().length) {
-    body.innerHTML = '<p class="empty">' + (d ? md(d.day) + ' 没有选出名单。' : '没有名单数据。') + '</p>';
+    body.innerHTML = '<p class="empty">' + (!d ? '没有名单数据。' : d.day ? md(d.day) + ' 没有选出名单。' : '还没有复盘，没有名单。') + '</p>';
     $('list-note').textContent = '';
     return;
   }
   const same = q.data && !(q.day > d.day);
   $('list-note').textContent = md(d.day) + ' 收盘选的' + (q.at ? ' · 腾讯行情 ' + hms(q.at) : '') +
-    (same ? ' · 下面是它们 ' + md(q.day) + ' 收盘的样子' : '') + (b ? ' · 封单变化和 ' + hm(b.at) + ' 比' : '');
+    (same ? ' · 下面是它们 ' + asOf(q) + '的样子' : '') + (b ? ' · 封单变化和 ' + hm(b.at) + ' 比' : '');
   body.innerHTML = LISTS.map(([k, t]) => {
     const rows = listRows().filter(r => r.list === k).map(r => ({r, x: q.data ? q.data.get(r.code) : null}));
     if (!rows.length) return '';
@@ -870,7 +880,9 @@ async function fetchBox() {
   const r = await fetch('data.json?' + Date.now(), {cache: 'no-store'});
   if (!r.ok) throw new Error('HTTP ' + r.status);
   const box = await r.json();
-  if (!box || box.v !== 1) throw new Error('format');
+  const isB64 = s => typeof s === 'string' && s.length % 4 === 0 && /^[A-Za-z0-9+\/]+={0,2}$/.test(s);
+  if (!box || box.v !== 1 || !(Number.isInteger(box.iter) && box.iter > 0) ||
+      !['salt', 'nonce', 'data', 'tag'].every(k => isB64(box[k]))) throw new Error('format');
   return box;
 }
 
@@ -902,7 +914,7 @@ async function loadData() {
   try {
     const box = await fetchBox();
     if (S.keyFor !== box.salt + '/' + box.iter) { gate('密码换过了，请输入新密码。'); return false; }
-    if (S.box && box.data === S.box.data) { S.dataError = ''; return true; }
+    if (S.box && ['data', 'nonce', 'tag'].every(k => box[k] === S.box[k])) { S.dataError = ''; return true; }
     const data = await unseal(box, S.key);
     if (data) take(box, data);
     else if (S.box) S.dataError = '新的 data.json 校验不过，先用之前的';
@@ -952,7 +964,7 @@ $('gate') && $('gate').addEventListener('submit', async e => {
   try {
     const box = await fetchBox(), raw = await derive($('pw').value, box.salt, box.iter), data = await unseal(box, raw);
     if (!data) {
-      msg.textContent = '密码不对。';
+      msg.textContent = '密码不对。确认没输错的话，可能是网站上的数据文件坏了，过几分钟再试。';
     } else {
       Object.assign(S, {key: raw, keyFor: box.salt + '/' + box.iter, dataAt: Date.now()});
       saveKey(box, raw);

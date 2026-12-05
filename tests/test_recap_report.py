@@ -81,6 +81,14 @@ def test_mood_thresholds():
     assert recap.mood({'y_zt_avg': None, 'zb_rate': 0.35}) == '不明'
 
 
+def test_headline_with_and_without_zb_count():
+    summary = dict(zt=32, dt=2, zb=25, zb_rate=0.44, mood='一般')
+    prefix = '**今天情绪：一般**。涨停 32 家，跌停 2 家，'
+    rate = '炸板率 44%（摸到涨停又被砸开的比例）。'
+    assert report.headline(summary) == prefix + '炸板 25 家，' + rate
+    assert report.headline({**summary, 'zb': None}) == prefix + rate
+
+
 def test_daily_report_renders_all_sections():
     r = recap.build(DAY, _market(), {}, _snap(), None, INFO)
     picks = pd.concat([df.assign(date=DAY, list=k) for k, df in r['lists'].items() if len(df)])

@@ -85,6 +85,47 @@ def test_close_end_to_end_then_skip_on_holiday(env, monkeypatch):
         daily.close(now=datetime(TODAY.year, TODAY.month, TODAY.day, 20) + pd.Timedelta(days=1))
 
 
+@pytest.fixture
+def unpublished_day(env, monkeypatch):
+    _use(monkeypatch, _snap())
+    _pool_has(monkeypatch, TODAY, _snap())
+    # 只复现当天的发布失败，不补跑历史日。
+    monkeypatch.setattr(sources, 'trade_days', lambda beg, end: [])
+
+    def locked(t):
+        raise PermissionError('track.csv')
+
+    with monkeypatch.context() as m:
+        m.setattr(daily.track, 'save_track', locked)
+        with pytest.raises(PermissionError, match='track.csv'):
+            daily.close(now=_at(TODAY, 15, 40))
+    assert (paths.day_dir(TODAY) / 'summary.json').exists()
+    assert not (paths.REPORTS / f'{TODAY}.html').exists()
+    return paths.day_dir(TODAY)
+
+
+def test_close_retries_unpublished_day(unpublished_day):
+    assert daily.close(now=_at(TODAY, 18)) == TODAY
+    assert all((paths.REPORTS / f'{TODAY}.{ext}').is_file() for ext in ('md', 'html'))
+
+
+def test_close_retry_keeps_eastmoney_snapshot(unpublished_day, monkeypatch):
+    market = unpublished_day / 'market.csv'
+    saved = market.read_bytes()
+
+    def down(secids=None):
+        raise ConnectionError('blocked')
+
+    monkeypatch.setattr(sources, 'snapshot', down)
+    monkeypatch.setattr(sources, 'snapshot_qq', lambda codes: _snap().assign(net_main=float('nan'), industry=''))
+    monkeypatch.setattr(sources, 'trade_days', lambda beg, end: [TODAY] if beg <= TODAY <= end else [])
+    monkeypatch.setattr(bars, 'fetch_days', lambda *args: pytest.fail('已保存当天日线，不应重取'))
+    assert daily.close(now=_at(TODAY, 18)) == TODAY
+    assert all((paths.REPORTS / f'{TODAY}.{ext}').is_file() for ext in ('md', 'html'))
+    assert (unpublished_day / 'source.txt').read_text(encoding='utf-8') == '东财'
+    assert market.read_bytes() == saved
+
+
 def _page_data():
     html = (paths.REPORTS / '盘中.html').read_text(encoding='utf-8')
     raw = html.split('<script type="application/json" id="page-data">', 1)[1].split('</script>', 1)[0]
@@ -146,6 +187,35 @@ def test_auction_prepends_section_to_latest(env, monkeypatch):
     page = (env / '复盘' / '最新.html').read_text(encoding='utf-8')
     assert page.index('id="auction"') < page.index('id="mood"') and '<span class="up">+4.00%</span>' in page
     assert web.AUCTION_SLOT in (env / '复盘' / f'{TODAY}.html').read_text(encoding='utf-8')   # 前一天的网页不动
+
+
+def test_auction_ratio_uses_picks_fallback(env, monkeypatch):
+    prev = date.fromisoformat(HIST[-1])
+    _pool_has(monkeypatch, prev, _snap(day=prev, pct=(10.0, 10.0, -1.0)))  # 两只首板昨成交各 3000 万
+    _use(monkeypatch, _snap().assign(amount=1.5e6))
+    daily.auction(now=_at(TODAY, 9, 26))  # 昨天没跑，竞价先补出昨天名单
+    market = paths.day_dir(prev) / 'market.csv'
+    assert not market.exists()
+    out = paths.day_dir(TODAY) / 'auction_picks.csv'
+    rows = pd.read_csv(out)
+    assert rows.columns.tolist() == ['list', 'code', 'name', 'pct', 'amount', 'ratio', 'label']
+    assert rows.set_index('code')['ratio'].to_dict() == {CODES[0]: 0.05, CODES[1]: 0.05}
+
+    daily._write_csv(pd.DataFrame({'code': [CODES[0]], 'amount': [1.5e7]}), market)
+    daily.auction(now=_at(TODAY, 9, 26))
+    assert pd.read_csv(out).set_index('code')['ratio'].to_dict() == {CODES[0]: 0.1, CODES[1]: 0.05}
+
+
+@pytest.mark.parametrize('missing', ['md', 'html'])
+def test_auction_skips_missing_report(env, monkeypatch, missing):
+    prev = date.fromisoformat(HIST[-1])
+    _use(monkeypatch, _snap(day=prev))
+    daily.close(now=_at(prev, 15, 40))
+    (paths.REPORTS / f'{prev}.{missing}').unlink()
+    _use(monkeypatch, _snap())
+    monkeypatch.setattr(sources, 'pool', lambda *args: pytest.fail('竞价不应补取历史池'))
+    with pytest.raises(daily.Skip, match=f'{prev} 的复盘没生成'):
+        daily.auction(now=_at(TODAY, 9, 26))
 
 
 def test_auction_table_capped_per_list(env, monkeypatch):
@@ -296,6 +366,37 @@ def test_close_rerun_refetches_missing_zt_pool(env, monkeypatch):
     assert pd.read_csv(d / 'market.csv', encoding='utf-8-sig')['net_main'].notna().all()
     with pytest.raises(daily.Skip):
         daily.close(now=_at(TODAY, 18, 30))
+
+
+def test_close_retries_missing_zb(env, monkeypatch):
+    snap = _snap()
+    _use(monkeypatch, snap)
+    _pool_has(monkeypatch, TODAY, snap)
+    pool = sources.pool
+
+    def with_yzt(kind, day):
+        if day == TODAY and kind == 'yzt':
+            return day, snap.iloc[:1].assign(y_boards=1)
+        if day == TODAY and kind == 'zb':
+            return None, pd.DataFrame(columns=['code'])
+        return pool(kind, day)
+
+    def missing_zb(kind, day):
+        if day == TODAY and kind == 'zb':
+            raise sources.PoolError('zb 池回包不完整')
+        return with_yzt(kind, day)
+
+    monkeypatch.setattr(sources, 'pool', missing_zb)
+    daily.close(now=_at(TODAY, 15, 40))
+    d = paths.day_dir(TODAY)
+    assert (d / 'zt.csv').exists() and not (d / 'zb.csv').exists()
+    assert _summary(TODAY)['mood'] == '不明'
+
+    monkeypatch.setattr(sources, 'pool', with_yzt)
+    assert daily.close(now=_at(TODAY, 18)) == TODAY
+    assert pd.read_csv(d / 'zb.csv').empty
+    summary = _summary(TODAY)
+    assert summary['zb'] == 0 and summary['mood'] == '偏强'
 
 
 def test_next_close_rebuilds_day_without_zt_pool(env, monkeypatch):

@@ -12,6 +12,7 @@ import time
 from datetime import date, datetime
 
 import pandas as pd
+from requests import HTTPError
 
 from . import board
 from .net import get_json
@@ -63,11 +64,14 @@ QQ = 'https://qt.gtimg.cn/q='
 def _qq(codes: list[str]) -> list[dict]:
     from .net import _session
 
-    text = _session(False).get(QQ + ','.join(codes), timeout=10).text
+    response = _session(False).get(QQ + ','.join(codes), timeout=10)
+    if response.status_code != 200:
+        raise HTTPError(f'腾讯行情 HTTP {response.status_code}', response=response)
+    lines = [line.strip() for line in response.text.split(';') if line.lstrip().startswith('v_') and '="' in line]
+    if not lines:
+        raise ValueError('腾讯回包没有行情行')
     rows = []
-    for line in text.split(';'):
-        if '="' not in line:
-            continue
+    for line in lines:
         v = line.split('="', 1)[1].split('~')
         if len(v) < 50 or not v[2]:
             continue
@@ -91,6 +95,9 @@ def snapshot_qq(codes: list[str]) -> pd.DataFrame:
             except Exception:
                 if attempt == 2:
                     raise
+                time.sleep(1)
+    if not rows:
+        return pd.DataFrame(columns=['code', 'name', *NUMERIC, 'industry', 'trade_date'])
     df = pd.DataFrame(rows)
     for col in NUMERIC:
         if col in df:

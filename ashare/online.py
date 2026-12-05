@@ -103,7 +103,7 @@ def publish(data: dict, log) -> bool:
         files = {'index.html': live.page(online=True), 'data.json': json.dumps(box) + '\n', '.nojekyll': ''}
         for name, body in files.items():
             (paths.SITE / name).write_text(body, encoding='utf-8', newline='\n')
-        _git('add', '-A')
+        _git('add', '--', *files)
         if _git('diff', '--cached', '--quiet', check=False).returncode:
             _git('commit', '-q', '-m', f'更新 {datetime.now():%m-%d %H:%M}')
         r = _git('push', '-q', 'origin', 'main', check=False, timeout=180)

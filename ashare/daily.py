@@ -284,22 +284,27 @@ def add_note(slot: str, text: str, now: datetime | None = None) -> None:
 SOURCE_RANK = {'': 0, '腾讯（无主力资金、无行业）': 1, '东财': 2}
 
 
+def _has_pools(day: date) -> bool:
+    d = paths.day_dir(day)
+    return (d / 'zt.csv').is_file() and (d / 'zb.csv').is_file()
+
+
 def _catch_up(before: date, pools_too: bool = False) -> list[date]:
     """before 之前两周内没整理过的交易日（那几天电脑没开），用涨停池历史和本地日线补上。
 
-    pools_too：当时没取到涨停池的日子（没存下 zt.csv，复盘是日线推算的）也重做一遍，
-    重取还不完整就按下一个交易日的昨日涨停池重建（见 _pools）。
+    pools_too：当时没取到涨停池或炸板池的日子也重做一遍。涨停池重取还不完整时，
+    按下一个交易日的昨日涨停池重建（见 _pools）。
     """
     days = [d for d in sources.trade_days(before - timedelta(days=14), before - timedelta(days=1))
             if d < before and (not (paths.day_dir(d) / 'summary.json').exists()
-                               or (pools_too and not (paths.day_dir(d) / 'zt.csv').exists()))]
+                               or (pools_too and not _has_pools(d)))]
     return _reprocess(days) if days else []
 
 
 def _reprocess(days: list[date]) -> list[date]:
     """用存下的快照、午间数据和本地日线把这些天整理一遍（池子重取），发布最后一天。
 
-    这次已经有一天没取到涨停池时，后面整理过、只缺涨停池的日子留到下次：接口多半还没好，
+    这次已经有一天没取全涨停池、炸板池时，后面整理过、只缺池子的日子留到下次：接口多半还没好，
     请求超时的话每天要好几分钟，会拖住当天的复盘。没整理过的日子照样整理。
     """
     f = _features(ensure_bars(days[-1]))
@@ -314,12 +319,15 @@ def _reprocess(days: list[date]) -> list[date]:
             continue
         r = process_day(d, f, _read_csv(paths.day_dir(d) / 'market.csv'), _read_csv(paths.day_dir(d) / 'midday.csv'))
         done.append((d, r))
-        got = (paths.day_dir(d) / 'zt.csv').exists()
-        stuck = stuck or not got
-        miss = '' if got else '，涨停池没取到，按日线推算'
+        miss = ''
+        if not (paths.day_dir(d) / 'zt.csv').is_file():
+            miss = '，涨停池没取到，按日线推算'
+        elif not (paths.day_dir(d) / 'zb.csv').is_file():
+            miss = '，炸板池没取到，情绪不明'
+        stuck = stuck or bool(miss)
         log(f"{'重做' if again else '补上没整理的'} {d}：情绪{r['summary']['mood']}，涨停{r['summary']['zt']}{miss}")
     if later:
-        log(f'涨停池还是取不到，另外 {later} 天缺涨停池的日子下次盘后再重做')
+        log(f'涨停池或炸板池仍有缺失，另外 {later} 天缺池子的日子下次盘后再重做')
     if done:
         publish(done[-1][0], done[-1][1], f)
     return [d for d, _ in done]
@@ -336,10 +344,14 @@ def close(force: bool = False, now: datetime | None = None) -> date:
     if (d / 'summary.json').exists() and not force:
         before = (d / 'source.txt').read_text(encoding='utf-8').strip() if (d / 'source.txt').exists() else ''
         if SOURCE_RANK.get(src, 0) <= SOURCE_RANK.get(before, 0):
-            if (d / 'zt.csv').exists():
+            reasons = []
+            if not _has_pools(day):
+                reasons.append('涨停池或炸板池没取全')
+            if not (paths.REPORTS / f'{day}.html').is_file():
+                reasons.append('报告没生成')
+            if not reasons:
                 raise Skip(f'{day} 已经整理过')
-            # 这次的快照不比存下的好（东财取不到时是腾讯）：快照不换，只重取池子
-            log(f'{day} 已经整理过，但当时没取到涨停池，重取一次')
+            log(f"{day} {'，'.join(reasons)}，用存下的快照重做")
             _reprocess([day])
             return day
     _catch_up(day, pools_too=True)
@@ -409,21 +421,27 @@ def auction(now: datetime | None = None) -> date:
     prev = _prev_recap(day)
     if not prev:
         raise Skip('没有前一个交易日的复盘，竞价表无从对照')
+    md, html = paths.REPORTS / f'{prev}.md', paths.REPORTS / f'{prev}.html'
+    if not md.is_file() or not html.is_file():
+        raise Skip(f'{prev} 的复盘没生成，竞价表无从对照')
     picks = _read_csv(paths.DAILY / prev / 'picks.csv')
     market = _read_csv(paths.DAILY / prev / 'market.csv')
-    rows = picks[picks['list'].isin(['ladder', 'first', 'pullback', 'breakout'])][['list', 'code', 'name']]
+    rows = picks[picks['list'].isin(['ladder', 'first', 'pullback', 'breakout'])][['list', 'code', 'name', 'amount']]
+    rows = rows.rename(columns={'amount': 'prev_amount'})
     rows = rows.merge(snap[['code', 'pct', 'amount']], on='code', how='inner')
-    prev_amt = market.set_index('code')['amount'] if market is not None else pd.Series(dtype=float)
-    rows['ratio'] = rows['amount'] / rows['code'].map(prev_amt)
+    prev_amt = rows.pop('prev_amount')
+    if market is not None:
+        prev_amt = rows['code'].map(market.set_index('code')['amount']).fillna(prev_amt)
+    rows['ratio'] = rows['amount'] / prev_amt
     rows['label'] = (rows['pct'] / 100).map(track.gap_label)
     _write_csv(rows, paths.day_dir(day) / 'auction_picks.csv')
     # 9:26 到开盘只有几分钟：每张名单只列前 15 只，顺序和昨晚报告一样
     shown = rows.groupby('list', sort=False).head(report.SHOW)
     hints = gap_hints(shown)
     section = report.auction_section(str(day), shown, hints, total=len(rows))
-    base = (paths.REPORTS / f'{prev}.md').read_text(encoding='utf-8')
+    base = md.read_text(encoding='utf-8')
     title, rest = base.split('\n', 1)
-    page = (paths.REPORTS / f'{prev}.html').read_text(encoding='utf-8').replace(
+    page = html.read_text(encoding='utf-8').replace(
         web.AUCTION_SLOT, web.auction_section(str(day), shown, hints, total=len(rows)), 1)
     _latest('\n'.join([title, '', *section, rest.lstrip('\n')]), page)
     log(f'竞价 {day}：对照 {prev} 名单 {len(rows)} 只（{src}）')

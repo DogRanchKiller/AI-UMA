@@ -89,6 +89,22 @@ def test_publish_encrypts_and_skips_unchanged(site, monkeypatch):
 
 
 @needs_git
+def test_publish_excludes_untracked_file(site, monkeypatch):
+    remote = site / 'remote.git'
+    subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(remote)], check=True)
+    monkeypatch.setenv('ASHARE_SITE_REPO', str(remote))
+    online.set_password(_ask(PW, PW))
+    paths.SITE.mkdir()
+    (paths.SITE / 'debug-list.txt').write_text('sample', encoding='utf-8')
+
+    logs = []
+    assert online.publish({'a': 1}, logs.append), logs
+    tree = subprocess.check_output(['git', '--git-dir', str(remote), 'ls-tree', '--name-only', 'main'],
+                                   encoding='utf-8')
+    assert tree.splitlines() == ['.nojekyll', 'data.json', 'index.html']
+
+
+@needs_git
 def test_publish_failure_only_logs(site, monkeypatch):
     monkeypatch.setenv('ASHARE_SITE_REPO', str(site / 'missing.git'))
     online.set_password(_ask(PW, PW))

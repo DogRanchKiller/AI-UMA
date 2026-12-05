@@ -4,6 +4,6 @@ rem 每次运行的输出追加到 data\task.log；简要记录在 data\run.log
 cd /d "%~dp0.."
 set PYTHONIOENCODING=utf-8
 if not exist data mkdir data
-echo ==== %date% %time% %* >> data\task.log
+echo ==== %date:~0,10% %time% %* >> data\task.log
 python -m ashare %* >> data\task.log 2>&1
 exit /b %errorlevel%

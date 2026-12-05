@@ -1,8 +1,10 @@
 from datetime import date
+from types import SimpleNamespace
 
 import pytest
+from requests import HTTPError, Response
 
-from ashare import sources
+from ashare import net, sources
 
 ROW = {'c': '600001', 'm': 1, 'n': '甲', 'p': 11000, 'zdp': 10.0, 'amount': 1e8, 'ltsz': 1e9, 'hs': 2.0,
        'lbc': 1, 'fbt': 93000, 'lbt': 101500, 'fund': 1e7, 'zbc': 0, 'hybk': '电力'}
@@ -40,3 +42,51 @@ def test_pool_refetches_until_clean(monkeypatch):
     monkeypatch.setattr(sources, 'get_json', lambda url, params: {'data': {'qdate': 20261204, 'tc': 2, 'pool': dirty}})
     with pytest.raises(sources.PoolError):
         sources.pool('zt', date(2026, 12, 3))
+
+
+@pytest.fixture
+def qq(monkeypatch):
+    replies, batches, waits = [], [], []
+
+    def get(url, timeout):
+        batches.append(url.removeprefix(sources.QQ).split(','))
+        status, text = replies.pop(0)
+        response = Response()
+        response.status_code = status
+        response.encoding = 'gbk'
+        response._content = text.encode('gbk')
+        return response
+
+    monkeypatch.setattr(net, '_session', lambda direct: SimpleNamespace(get=get))
+    monkeypatch.setattr(sources.time, 'sleep', waits.append)
+    return replies, batches, waits
+
+
+def test_qq_retries_batch(qq):
+    replies, batches, waits = qq
+    codes = [f'sh600{i:03}' for i in range(61)]
+    quotes = []
+    for code in codes:
+        fields = ['1'] * 51
+        fields[1:3] = ['甲', code[2:]]
+        fields[30] = '20261204150000'
+        quotes.append(f'v_{code}="{"~".join(fields)}";')
+    replies.extend([(200, ''.join(quotes[:60])), (503, 'unavailable'), (200, quotes[-1])])
+    assert sources.snapshot_qq(codes)['code'].tolist() == codes
+    assert batches == [codes[:60], codes[60:], codes[60:]] and waits == [1]
+
+
+@pytest.mark.parametrize('status,text,error', [(503, 'unavailable', HTTPError), (200, '<html>错误</html>', ValueError)])
+def test_qq_rejects_bad_batch(qq, status, text, error):
+    replies, batches, waits = qq
+    replies.extend([(status, text)] * 3)
+    with pytest.raises(error):
+        sources.snapshot_qq(['sh600001'])
+    assert len(batches) == 3 and waits == [1, 1]
+
+
+def test_qq_accepts_none_match(qq):
+    replies, batches, waits = qq
+    replies.append((200, 'v_pv_none_match="1";'))
+    assert sources.snapshot_qq(['unknown']).empty
+    assert len(batches) == 1 and not waits
