@@ -67,18 +67,11 @@ def _trend(rows: list[dict]) -> list[str]:
 
 
 def _ladder(df: pd.DataFrame) -> list[str]:
+    """先一行各层几家，再逐只列（和首板同样的列，带封单和主力资金）。"""
     if df.empty:
         return ['今天没有连板股。']
-    out = []
-    for boards, g in df.groupby('boards', sort=False):
-        items = []
-        for _, r in g.iterrows():
-            extra = [x for x in (r['industry'] if isinstance(r['industry'], str) else '',
-                                 f"首封{r['first_seal']}" if isinstance(r['first_seal'], str) and r['first_seal'] else '',
-                                 f"炸{int(r['breaks'])}次" if pd.notna(r['breaks']) and r['breaks'] else '') if x]
-            items.append(f"{r['name']}（{'，'.join(extra)}）" if extra else str(r['name']))
-        out.append(f"- **{int(boards)} 板**：" + '、'.join(items))
-    return out
+    tiers = df['boards'].value_counts().sort_index(ascending=False)
+    return ['、'.join(f'{int(b)} 板 {n} 家' for b, n in tiers.items()) + '。', '', *_table(df, LADDER_COLS)]
 
 
 def _table(df: pd.DataFrame, cols: list[tuple[str, str, callable]]) -> list[str]:
@@ -99,6 +92,7 @@ FIRST_COLS = [('名称', 'name', _s('name')), ('代码', 'code', lambda r: r['co
               ('炸板', 'breaks', lambda r: _num(r['breaks'], '{:.0f}')), ('封单', 'seal_fund', lambda r: _amt(r['seal_fund'])),
               ('成交额', 'amount', lambda r: _amt(r['amount'])), ('换手', 'turnover', lambda r: _num(r['turnover'], '{:.1f}%')),
               ('主力净额', 'net_main', lambda r: _yi(r['net_main'])), ('上午/下午', '', _flow)]
+LADDER_COLS = [('几板', 'boards', lambda r: _num(r['boards'], '{:.0f}')), *FIRST_COLS]
 PULLBACK_COLS = [('名称', 'name', _s('name')), ('代码', 'code', lambda r: r['code'][2:]),
                  ('行业', 'industry', _s('industry')), ('几天前涨停', 'since_zt', lambda r: _num(r['since_zt'], '{:.0f}')),
                  ('从高点回落', 'drawdown', lambda r: _pctv(r['drawdown'])), ('离10日线', 'ma10_gap', lambda r: _pctv(r['ma10_gap'])),
@@ -126,8 +120,8 @@ def _track(summary: pd.DataFrame) -> list[str]:
     return out
 
 
-def auction_section(day: str, rows: pd.DataFrame, hints: dict | None = None) -> list[str]:
-    """rows：昨晚名单在今早竞价的表现（list, name, code, pct, amount, ratio, label）。"""
+def auction_section(day: str, rows: pd.DataFrame, hints: dict | None = None, total: int | None = None) -> list[str]:
+    """rows：昨晚名单在今早竞价的表现（list, name, code, pct, amount, ratio, label）；total：截断前一共几只。"""
     out = [f'## 今早竞价（{_day(day)} 9:25，昨晚名单）', '']
     if rows.empty:
         return out + ['昨晚名单里的股票今早都没有竞价数据。', '']
@@ -135,6 +129,8 @@ def auction_section(day: str, rows: pd.DataFrame, hints: dict | None = None) -> 
     for _, r in rows.iterrows():
         out.append(f"| {LIST_TITLES.get(r['list'], r['list'])} | {r['name']} | {r['code'][2:]} | {_pctv(r['pct'])} "
                    f"| {_amt(r['amount'])} | {_num(r['ratio'] * 100 if pd.notna(r['ratio']) else None, '{:.1f}%')} | {r['label']} |")
+    if total and total > len(rows):
+        out += ['', f'（每张名单只列前 {SHOW} 只，顺序和昨晚报告一样；一共 {total} 只，全部见 data/daily/当天目录/auction_picks.csv）']
     if hints:
         out += ['', '今早这几种开盘情况下，历史上站得住的做法（见 复盘/规则.md；＊ = 要按涨停价成交，排不排得到没保证）：']
         out += [f'- {LIST_TITLES.get(k, k)}：' + '；'.join(v) for k, v in hints.items()]
@@ -170,23 +166,29 @@ NEXT_DAY = ('open', 'board', 'dip', 'hit')   # 盘后才看报告：当天尾盘
 
 
 def _rules_today(res: pd.DataFrame | None, mood: str) -> list[str]:
-    """规则实验里，和今天同样情绪下各名单站得住的做法（每种最多两条，成交有保证的排前面）。"""
+    """规则实验里，和今天同样情绪下各名单站得住的做法（每种最多两条，成交有保证的排前面）；没有的并成一行。"""
     if res is None or res.empty:
         return ['还没算：运行一次 `python -m ashare checkup`。']
-    out = [f'今天情绪「{mood}」。历史上同样情绪下，两段（2019–22、2023–26）分开看都赚钱、都好过随便买一只的做法：', '']
+    found, none, star = [], [], False
     for key, title in RULE_LISTS.items():
         part = res[(res['setup'] == key) & (res['kind'] == 'mood') & (res['cond'] == mood) & res['stable']
                    & res['entry'].isin(NEXT_DAY)]
         part = part.sort_values(['sure', 'score'], ascending=False).head(2)
         if part.empty:
-            out.append(f'- **{title}**：这种情况下历史上没有站得住的做法。')
-        else:
-            out.append(f'- **{title}**：')
-            out += [f'  - {rules.describe(r)}' for _, r in part.iterrows()]
-    out += ['', '＊ = 要按涨停价成交，排不排得到没保证，结果偏乐观。尾盘排板（按收盘价买涨停股）历史上看着赚，'
-            '但把盘中碰到涨停、后来炸板的也算上就不赚了，所以这里不列；全部结果见 复盘/规则.md。'
-            '站得住只是「历史上没被推翻」，不是买入信号。']
-    return out
+            none.append(title)
+            continue
+        star = star or not part['sure'].all()
+        found += [f'- **{title}**：', *[f'  - {rules.describe(r)}' for _, r in part.iterrows()]]
+    note = ('「站得住」：2019–22、2023–26 两段分开看都赚钱、都好过随便买一只，只说明历史上没被推翻，不是买入信号。'
+            '规则.md 里看着赚的尾盘排板要按涨停价排到才成立，而且盘后尾盘已经过了，这里不列。')
+    if not found:
+        return [f'今天情绪「{mood}」。历史上同样情绪下，各名单（包括明天盘中打板）都没有站得住的做法。', '', note]
+    out = [f'今天情绪「{mood}」。历史上同样情绪下站得住的做法：', '', *found]
+    if none:
+        out.append(f"- 其余（{'、'.join(none)}）：没有。")
+    if star:
+        note = '＊ = 要按涨停价成交，排不排得到没保证，结果偏乐观。' + note
+    return out + ['', note]
 
 
 def daily(s: dict, trend: list[dict], lists: dict, track_summary, generated: datetime,

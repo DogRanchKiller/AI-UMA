@@ -26,3 +26,17 @@ def test_pool_dates(api):
     assert sources.pool('zt', date(2026, 12, 5))[0] == date(2026, 12, 4)
     assert sources.pool('zt', date(2026, 11, 28))[0] is None
     assert sources.pool('zt', date(2026, 9, 1))[0] is None
+
+
+def test_pool_refetches_until_clean(monkeypatch):
+    """坏回包的行数照样等于 tc，只是有重复、漏票：重取到干净的为止；一直不干净就报错，不能拿来用。"""
+    dirty, clean = [ROW, ROW], [ROW, {**ROW, 'c': '600002'}]
+    replies = [dirty, dirty, clean]
+    monkeypatch.setattr(sources, 'POOL_WAIT', 0)
+    monkeypatch.setattr(sources, 'get_json',
+                        lambda url, params: {'data': {'qdate': 20261204, 'tc': 2, 'pool': replies.pop(0)}})
+    assert sources.pool('zt', date(2026, 12, 3))[1]['code'].tolist() == ['sh600001', 'sh600002']
+    assert not replies
+    monkeypatch.setattr(sources, 'get_json', lambda url, params: {'data': {'qdate': 20261204, 'tc': 2, 'pool': dirty}})
+    with pytest.raises(sources.PoolError):
+        sources.pool('zt', date(2026, 12, 3))

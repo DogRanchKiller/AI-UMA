@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 
 from ashare import board, patterns
-from helpers import make_bars
+from helpers import make_bars, trading_days
 
 
 def _f(*frames):
@@ -50,6 +50,19 @@ def test_first_board_needs_enough_history():
     closes = [10.0] * 5 + [11.0]
     f = _f(make_bars('sh600001', closes))
     assert f['zt'].iloc[-1] and not f['first'].iloc[-1]
+
+
+def test_ladder_and_top_need_enough_history():
+    """上市不满 30 个交易日的连板（新股开板前的一字板）不算连板，也不占当天最高板。"""
+    days = trading_days(37)
+    old, new = [10.0] * 35, [10.0] * 5
+    for closes, k in ((old, 2), (new, 3)):
+        for _ in range(k):
+            closes.append(board.limit_up(closes[-1]))
+    f = _f(make_bars('sz000001', old, days=days), make_bars('sh600001', new, days=days[-len(new):]))
+    last = f[f['date'] == days[-1]].set_index('code')
+    assert last.loc['sh600001', 'boards'] == 3 and not last.loc['sh600001', 'ladder'] and not last.loc['sh600001', 'top']
+    assert last.loc['sz000001', 'ladder'] and last.loc['sz000001', 'top']
 
 
 def test_pullback_after_limit_up_on_shrinking_volume():

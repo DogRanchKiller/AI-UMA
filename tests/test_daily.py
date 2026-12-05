@@ -1,9 +1,10 @@
-from datetime import date, datetime
+import json
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import pytest
 
-from ashare import bars, board, daily, paths, sources
+from ashare import bars, board, daily, paths, report, sources
 from helpers import make_bars, trading_days
 
 DAYS = trading_days(41)
@@ -44,6 +45,17 @@ def _use(monkeypatch, snap):
     monkeypatch.setattr(sources, 'snapshot', lambda secids=None: snap)
 
 
+def _pool_has(monkeypatch, day, snap):
+    """day 的东财涨停池取得到：snap 里涨停的票，都是首板、09:35 封板。别的池子、别的日子照旧取不到。"""
+    zt = snap[snap['pct'] >= 10.0][['code', 'name', 'close', 'pct', 'amount', 'industry']].assign(
+        boards=1, first_seal='09:35', last_seal='09:35', seal_fund=1e7, breaks=0, turnover=2.0, float_mv=1e9)
+    monkeypatch.setattr(sources, 'pool', lambda kind, d: (d, zt) if kind == 'zt' and d == day else (None, pd.DataFrame()))
+
+
+def _summary(day):
+    return json.loads((paths.day_dir(day) / 'summary.json').read_text(encoding='utf-8'))
+
+
 def test_close_waits_for_market_close(env, monkeypatch):
     _use(monkeypatch, _snap())
     with pytest.raises(daily.Skip):
@@ -52,6 +64,7 @@ def test_close_waits_for_market_close(env, monkeypatch):
 
 def test_close_end_to_end_then_skip_on_holiday(env, monkeypatch):
     _use(monkeypatch, _snap())
+    _pool_has(monkeypatch, TODAY, _snap())
     assert daily.close(now=datetime.combine(TODAY, datetime.min.time()).replace(hour=15, minute=40)) == TODAY
     text = (env / '复盘' / '最新.md').read_text(encoding='utf-8')
     assert '主板复盘' in text and '甲' in text
@@ -60,7 +73,7 @@ def test_close_end_to_end_then_skip_on_holiday(env, monkeypatch):
     assert picks[picks['list'] == 'first']['code'].tolist() == ['sz000001']
     b = bars.load()
     assert b['date'].max() == str(TODAY) and len(b) == len(CODES) * len(DAYS)
-    # 第二天的快照还是这一天（休市）：已经整理过就跳过
+    # 第二天的快照还是这一天（休市）：已经整理过、涨停池也存下了，就跳过
     with pytest.raises(daily.Skip):
         daily.close(now=datetime(TODAY.year, TODAY.month, TODAY.day, 20) + pd.Timedelta(days=1))
 
@@ -97,6 +110,20 @@ def test_auction_prepends_section_to_latest(env, monkeypatch):
     assert '+4.00%' in text and '高开' in text and '5.0%' in text   # 1.5e6 / 3e7
 
 
+def test_auction_table_capped_per_list(env, monkeypatch):
+    """名单很长时（11-30 连板 122 只），9:26 的竞价表每张名单只列前几只，全部留在 auction_picks.csv。"""
+    monkeypatch.setattr(report, 'SHOW', 1)
+    _use(monkeypatch, _snap(pct=(10.0, 10.0, -1.0)))                 # 两只首板
+    daily.close(now=_at(TODAY, 15, 40))
+    nxt = date.fromordinal(TODAY.toordinal() + 3 if TODAY.weekday() == 4 else TODAY.toordinal() + 1)
+    _use(monkeypatch, _snap(day=nxt, pct=(4.0, -3.0, 0.0)))
+    daily.auction(now=_at(nxt, 9, 26))
+    head = (env / '复盘' / '最新.md').read_text(encoding='utf-8').split('**今天情绪')[0]
+    assert sum(line.startswith('| 首板 |') for line in head.splitlines()) == 1
+    assert '一共 2 只' in head
+    assert len(pd.read_csv(env / 'data' / 'daily' / str(nxt) / 'auction_picks.csv')) == 2
+
+
 def test_tencent_fallback_when_eastmoney_down(env, monkeypatch):
     def down(secids=None):
         raise ConnectionError('blocked')
@@ -119,6 +146,16 @@ def test_update_info_dedupes_codes(env):
     assert info.set_index('code').loc['sh600001', 'industry'] == '电力'
 
 
+def test_pool_industry_only_fills_blanks(env):
+    """涨停池的行业名被截成 4 个字，不能覆盖快照给的全称；info 里没有的才用它。"""
+    daily._update_info(pd.DataFrame({'code': ['sh600001', 'sz000002'], 'name': ['甲', '乙'],
+                                     'industry': ['计算机设备', '']}))
+    info = daily._update_info(pd.DataFrame({'code': ['sh600001', 'sz000002'], 'name': ['甲', '乙'],
+                                            'industry': ['计算机设', '电力']}), overwrite=False)
+    ind = info.set_index('code')['industry']
+    assert ind['sh600001'] == '计算机设备' and ind['sz000002'] == '电力'
+
+
 def _at(day, hour, minute=0):
     return datetime.combine(day, datetime.min.time()).replace(hour=hour, minute=minute)
 
@@ -129,6 +166,7 @@ def test_second_close_keeps_better_source(env, monkeypatch):
         raise ConnectionError('blocked')
     monkeypatch.setattr(sources, 'snapshot_qq', lambda codes: _snap().assign(net_main=float('nan'), industry=''))
     _use(monkeypatch, _snap())
+    _pool_has(monkeypatch, TODAY, _snap())
     daily.close(now=_at(TODAY, 15, 40))
     monkeypatch.setattr(sources, 'snapshot', down)
     with pytest.raises(daily.Skip):
@@ -166,3 +204,113 @@ def test_gap_hints_from_rules(env):
     assert hints['first'][0].startswith('平开：历史上没有') and '次日开盘买，' in hints['first'][1]
     assert '次日涨停时打板＊' in hints['breakout'][0]
     assert hints['ladder'] == ['高开：历史上没有站得住的做法']
+
+
+def test_bad_zt_pool_rebuilt_from_next_day(env, monkeypatch):
+    """过去某天的涨停池一直取不到干净的：用下一个交易日的昨日涨停池重建，价格取日线，摘要里注明。
+    当天停牌的票（之前有日线、当天没有）去掉；日线里根本没有的票留着。"""
+    day, nxt = date.fromisoformat(HIST[-2]), date.fromisoformat(HIST[-1])
+    b = bars.load()
+    b.loc[(b['code'] == 'sz000001') & (b['date'] == str(day)), ['close', 'high']] = board.limit_up(10.0)
+    bars.save(b[~((b['code'] == 'sh600001') & (b['date'] == str(day)))])
+    yzt = pd.DataFrame({'code': ['sz000001', 'sh600001', 'sh600002'], 'name': ['甲', '丙', '丁'],
+                        'industry': ['电力', '银行', '银行'], 'y_boards': [1, 2, 1]})
+
+    def pool(kind, d):
+        if kind == 'zt':
+            raise sources.PoolError('zt 池回包不完整')
+        return (nxt, yzt) if kind == 'yzt' and d == nxt else (None, pd.DataFrame())
+    monkeypatch.setattr(sources, 'pool', pool)
+    r = daily.process_day(day, daily._features(bars.load()))
+    saved = pd.read_csv(env / 'data' / 'daily' / str(day) / 'zt.csv', dtype={'code': str}, encoding='utf-8-sig')
+    assert saved['code'].tolist() == ['sz000001', 'sh600002']
+    assert r['summary']['zt'] == 2 and r['summary']['source'] == daily.ZT_REBUILT
+    first = r['lists']['first'].set_index('code')
+    assert first.loc['sz000001', 'close'] == board.limit_up(10.0)
+    assert first.loc['sz000001', 'pct'] == pytest.approx(10.0) and pd.isna(first.loc['sh600002', 'close'])
+
+
+def test_close_rerun_refetches_missing_zt_pool(env, monkeypatch):
+    """15:40 涨停池不完整、改用日线推算：18:00 再跑时只重取池子重做，快照用存下的（这时东财取不到也照做）；
+    取到以后再跑就跳过。"""
+    def dirty(kind, day):
+        if kind == 'zt':
+            raise sources.PoolError('zt 池回包不完整')
+        return None, pd.DataFrame()
+
+    def down(secids=None):
+        raise ConnectionError('blocked')
+    monkeypatch.setattr(sources, 'pool', dirty)
+    _use(monkeypatch, _snap())
+    daily.close(now=_at(TODAY, 15, 40))
+    d = paths.day_dir(TODAY)
+    assert not (d / 'zt.csv').exists() and _summary(TODAY)['source'].startswith('日线推算')
+
+    _pool_has(monkeypatch, TODAY, _snap())
+    monkeypatch.setattr(sources, 'snapshot', down)
+    monkeypatch.setattr(sources, 'snapshot_qq', lambda codes: _snap().assign(net_main=float('nan'), industry=''))
+    assert daily.close(now=_at(TODAY, 18)) == TODAY
+    s = _summary(TODAY)
+    assert 'source' not in s and s['zt'] == 1
+    picks = pd.read_csv(d / 'picks.csv', dtype={'code': str}, encoding='utf-8-sig')
+    assert picks.loc[picks['list'] == 'first', 'first_seal'].tolist() == ['09:35']      # 名单来自涨停池
+    assert (d / 'source.txt').read_text(encoding='utf-8') == '东财'
+    assert pd.read_csv(d / 'market.csv', encoding='utf-8-sig')['net_main'].notna().all()
+    with pytest.raises(daily.Skip):
+        daily.close(now=_at(TODAY, 18, 30))
+
+
+def test_next_close_rebuilds_day_without_zt_pool(env, monkeypatch):
+    """前一天的涨停池一直不完整：今早竞价不重做（9:26 到开盘只有几分钟），今天收盘时重做那天，
+    还是不完整就按今天的昨日涨停池重建。最新.md 仍是今天的复盘。"""
+    prev = date.fromisoformat(DAYS[-2])
+    yzt = pd.DataFrame({'code': ['sz000001'], 'name': ['甲'], 'industry': ['电力'], 'y_boards': [1], 'pct': [10.0]})
+    none_up = pd.DataFrame({'code': pd.Series(dtype=str), 'name': pd.Series(dtype=str), 'boards': pd.Series(dtype=int)})
+    ready = {'yzt': False}      # 今天的昨日涨停池今天才有；假的交易日历里却一直有今天
+
+    def pool(kind, day):
+        if kind == 'zt' and day == prev:
+            raise sources.PoolError('zt 池回包不完整')
+        if kind == 'zt':
+            return day, none_up     # 别的日子涨停池都取到了（这里当作没有涨停）
+        if kind == 'yzt' and day == TODAY and ready['yzt']:
+            return TODAY, yzt
+        return None, pd.DataFrame()
+    monkeypatch.setattr(sources, 'pool', pool)
+    _use(monkeypatch, _snap(day=prev))
+    daily.close(now=_at(prev, 15, 40))
+    assert not (paths.day_dir(prev) / 'zt.csv').exists()
+
+    ready['yzt'] = True
+    _use(monkeypatch, _snap(pct=(4.0, 0.0, 0.0)))
+    daily.auction(now=_at(TODAY, 9, 26))
+    assert not (paths.day_dir(prev) / 'zt.csv').exists()
+
+    _use(monkeypatch, _snap())
+    daily.close(now=_at(TODAY, 15, 40))
+    zt = pd.read_csv(paths.day_dir(prev) / 'zt.csv', dtype={'code': str}, encoding='utf-8-sig')
+    assert zt['code'].tolist() == ['sz000001'] and _summary(prev)['source'] == daily.ZT_REBUILT
+    assert (env / '复盘' / '最新.md').read_text(encoding='utf-8').startswith(f'# {TODAY.month}月{TODAY.day}日')
+
+
+def test_redo_tries_one_day_while_pool_is_down(env, monkeypatch):
+    """涨停池接口一直取不到：盘后只重试缺涨停池的最早一天，其余留到下次（请求超时时一天要几分钟）。
+    没整理过的日子照样整理，当天复盘照做。"""
+    prev = date.fromisoformat(DAYS[-2])
+    window = [d for d in HIST if d >= str(TODAY - timedelta(days=14))]
+    _use(monkeypatch, _snap(day=prev))
+    daily.close(now=_at(prev, 15, 40))
+    assert all((paths.day_dir(d) / 'summary.json').exists() and not (paths.day_dir(d) / 'zt.csv').exists()
+               for d in window)
+
+    asked = []
+
+    def pool(kind, day):
+        if kind == 'zt':
+            asked.append(str(day))
+        return None, pd.DataFrame()
+    monkeypatch.setattr(sources, 'pool', pool)
+    _use(monkeypatch, _snap())
+    daily.close(now=_at(TODAY, 15, 40))
+    assert asked == [window[0], str(TODAY)]
+    assert (env / '复盘' / '最新.md').read_text(encoding='utf-8').startswith(f'# {TODAY.month}月{TODAY.day}日')

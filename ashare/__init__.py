@@ -10,4 +10,5 @@
     report    生成 Markdown
     daily     close / midday / auction / backfill
     checkup   历史体检
+    rules     规则实验（买法 × 卖法 × 情况）
 """

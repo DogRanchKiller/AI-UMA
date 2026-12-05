@@ -118,6 +118,12 @@ POOLS = {
 }
 POOL_COMMON = {'n': 'name', 'p': 'close', 'zdp': 'pct', 'amount': 'amount', 'ltsz': 'float_mv',
                'hs': 'turnover', 'hybk': 'industry'}
+POOL_TRIES = 5
+POOL_WAIT = 1.0
+
+
+class PoolError(Exception):
+    """池子的回包和它自报的总数对不上，重取几次都一样。"""
 
 
 def pool(kind: str, day: date) -> tuple[date | None, pd.DataFrame]:
@@ -127,13 +133,26 @@ def pool(kind: str, day: date) -> tuple[date | None, pd.DataFrame]:
     - 所查日期在 qdate 之后（周末、当天还没开盘）：给的是 qdate 那天的数据；
     - 在 qdate 当天或之前：有数据就是所查日期的；周末、太久以前（约一个月外）是空表。
     空表分不清「那天真的没有」还是「查不到」，日期给 None，由调用方判断。
+
+    接口时好时坏（查过去的日子更常见）：坏的回包行数照样等于自报的总数 tc，里面却有重复的票、
+    漏掉的票，有的票还带着别的票的连板数和价格。只认不重复代码数等于 tc 的回包，
+    重取 POOL_TRIES 次都不对就抛 PoolError。
     """
     endpoint, sort, extra = POOLS[kind]
-    j = get_json(POOL + endpoint, {'ut': POOL_UT, 'dpt': 'wz.ztzt', 'Pageindex': 0, 'pagesize': 10000,
-                                   'sort': sort, 'date': day.strftime('%Y%m%d')})
-    data = j.get('data') or {}
+    for i in range(POOL_TRIES):
+        if i:
+            time.sleep(POOL_WAIT)
+        j = get_json(POOL + endpoint, {'ut': POOL_UT, 'dpt': 'wz.ztzt', 'Pageindex': 0, 'pagesize': 10000,
+                                       'sort': sort, 'date': day.strftime('%Y%m%d')})
+        data = j.get('data') or {}
+        rows = data.get('pool') or []
+        unique = len({(r['c'], r['m']) for r in rows})
+        if data.get('tc') is None or len(rows) == unique == data['tc']:
+            break
+    else:
+        raise PoolError(f"{kind} 池 {day} 回包不完整（自报 {data['tc']} 只，只有 {unique} 只不重复），"
+                        f'重取 {POOL_TRIES} 次都一样')
     latest = datetime.strptime(str(data['qdate']), '%Y%m%d').date() if data.get('qdate') else None
-    rows = data.get('pool') or []
     got = latest if latest and day >= latest else (day if rows else None)
     fields = POOL_COMMON | extra
     out = pd.DataFrame([{'code': board.to_code(r['c'], r['m']), **{v: r.get(k) for k, v in fields.items()}}

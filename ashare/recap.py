@@ -1,7 +1,8 @@
 """把一个交易日的数据整理成：市场情绪摘要 + 四张名单。
 
-涨停、炸板、跌停、昨日涨停以东财池子为准（有封板时间、炸板次数）；池子查不到的老日期，
-涨停改由日线推算。回调、突破两张名单由日线判断（见 patterns）。
+涨停、炸板、跌停、昨日涨停以东财池子为准（有封板时间、炸板次数）；涨停池取不到时，
+过去的日子按下一个交易日的昨日涨停池重建（见 daily._pools），再不行改由日线推算。
+回调、突破两张名单由日线判断（见 patterns）。
 """
 from __future__ import annotations
 
@@ -38,6 +39,9 @@ def _attach(df: pd.DataFrame, snap, mid, info) -> pd.DataFrame:
             known = df['code'].map(meta[col]) if col in meta else None
             if col not in df:
                 df[col] = known
+            elif col == 'industry' and known is not None:
+                # 涨停池的行业名被截成 4 个字；info 里有快照给的全称就用全称，热点和资金流向才对得上
+                df[col] = known.where(known.notna() & (known != ''), df[col])
             elif known is not None:
                 df[col] = df[col].where(df[col].notna() & (df[col] != ''), known)
     if snap is not None and len(snap):
@@ -58,15 +62,18 @@ def _attach(df: pd.DataFrame, snap, mid, info) -> pd.DataFrame:
 
 
 def build(day: str, f: pd.DataFrame, pools: dict, snap=None, mid=None, info=None) -> dict:
-    """f：patterns.signals 之后的全量表；pools：kind → DataFrame 或 None。"""
+    """f：patterns.signals 之后的全量表；pools：kind → DataFrame 或 None，
+    涨停池不是东财原样时另带 note（写进摘要的 source）。"""
     today = f[f['date'] == day]
     s = {'day': day}
     zt, zb, dt, yzt = (pools.get(k) for k in ('zt', 'zb', 'dt', 'yzt'))
-    if zt is None:  # 池子查不到：用日线推算
+    if zt is None:  # 池子取不到：用日线推算
         z = today[today['zt']]
         zt = pd.DataFrame({'code': z['code'], 'boards': z['boards'], 'pct': z['pct'] * 100,
                            'close': z['close'], 'amount': z['amount']})
-        s['source'] = '日线推算（该日涨停池已查不到，没有封板时间和炸板数据）'
+        s['source'] = '日线推算（涨停池没取到，没有封板时间和炸板数据）'
+    elif pools.get('note'):
+        s['source'] = pools['note']
     s['zt'] = len(zt)
     s['dt'] = len(dt) if dt is not None else int(today['dt'].sum())
     s['zb'] = len(zb) if zb is not None else None

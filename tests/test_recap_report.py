@@ -129,6 +129,34 @@ def test_daily_report_lists_rules_for_todays_mood():
                         _rule(setup='ladder', cond='偏弱')])
     out = '\n'.join(report._rules_today(res, '偏强'))
     assert '次日回落 3% 低吸，不涨停就收盘卖，止损 10%：2019–22 +0.80%' in out
-    assert '次日涨停时打板＊' in out and '当天尾盘买' not in out
-    assert '**连板**：这种情况下历史上没有站得住的做法' in out
+    assert '次日涨停时打板＊' in out and '当天尾盘买' not in out and '＊ = 要按涨停价成交' in out
+    assert '- 其余（最高板、连板、放量突破、' in out and '**连板**' not in out
+    none = report._rules_today(res, '一般')                              # 都没有：一行带过，不逐张列「没有」
+    assert '各名单（包括明天盘中打板）都没有站得住的做法' in none[0] and len(none) == 3
     assert '还没算' in report._rules_today(None, '偏强')[0]
+
+
+def test_ladder_table_has_seal_and_flow():
+    zt = pd.DataFrame({'code': ['sz000001', 'sz000002'], 'name': ['甲', '乙'], 'boards': [1, 2],
+                       'first_seal': ['09:31', '10:05'], 'breaks': [0, 1], 'seal_fund': [1e7, 2e7],
+                       'pct': [10.0, 10.0], 'close': [11.0, 12.1], 'amount': [1e8, 2e8], 'turnover': [3.0, 4.0],
+                       'industry': ['电力', '电力']})
+    mid = pd.DataFrame({'code': INFO['code'], 'net_main': [4e7, 1e7, 0.0, 0.0, 0.0]})
+    r = recap.build(DAY, _market(), {'zt': zt}, _snap(), mid, INFO)
+    out = report._ladder(r['lists']['ladder'])
+    assert out[0] == '2 板 1 家。'
+    row = next(line for line in out if line.startswith('| 2 | 乙 |'))
+    assert '0.2亿' in row and '+0.50亿' in row and '+0.10亿 / +0.40亿' in row   # 封单、主力净额、上午/下午
+
+
+def test_pool_industry_uses_full_name_from_info():
+    """涨停池的行业名被截成 4 个字（「计算机设」）；info 里有快照给的全称就用全称，热点按全称数。"""
+    zt = pd.DataFrame({'code': ['sz000001', 'sz000002'], 'name': ['甲', '乙'], 'boards': [1, 2],
+                       'first_seal': ['09:31', '10:05'], 'pct': [10.0, 10.0], 'close': [11.0, 12.1],
+                       'industry': ['计算机设', '计算机设']})
+    info = INFO.assign(industry=['计算机设备', '计算机设备', '电力', '银行', '银行'])
+    r = recap.build(DAY, _market(), {'zt': zt}, _snap(), None, info)
+    assert r['lists']['first']['industry'].tolist() == ['计算机设备']
+    assert r['summary']['hot'][0]['industry'] == '计算机设备' and r['summary']['hot'][0]['zt'] == 2
+    r = recap.build(DAY, _market(), {'zt': zt}, _snap(), None, info.assign(industry=''))
+    assert r['lists']['ladder']['industry'].tolist() == ['计算机设']      # info 没有就用涨停池的

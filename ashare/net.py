@@ -26,8 +26,9 @@ def _session(trust_env: bool) -> requests.Session:
 
 
 def get_json(url: str, params: dict | None = None, *, retries: int = RETRIES):
-    """GET 并解析 JSON；每轮先直连再代理，全部失败抛出最后一个异常。"""
-    last = None
+    """GET 并解析 JSON；每轮先直连再代理。全部失败时抛出直连那次的异常：
+    代理那次几乎总是 ProxyError，看不出东财到底怎么了。"""
+    direct = None
     for attempt in range(retries):
         for trust_env in (False, True):
             try:
@@ -35,6 +36,7 @@ def get_json(url: str, params: dict | None = None, *, retries: int = RETRIES):
                 r.raise_for_status()
                 return r.json()
             except (requests.RequestException, ValueError) as exc:
-                last = exc
+                if not trust_env:
+                    direct = exc
         time.sleep(0.5 * (attempt + 1))
-    raise last
+    raise direct

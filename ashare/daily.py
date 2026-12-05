@@ -56,13 +56,16 @@ def load_info() -> pd.DataFrame:
     return _read_csv(INFO).drop_duplicates('code', keep='last').reset_index(drop=True)
 
 
-def _update_info(snap: pd.DataFrame) -> pd.DataFrame:
+def _update_info(snap: pd.DataFrame, overwrite: bool = True) -> pd.DataFrame:
+    """并入名称和行业。涨停池的行业名被截成 4 个字（「计算机设备」只给「计算机设」），
+    所以涨停池用 overwrite=False：只给还没有行业的票补上，不覆盖快照给的全称。"""
     old = load_info()
     new = snap[['code', 'name', 'industry']].drop_duplicates('code', keep='last').copy()
     new['industry'] = new['industry'].fillna('')
     if len(old):
-        keep = old.set_index('code')['industry']
-        new['industry'] = new['industry'].where(new['industry'].fillna('') != '', new['code'].map(keep))
+        known = new['code'].map(old.set_index('code')['industry']).fillna('')
+        use_old = (known != '') if not overwrite else (new['industry'] == '')
+        new['industry'] = new['industry'].where(~use_old, known)
         new = pd.concat([old[~old['code'].isin(new['code'])], new], ignore_index=True)
     _write_csv(new.sort_values('code'), INFO)
     return new
@@ -85,17 +88,52 @@ def _data_day(snap: pd.DataFrame) -> date:
     return snap['trade_date'].mode().iloc[0]
 
 
-def _pools(day: date) -> dict:
+ZT_REBUILT = '东财涨停池这天的名单不完整，按下一个交易日的「昨日涨停」名单重建，没有首封时间、炸板次数和封单'
+
+
+def _pool(kind: str, day: date) -> tuple[date | None, pd.DataFrame | None]:
+    try:
+        return sources.pool(kind, day)
+    except sources.PoolError as exc:
+        log(str(exc))
+    except Exception as exc:
+        log(f'{kind} 池取数失败（{type(exc).__name__}）')
+    return None, None
+
+
+def _zt_from_next_day(day: date, f: pd.DataFrame) -> pd.DataFrame | None:
+    """用下一个交易日的昨日涨停池重建 day 的涨停池；还没有下一个交易日或取不到时返回 None。
+
+    名单和连板数与东财涨停池一致（2026-11-16 到 12-03 的干净回包逐只对过），收盘价、涨幅、成交额取日线。
+    昨日涨停池会把 day 当天停牌的票按它最后一个交易日列进来：日线里 day 之前有、当天没有的去掉。
+    """
+    later = [d for d in sources.trade_days(day + timedelta(days=1), day + timedelta(days=20)) if d > day]
+    if not later:
+        return None
+    got, y = _pool('yzt', later[0])
+    if got != later[0]:
+        return None
+    d = str(day)
+    bar = f[f['date'] == d].set_index('code')
+    y = y[y['code'].isin(bar.index) | ~y['code'].isin(set(f.loc[f['date'] < d, 'code']))]
+    log(f'{day} 涨停池改用 {later[0]} 的昨日涨停池重建：{len(y)} 只')
+    return pd.DataFrame({'code': y['code'], 'name': y['name'], 'close': y['code'].map(bar['close']),
+                         'pct': y['code'].map(bar['pct']) * 100, 'amount': y['code'].map(bar['amount']),
+                         'industry': y['industry'], 'boards': y['y_boards']}).reset_index(drop=True)
+
+
+def _pools(day: date, f: pd.DataFrame) -> dict:
+    """四个池子：取到干净的就存一份，取不到用存下的。涨停池取不到也没存过时，用下一个交易日的昨日涨停池重建。"""
     out = {}
     zt_ok = False
     for kind in ('zt', 'zb', 'dt', 'yzt'):  # zt 必须在最前
         cached = paths.day_dir(day) / f'{kind}.csv'
-        try:
-            got, df = sources.pool(kind, day)
-        except Exception as exc:
-            log(f'{kind} 池取数失败（{type(exc).__name__}）')
-            got, df = None, None
+        got, df = _pool(kind, day)
         if kind == 'zt':
+            if got != day and not cached.exists():
+                df = _zt_from_next_day(day, f)
+                if df is not None:
+                    got, out['note'] = day, ZT_REBUILT
             zt_ok = got == day
         elif got is None and df is not None and zt_ok:
             got = day  # 涨停池查得到，这个池子是空的：那天确实没有（比如没有跌停）
@@ -103,7 +141,7 @@ def _pools(day: date) -> dict:
             _write_csv(df, cached)
             out[kind] = df
             if len(df):
-                _update_info(df)
+                _update_info(df, overwrite=False)
         else:
             out[kind] = _read_csv(cached)
     return out
@@ -152,7 +190,7 @@ def _summaries(upto: str, n: int = 5) -> list[dict]:
 
 def process_day(day: date, f: pd.DataFrame, snap=None, mid=None, pools=None) -> dict:
     """整理一天并落盘；返回 recap。"""
-    pools = pools if pools is not None else _pools(day)
+    pools = pools if pools is not None else _pools(day, f)
     r = recap.build(str(day), f, pools, snap, mid, load_info())
     d = paths.day_dir(day)
     rows = [df.assign(list=k) for k, df in r['lists'].items() if len(df)]
@@ -188,21 +226,42 @@ def _latest(text: str) -> None:
 SOURCE_RANK = {'': 0, '腾讯（无主力资金、无行业）': 1, '东财': 2}
 
 
-def _catch_up(before: date) -> list[date]:
-    """before 之前两周内没整理过的交易日（那几天电脑没开），用涨停池历史和本地日线补上。"""
+def _catch_up(before: date, pools_too: bool = False) -> list[date]:
+    """before 之前两周内没整理过的交易日（那几天电脑没开），用涨停池历史和本地日线补上。
+
+    pools_too：当时没取到涨停池的日子（没存下 zt.csv，复盘是日线推算的）也重做一遍，
+    重取还不完整就按下一个交易日的昨日涨停池重建（见 _pools）。
+    """
     days = [d for d in sources.trade_days(before - timedelta(days=14), before - timedelta(days=1))
-            if d < before and not (paths.day_dir(d) / 'summary.json').exists()]
-    if not days:
-        return []
+            if d < before and (not (paths.day_dir(d) / 'summary.json').exists()
+                               or (pools_too and not (paths.day_dir(d) / 'zt.csv').exists()))]
+    return _reprocess(days) if days else []
+
+
+def _reprocess(days: list[date]) -> list[date]:
+    """用存下的快照、午间数据和本地日线把这些天整理一遍（池子重取），发布最后一天。
+
+    这次已经有一天没取到涨停池时，后面整理过、只缺涨停池的日子留到下次：接口多半还没好，
+    请求超时的话每天要好几分钟，会拖住当天的复盘。没整理过的日子照样整理。
+    """
     f = _features(ensure_bars(days[-1]))
-    done = []
+    done, stuck, later = [], False, 0
     for d in days:
+        again = (paths.day_dir(d) / 'summary.json').exists()
+        if again and stuck:
+            later += 1
+            continue
         if str(d) not in set(f['date']):
             log(f'{d} 本地没有日线，补不了')
             continue
         r = process_day(d, f, _read_csv(paths.day_dir(d) / 'market.csv'), _read_csv(paths.day_dir(d) / 'midday.csv'))
         done.append((d, r))
-        log(f"补上没整理的 {d}：情绪{r['summary']['mood']}，涨停{r['summary']['zt']}")
+        got = (paths.day_dir(d) / 'zt.csv').exists()
+        stuck = stuck or not got
+        miss = '' if got else '，涨停池没取到，按日线推算'
+        log(f"{'重做' if again else '补上没整理的'} {d}：情绪{r['summary']['mood']}，涨停{r['summary']['zt']}{miss}")
+    if later:
+        log(f'涨停池还是取不到，另外 {later} 天缺涨停池的日子下次盘后再重做')
     if done:
         publish(done[-1][0], done[-1][1], f)
     return [d for d, _ in done]
@@ -219,8 +278,13 @@ def close(force: bool = False, now: datetime | None = None) -> date:
     if (d / 'summary.json').exists() and not force:
         before = (d / 'source.txt').read_text(encoding='utf-8').strip() if (d / 'source.txt').exists() else ''
         if SOURCE_RANK.get(src, 0) <= SOURCE_RANK.get(before, 0):
-            raise Skip(f'{day} 已经整理过')
-    _catch_up(day)
+            if (d / 'zt.csv').exists():
+                raise Skip(f'{day} 已经整理过')
+            # 这次的快照不比存下的好（东财取不到时是腾讯）：快照不换，只重取池子
+            log(f'{day} 已经整理过，但当时没取到涨停池，重取一次')
+            _reprocess([day])
+            return day
+    _catch_up(day, pools_too=True)
     log(f'收盘复盘 {day}，快照 {len(snap)} 只（{src}）')
     _write_csv(snap, d / 'market.csv')
     _write_text(src, d / 'source.txt')
@@ -295,7 +359,9 @@ def auction(now: datetime | None = None) -> date:
     rows['ratio'] = rows['amount'] / rows['code'].map(prev_amt)
     rows['label'] = (rows['pct'] / 100).map(track.gap_label)
     _write_csv(rows, paths.day_dir(day) / 'auction_picks.csv')
-    section = report.auction_section(str(day), rows, gap_hints(rows))
+    # 9:26 到开盘只有几分钟：每张名单只列前 15 只，顺序和昨晚报告一样
+    shown = rows.groupby('list', sort=False).head(report.SHOW)
+    section = report.auction_section(str(day), shown, gap_hints(shown), total=len(rows))
     base = (paths.REPORTS / f'{prev}.md').read_text(encoding='utf-8')
     title, rest = base.split('\n', 1)
     _latest('\n'.join([title, '', *section, rest.lstrip('\n')]))

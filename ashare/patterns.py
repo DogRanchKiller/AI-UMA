@@ -1,6 +1,7 @@
 """四种买点的判定，以及「次日开盘买、按规则卖」的事后结果。
 
-盘后名单和历史体检用的是同一套函数，所以体检结果就是名单规则在过去的表现。
+盘后名单里的回调、突破和历史体检用的是同一套函数。首板、连板的盘后名单取自东财涨停池；
+体检里由日线判断（收盘到涨停价就算涨停，要求上市满 MIN_BARS 个交易日），两边略有出入。
 
 买点（T 日收盘后判断，T+1 开盘买）：
 - 首板：T 日涨停，T-1 日没涨停。
@@ -60,7 +61,7 @@ def signals(f: pd.DataFrame) -> pd.DataFrame:
     """在 features 结果上加四个布尔列和 top（当天最高板）。"""
     ok = f['n'] >= MIN_BARS
     f['first'] = ok & f['zt'] & (f['boards'] == 1)
-    f['ladder'] = f['zt'] & (f['boards'] >= 2)
+    f['ladder'] = ok & f['zt'] & (f['boards'] >= 2)
     top = f[f['ladder']].groupby('date')['boards'].transform('max')
     f['top'] = False
     f.loc[top.index, 'top'] = f.loc[top.index, 'boards'] == top

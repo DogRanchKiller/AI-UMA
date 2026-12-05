@@ -12,7 +12,7 @@ PICKS = DATA / 'picks.csv'           # 历次名单（每天覆盖当天的行�
 TRACK = DATA / 'track.csv'           # 名单事后表现，每次收盘重算
 SEED = DATA / 'raw' / 'baostock_raw_v1'  # 2019 起的 BaoStock 不复权日线，用来起步和做体检
 LOG = DATA / 'run.log'
-REPORTS = ROOT / '复盘'              # 给人看的：最新.md、<日期>.md、体检.md
+REPORTS = ROOT / '复盘'              # 给人看的：最新.md、<日期>.md、体检.md、规则.md
 
 
 def day_dir(day) -> Path:
