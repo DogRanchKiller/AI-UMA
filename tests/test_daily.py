@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta
 import pandas as pd
 import pytest
 
-from ashare import bars, board, daily, paths, report, sources
+from ashare import bars, board, daily, paths, report, sources, web
 from helpers import make_bars, trading_days
 
 DAYS = trading_days(41)
@@ -16,6 +16,7 @@ CODES = ['sz000001', 'sz000002', 'sh600001']
 def env(tmp_path, monkeypatch):
     for name, rel in (('DATA', 'data'), ('BARS', 'data/bars.csv.gz'), ('DAILY', 'data/daily'),
                       ('PICKS', 'data/picks.csv'), ('TRACK', 'data/track.csv'), ('LOG', 'data/run.log'),
+                      ('NOTES', 'data/notes.json'), ('SITE', 'data/site'), ('SITE_KEY', 'data/site_key.json'),
                       ('REPORTS', '复盘')):
         monkeypatch.setattr(paths, name, tmp_path / rel)
     monkeypatch.setattr(daily, 'INFO', tmp_path / 'data/info.csv')
@@ -63,12 +64,18 @@ def test_close_waits_for_market_close(env, monkeypatch):
 
 
 def test_close_end_to_end_then_skip_on_holiday(env, monkeypatch):
+    monkeypatch.setenv('ASHARE_REPORT_COPY_DIR', str(env / '手机'))
     _use(monkeypatch, _snap())
     _pool_has(monkeypatch, TODAY, _snap())
     assert daily.close(now=datetime.combine(TODAY, datetime.min.time()).replace(hour=15, minute=40)) == TODAY
     text = (env / '复盘' / '最新.md').read_text(encoding='utf-8')
     assert '主板复盘' in text and '甲' in text
     assert (env / '复盘' / f'{TODAY}.md').exists()
+    page = (env / '复盘' / '最新.html').read_text(encoding='utf-8')
+    assert '主板复盘' in page and '甲' in page and page == (env / '复盘' / f'{TODAY}.html').read_text(encoding='utf-8')
+    assert (env / '手机' / '最新.md').read_text(encoding='utf-8') == text
+    assert (env / '手机' / '最新.html').read_text(encoding='utf-8') == page
+    assert (env / '手机' / '盘中.html').read_text(encoding='utf-8') == (env / '复盘' / '盘中.html').read_text(encoding='utf-8')
     picks = pd.read_csv(env / 'data' / 'picks.csv', dtype={'code': str}, encoding='utf-8-sig')
     assert picks[picks['list'] == 'first']['code'].tolist() == ['sz000001']
     b = bars.load()
@@ -76,6 +83,34 @@ def test_close_end_to_end_then_skip_on_holiday(env, monkeypatch):
     # 第二天的快照还是这一天（休市）：已经整理过、涨停池也存下了，就跳过
     with pytest.raises(daily.Skip):
         daily.close(now=datetime(TODAY.year, TODAY.month, TODAY.day, 20) + pd.Timedelta(days=1))
+
+
+def _page_data():
+    html = (paths.REPORTS / '盘中.html').read_text(encoding='utf-8')
+    raw = html.split('<script type="application/json" id="page-data">', 1)[1].split('</script>', 1)[0]
+    return json.loads(raw, parse_constant=lambda c: pytest.fail(f'页面数据里有 {c}，浏览器解析不了'))
+
+
+def test_live_page_carries_list_and_notes(env, monkeypatch):
+    _use(monkeypatch, _snap())
+    _pool_has(monkeypatch, TODAY, _snap())
+    at = datetime.combine(TODAY, datetime.min.time())
+    daily.close(now=at.replace(hour=15, minute=40))
+    data = _page_data()
+    assert data['day'] == str(TODAY) and [r['code'] for r in data['lists'] if r['list'] == 'first'] == ['sz000001']
+    assert data['days'][-1]['day'] == str(TODAY) and data['notes']['items'] == []
+    assert '线上页没设密码' in paths.LOG.read_text(encoding='utf-8')       # 没设密码：只记一笔，不推送
+    daily.add_note('noon', '上午 </script> 偏弱\n', now=at.replace(hour=11, minute=40))
+    assert '上午 \\u003c/script> 偏弱' in (env / '复盘' / '盘中.html').read_text(encoding='utf-8')
+    daily.add_note('close', '收盘', now=at.replace(hour=15, minute=55))
+    daily.add_note('noon', '改过的午休', now=at.replace(hour=11, minute=45))       # 同一时段再写：换掉
+    items = _page_data()['notes']['items']
+    assert [(i['slot'], i['at'], i['text']) for i in items] == [('收盘后', '15:55', '收盘'), ('午休', '11:45', '改过的午休')]
+    daily.add_note('noon', '第二天', now=at.replace(hour=11, minute=40) + timedelta(days=1))
+    notes = _page_data()['notes']
+    assert notes['day'] == str(TODAY + timedelta(days=1)) and [i['text'] for i in notes['items']] == ['第二天']
+    with pytest.raises(ValueError):
+        daily.add_note('close', '  \n')
 
 
 def test_midday_split_shows_in_close(env, monkeypatch):
@@ -108,6 +143,9 @@ def test_auction_prepends_section_to_latest(env, monkeypatch):
     text = (env / '复盘' / '最新.md').read_text(encoding='utf-8')
     assert text.index('今早竞价') < text.index('今天情绪')
     assert '+4.00%' in text and '高开' in text and '5.0%' in text   # 1.5e6 / 3e7
+    page = (env / '复盘' / '最新.html').read_text(encoding='utf-8')
+    assert page.index('id="auction"') < page.index('id="mood"') and '<span class="up">+4.00%</span>' in page
+    assert web.AUCTION_SLOT in (env / '复盘' / f'{TODAY}.html').read_text(encoding='utf-8')   # 前一天的网页不动
 
 
 def test_auction_table_capped_per_list(env, monkeypatch):

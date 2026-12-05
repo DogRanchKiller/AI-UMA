@@ -12,7 +12,7 @@ from datetime import date, datetime, time, timedelta
 
 import pandas as pd
 
-from . import bars, paths, patterns, recap, report, rules, sources, track
+from . import bars, live, online, paths, patterns, recap, report, rules, sources, track, web
 
 INFO = paths.DATA / 'info.csv'      # 代码 → 名称、行业，取自最近的快照
 RULES = paths.DATA / rules.RULES_CSV
@@ -204,23 +204,81 @@ def process_day(day: date, f: pd.DataFrame, snap=None, mid=None, pools=None) -> 
 def publish(day: date, r: dict, f: pd.DataFrame) -> str:
     t = track.evaluate(track.load_picks(), f)
     track.save_track(t)
-    text = report.daily(r['summary'], _summaries(str(day)), r['lists'], track.summarize(t), datetime.now(),
-                        history=_read_csv(CHECKUP_TOTAL), rule_res=rules.load(RULES))
+    args = (r['summary'], _summaries(str(day)), r['lists'], track.summarize(t), datetime.now())
+    kw = dict(history=_read_csv(CHECKUP_TOTAL), rule_res=rules.load(RULES))
+    text, page = report.daily(*args, **kw), web.page(*args, **kw)
     _write_text(text, paths.REPORTS / f'{day}.md')
-    _latest(text)
+    _write_text(page, paths.REPORTS / f'{day}.html')
+    _latest(text, page)
     return text
 
 
-def _latest(text: str) -> None:
-    path = paths.REPORTS / '最新.md'
-    _write_text(text, path)
+def _latest(text: str, page: str) -> None:
+    for name, body in (('最新.md', text), ('最新.html', page)):
+        _write_text(body, paths.REPORTS / name)
+    _copy_out('最新.md', '最新.html')
+    refresh_live()
+
+
+def _copy_out(*names: str) -> None:
     target = paths.copy_dir()
     if target:
         try:
             target.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, target / '最新.md')
+            for name in names:
+                shutil.copyfile(paths.REPORTS / name, target / name)
         except OSError as exc:
             log(f'复制到 {target} 失败：{exc}')
+
+
+def refresh_live() -> bool:
+    """重出盘中页（带名单和点评）、复制出去，再更新线上页。线上页没设密码或推送失败只记日志，返回 False。"""
+    data = live_data()
+    _write_text(live.page(data), paths.REPORTS / '盘中.html')
+    _copy_out('盘中.html')
+    return online.publish(data, log)
+
+
+LIVE_SUMMARY = ('day', 'mood', 'zt', 'zb', 'dt', 'zb_rate', 'y_zt_avg')   # 盘中页拿来和收盘比的几项
+NOTE_SLOTS = {'noon': '午休', 'close': '收盘后'}
+
+
+def _plain(v):
+    # JSON 写不了 NaN（浏览器的 JSON.parse 会报错），换成 null
+    return None if isinstance(v, float) and v != v else v
+
+
+def live_data() -> dict:
+    """盘中页的数据（见 live.page）：最近一次复盘的名单、最近两次复盘的情绪、agent 的点评。"""
+    done = sorted(p.parent.name for p in paths.DAILY.glob('????-??-??/summary.json'))[-2:]
+    days = [json.loads((paths.DAILY / d / 'summary.json').read_text(encoding='utf-8')) for d in done]
+    day = done[-1] if done else ''
+    f = paths.DAILY / day / 'picks.csv'
+    picks = _read_csv(f) if day else None
+    lists = [] if picks is None else [
+        {'code': r.code, 'name': r.name, 'list': r.list, 'boards': int(r.boards) if r.boards == r.boards else 0,
+         'close': _plain(round(float(r.close), 2))} for r in picks.itertuples()]
+    return {'day': day, 'made': f'{datetime.fromtimestamp(f.stat().st_mtime):%m-%d %H:%M}' if picks is not None else '',
+            'lists': lists, 'days': [{k: _plain(s.get(k)) for k in LIVE_SUMMARY} for s in days], 'notes': _notes()}
+
+
+def _notes() -> dict:
+    return json.loads(paths.NOTES.read_text(encoding='utf-8')) if paths.NOTES.exists() else {'day': '', 'items': []}
+
+
+def add_note(slot: str, text: str, now: datetime | None = None) -> None:
+    """agent 的点评（slot 是 NOTE_SLOTS 的键）。同一天同一时段再写就换掉；到了新的一天只留新的。"""
+    now = now or datetime.now()
+    text = text.strip()
+    if not text:
+        raise ValueError('点评是空的')
+    old, day = _notes(), str(now.date())
+    items = [it for it in old['items'] if old['day'] == day and it['slot'] != NOTE_SLOTS[slot]]
+    items.append({'slot': NOTE_SLOTS[slot], 'at': f'{now:%H:%M}', 'text': text})
+    items.sort(key=lambda it: it['at'], reverse=True)    # 新的在上面
+    _write_text(json.dumps({'day': day, 'items': items}, ensure_ascii=False, indent=1), paths.NOTES)
+    log(f'点评（{NOTE_SLOTS[slot]}）已写入，{len(text)} 字')
+    refresh_live()
 
 
 SOURCE_RANK = {'': 0, '腾讯（无主力资金、无行业）': 1, '东财': 2}
@@ -361,10 +419,13 @@ def auction(now: datetime | None = None) -> date:
     _write_csv(rows, paths.day_dir(day) / 'auction_picks.csv')
     # 9:26 到开盘只有几分钟：每张名单只列前 15 只，顺序和昨晚报告一样
     shown = rows.groupby('list', sort=False).head(report.SHOW)
-    section = report.auction_section(str(day), shown, gap_hints(shown), total=len(rows))
+    hints = gap_hints(shown)
+    section = report.auction_section(str(day), shown, hints, total=len(rows))
     base = (paths.REPORTS / f'{prev}.md').read_text(encoding='utf-8')
     title, rest = base.split('\n', 1)
-    _latest('\n'.join([title, '', *section, rest.lstrip('\n')]))
+    page = (paths.REPORTS / f'{prev}.html').read_text(encoding='utf-8').replace(
+        web.AUCTION_SLOT, web.auction_section(str(day), shown, hints, total=len(rows)), 1)
+    _latest('\n'.join([title, '', *section, rest.lstrip('\n')]), page)
     log(f'竞价 {day}：对照 {prev} 名单 {len(rows)} 只（{src}）')
     return day
 

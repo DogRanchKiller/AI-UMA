@@ -12,7 +12,10 @@ PICKS = DATA / 'picks.csv'           # 历次名单（每天覆盖当天的行�
 TRACK = DATA / 'track.csv'           # 名单事后表现，每次收盘重算
 SEED = DATA / 'raw' / 'baostock_raw_v1'  # 2019 起的 BaoStock 不复权日线，用来起步和做体检
 LOG = DATA / 'run.log'
-REPORTS = ROOT / '复盘'              # 给人看的：最新.md、<日期>.md、体检.md、规则.md
+NOTES = DATA / 'notes.json'          # agent 写的点评，只留最近一天
+SITE = DATA / 'site'                 # 线上页仓库的本地副本（GitHub Pages）
+SITE_KEY = DATA / 'site_key.json'    # 线上页密码派生出的密钥和盐，不存密码本身
+REPORTS = ROOT / '复盘'              # 给人看的：最新.md / 最新.html / 盘中.html、<日期>.md / .html、体检.md、规则.md
 
 
 def day_dir(day) -> Path:
@@ -20,6 +23,6 @@ def day_dir(day) -> Path:
 
 
 def copy_dir() -> Path | None:
-    """可选：把 最新.md 再复制一份到这个目录（例如网盘同步文件夹），手机上看。"""
+    """可选：把 最新.md、最新.html 和 盘中.html 再复制一份到这个目录（例如网盘同步文件夹），手机上看。"""
     v = os.environ.get('ASHARE_REPORT_COPY_DIR', '').strip()
     return Path(v) if v else None

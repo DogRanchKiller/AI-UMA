@@ -102,6 +102,17 @@ BREAKOUT_COLS = [('名称', 'name', _s('name')), ('代码', 'code', lambda r: r[
                  ('行业', 'industry', _s('industry')), ('涨幅', 'pct', lambda r: _pctv(r['pct'])),
                  ('量是5日均量', 'vol_x', lambda r: _num(r['vol_x'], '{:.1f}倍')), ('成交额', 'amount', lambda r: _amt(r['amount'])),
                  ('主力净额', 'net_main', lambda r: _yi(r['net_main'])), ('上午/下午', '', _flow)]
+# 「明天可以看的」三张名单：键、列、名字、怎么选出来的（网页 web.py 也用）
+LISTS = (('first', FIRST_COLS, '首板', '按行业涨停家数、首次封板早晚排序'),
+         ('pullback', PULLBACK_COLS, '涨停后回调', '5 天内涨停过，缩量回落，还在 10 日线上'),
+         ('breakout', BREAKOUT_COLS, '放量突破', '创 20 日新高，量翻倍，没有长上影'))
+TRACK_NOTE = ('记账固定用一种做法，为了前后可比一直不变（不代表推荐这种做法，不同做法的比较见上一节）：'
+              '名单出来后的下一个交易日开盘买入；第 2 天起盘中跌到 -7% 止损，收盘涨停就继续拿，'
+              '否则当天收盘卖。已扣 0.2% 成本。')
+NOTES = ['情绪：昨天涨停的今天平均涨 ≥2% 且炸板率 ≤30% 记「偏强」；平均为负或炸板率 ≥45% 记「偏弱」；其余「一般」。',
+         '「上午/下午」是主力净额拆成 11:30 前和 11:30 后两段，要当天 11:35 那次运行成功才有。',
+         '只看沪深主板（600/601/603/605/000/001/002/003），去掉 ST 和刚上市的新股。',
+         '这是行情整理，不是买卖建议；历史结果不代表以后。']
 
 
 def _track(summary: pd.DataFrame) -> list[str]:
@@ -114,10 +125,15 @@ def _track(summary: pd.DataFrame) -> list[str]:
         out.append(f"| {LIST_TITLES.get(r['list'], r['list'])} | {r['days']} | {r['n']} | {r['blocked']} "
                    f"| {_pctv(r['day1'])} | {_pctv(r['d2'])} | {_pctv(r['rule'])} | {_pctv(r['win'], False)} "
                    f"| {_pctv(r['stop'], False)} |")
-    days = int(summary['days'].max())
-    if days < 20:
-        out.append(f'\n只有 {days} 个交易日的样本，波动很大，先当参考；攒到 20 天以上再看。')
+    note = sample_note(summary)
+    if note:
+        out.append('\n' + note)
     return out
+
+
+def sample_note(summary: pd.DataFrame) -> str:
+    days = int(summary['days'].max())
+    return f'只有 {days} 个交易日的样本，波动很大，先当参考；攒到 20 天以上再看。' if days < 20 else ''
 
 
 def auction_section(day: str, rows: pd.DataFrame, hints: dict | None = None, total: int | None = None) -> list[str]:
@@ -165,30 +181,37 @@ RULE_LISTS = {'top': '最高板', 'ladder': '连板', 'first': '首板', 'pullba
 NEXT_DAY = ('open', 'board', 'dip', 'hit')   # 盘后才看报告：当天尾盘已经过去
 
 
-def _rules_today(res: pd.DataFrame | None, mood: str) -> list[str]:
-    """规则实验里，和今天同样情绪下各名单站得住的做法（每种最多两条，成交有保证的排前面）；没有的并成一行。"""
-    if res is None or res.empty:
-        return ['还没算：运行一次 `python -m ashare checkup`。']
-    found, none, star = [], [], False
+RULES_NOTE = ('「站得住」：2019–22、2023–26 两段分开看都赚钱、都好过随便买一只，只说明历史上没被推翻，不是买入信号。'
+              '规则.md 里看着赚的尾盘排板要按涨停价排到才成立，而且盘后尾盘已经过了，这里不列。')
+STAR_NOTE = '＊ = 要按涨停价成交，排不排得到没保证，结果偏乐观。'
+
+
+def rules_for_mood(res: pd.DataFrame, mood: str) -> list[tuple[str, pd.DataFrame]]:
+    """规则实验里，和今天同样情绪下每张名单站得住的做法：(名单, 最多两条)，成交有保证的排前面，没有就是空表。"""
+    out = []
     for key, title in RULE_LISTS.items():
         part = res[(res['setup'] == key) & (res['kind'] == 'mood') & (res['cond'] == mood) & res['stable']
                    & res['entry'].isin(NEXT_DAY)]
-        part = part.sort_values(['sure', 'score'], ascending=False).head(2)
-        if part.empty:
-            none.append(title)
-            continue
-        star = star or not part['sure'].all()
-        found += [f'- **{title}**：', *[f'  - {rules.describe(r)}' for _, r in part.iterrows()]]
-    note = ('「站得住」：2019–22、2023–26 两段分开看都赚钱、都好过随便买一只，只说明历史上没被推翻，不是买入信号。'
-            '规则.md 里看着赚的尾盘排板要按涨停价排到才成立，而且盘后尾盘已经过了，这里不列。')
+        out.append((title, part.sort_values(['sure', 'score'], ascending=False).head(2)))
+    return out
+
+
+def _rules_today(res: pd.DataFrame | None, mood: str) -> list[str]:
+    """有结果的名单逐条列，没有的并成一行。"""
+    if res is None or res.empty:
+        return ['还没算：运行一次 `python -m ashare checkup`。']
+    groups = rules_for_mood(res, mood)
+    found = [(title, part) for title, part in groups if len(part)]
     if not found:
-        return [f'今天情绪「{mood}」。历史上同样情绪下，各名单（包括明天盘中打板）都没有站得住的做法。', '', note]
-    out = [f'今天情绪「{mood}」。历史上同样情绪下站得住的做法：', '', *found]
+        return [f'今天情绪「{mood}」。历史上同样情绪下，各名单（包括明天盘中打板）都没有站得住的做法。', '', RULES_NOTE]
+    out = [f'今天情绪「{mood}」。历史上同样情绪下站得住的做法：', '']
+    for title, part in found:
+        out += [f'- **{title}**：', *[f'  - {rules.describe(r)}' for _, r in part.iterrows()]]
+    none = [title for title, part in groups if part.empty]
     if none:
         out.append(f"- 其余（{'、'.join(none)}）：没有。")
-    if star:
-        note = '＊ = 要按涨停价成交，排不排得到没保证，结果偏乐观。' + note
-    return out + ['', note]
+    star = not all(part['sure'].all() for _, part in found)
+    return out + ['', (STAR_NOTE if star else '') + RULES_NOTE]
 
 
 def daily(s: dict, trend: list[dict], lists: dict, track_summary, generated: datetime,
@@ -220,21 +243,11 @@ def daily(s: dict, trend: list[dict], lists: dict, track_summary, generated: dat
         L += ['主力净流入最多：' + '，'.join(f'{k} {v:+.1f}亿' for k, v in s['flow_in']),
               '', '主力净流出最多：' + '，'.join(f'{k} {v:+.1f}亿' for k, v in s['flow_out']), '']
     L += ['## 明天可以看的', '']
-    for key, cols, title in (('first', FIRST_COLS, '首板（按行业涨停家数、首次封板早晚排序）'),
-                             ('pullback', PULLBACK_COLS, '涨停后回调（5 天内涨停过，缩量回落，还在 10 日线上）'),
-                             ('breakout', BREAKOUT_COLS, '放量突破（创 20 日新高，量翻倍，没有长上影）')):
+    for key, cols, name, how in LISTS:
         df = lists[key]
-        L += [f'### {title}：{len(df)} 只', '']
+        L += [f'### {name}（{how}）：{len(df)} 只', '']
         L += (_table(df, cols) if len(df) else ['今天没有。']) + ['']
     L += ['## 今天这种情绪下，历史上站得住的做法', ''] + _rules_today(rule_res, s['mood']) + ['']
-    L += ['## 这些名单以前怎么样', '',
-          '记账固定用一种做法，为了前后可比一直不变（不代表推荐这种做法，不同做法的比较见上一节）：'
-          '名单出来后的下一个交易日开盘买入；第 2 天起盘中跌到 -7% 止损，收盘涨停就继续拿，'
-          '否则当天收盘卖。已扣 0.2% 成本。', ''] + _track(track_summary) + [''] + _history(history) + ['']
-    L += ['## 说明', '',
-          '- 情绪：昨天涨停的今天平均涨 ≥2% 且炸板率 ≤30% 记「偏强」；平均为负或炸板率 ≥45% 记「偏弱」；其余「一般」。',
-          '- 「上午/下午」是主力净额拆成 11:30 前和 11:30 后两段，要当天 11:35 那次运行成功才有。',
-          '- 只看沪深主板（600/601/603/605/000/001/002/003），去掉 ST 和刚上市的新股。',
-          '- 这是行情整理，不是买卖建议；历史结果不代表以后。',
-          f"- 生成时间 {generated:%m-%d %H:%M}。"]
+    L += ['## 这些名单以前怎么样', '', TRACK_NOTE, ''] + _track(track_summary) + [''] + _history(history) + ['']
+    L += ['## 说明', '', *[f'- {n}' for n in NOTES], f"- 生成时间 {generated:%m-%d %H:%M}。"]
     return '\n'.join(L) + '\n'

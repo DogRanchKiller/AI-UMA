@@ -19,14 +19,18 @@ def _yi(v) -> float | None:
     return None if v is None or pd.isna(v) else round(float(v) / 1e8, 2)
 
 
+MOOD_STRONG = (2, 0.3)    # 昨日涨停今天平均涨 ≥ 2% 且炸板率 ≤ 30%：偏强
+MOOD_WEAK = (0, 0.45)     # 平均 < 0%，或炸板率 ≥ 45%：偏弱。盘中页（live）用的也是这两组数
+
+
 def mood(s: dict) -> str:
     """偏强 / 一般 / 偏弱。只看两个数：昨日涨停今天平均涨跌、炸板率。"""
     avg, rate = s.get('y_zt_avg'), s.get('zb_rate')
     if avg is None or rate is None:
         return '不明'
-    if avg >= 2 and rate <= 0.3:
+    if avg >= MOOD_STRONG[0] and rate <= MOOD_STRONG[1]:
         return '偏强'
-    if avg < 0 or rate >= 0.45:
+    if avg < MOOD_WEAK[0] or rate >= MOOD_WEAK[1]:
         return '偏弱'
     return '一般'
 

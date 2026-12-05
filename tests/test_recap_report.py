@@ -1,9 +1,11 @@
+import json
+import re
 from datetime import datetime
 
 import numpy as np
 import pandas as pd
 
-from ashare import board, patterns, recap, report, track
+from ashare import board, live, patterns, recap, report, track, web
 from helpers import make_bars, trading_days
 
 DAYS = trading_days(40)
@@ -160,3 +162,62 @@ def test_pool_industry_uses_full_name_from_info():
     assert r['summary']['hot'][0]['industry'] == '计算机设备' and r['summary']['hot'][0]['zt'] == 2
     r = recap.build(DAY, _market(), {'zt': zt}, _snap(), None, info.assign(industry=''))
     assert r['lists']['ladder']['industry'].tolist() == ['计算机设']      # info 没有就用涨停池的
+
+
+def test_web_page_sections_escaped_and_colored():
+    r = recap.build(DAY, _market(), {}, _snap(), None, INFO)
+    r['lists']['first'] = r['lists']['first'].assign(name='甲<i>')
+    picks = pd.concat([df.assign(date=DAY, list=k) for k, df in r['lists'].items() if len(df)])
+    t = track.evaluate(picks[track.PICK_COLS], _market())
+    page = web.page(r['summary'], [r['summary']], r['lists'], track.summarize(t), datetime(2026, 3, 2, 18))
+    for sid in ('mood', 'ladder', 'hot', 'lists', 'trend', 'rules', 'track', 'notes'):
+        assert f'id="{sid}"' in page
+    assert page.count(web.AUCTION_SLOT) == 1 and page.index('href="盘中.html"') < page.index(web.AUCTION_SLOT)
+    assert '甲&lt;i&gt;' in page and '甲<i>' not in page and '*ST丙' not in page
+    assert '<td class="up">+0.30亿</td>' in page            # 首板主力净额，红
+    assert '<span class="down">-0.3亿</span>' in page       # 银行主力净流出，绿
+    assert '今天没有。' in page and '还没算' in page          # 空名单、还没跑过 checkup
+
+
+def test_web_page_without_flow_data():
+    snap = _snap().assign(net_main=np.nan, industry='')
+    r = recap.build(DAY, _market(), {}, snap, None, INFO)
+    page = web.page(r['summary'], [r['summary']], r['lists'], None, datetime(2026, 3, 2))
+    assert '这天没有资金数据' in page and '主力净流入最多' not in page
+    assert '<p class="warn">注意：' in page and '还没有可统计的名单' in page
+
+
+def test_web_long_table_folds_rest(monkeypatch):
+    monkeypatch.setattr(report, 'SHOW', 1)
+    first = recap.build(DAY, _market(), {}, _snap(), None, INFO)['lists']['first']
+    out = web._table(pd.concat([first] * 3, ignore_index=True), report.FIRST_COLS, 'x')
+    assert out.count('<tr><td') == 3 and '<tbody id="x" hidden>' in out and '展开其余 2 只' in out
+
+
+def test_web_auction_section():
+    rows = pd.DataFrame({'list': ['first', 'first', 'pullback'], 'code': ['sz000001', 'sz000002', 'sz000004'],
+                         'name': ['甲', '乙&', '丁'], 'pct': [3.2, -2.5, 0.0], 'amount': [2e7, 1e7, 5e6],
+                         'ratio': [0.05, np.nan, 0.01], 'label': ['高开', '低开', '平开']})
+    out = web.auction_section('2026-03-02', rows, {'first': ['高开：次日开盘买']}, total=5)
+    assert out.count('rowspan="2"') == 1 and '涨停后回调' in out          # 同一名单并成一格
+    assert '<span class="up">+3.20%</span>' in out and '<span class="down">-2.50%</span>' in out
+    assert '乙&amp;' in out and '一共 5 只' in out and '高开：次日开盘买' in out
+    assert '都没有竞价数据' in web.auction_section('2026-03-02', rows.iloc[:0])
+
+
+def test_live_page_is_self_contained_and_main_board_only():
+    note = {'slot': '午休', 'at': '11:40', 'text': '</script><b>'}
+    page = live.page({'day': '2026-12-04', 'lists': [], 'days': [], 'notes': {'day': '2026-12-04', 'items': [note]}})
+    assert '<title>盘中</title>' in page and 'href="最新.html"' in page and '不是买卖信号' in page
+    assert '<script src' not in page and '<link' not in page          # 单个文件，浏览器自己去取数
+    assert '</script><b>' not in page and r'\u003c/script>\u003cb>' in page   # 点评里的 </script> 不会提前结束脚本
+    # 只连东财的分时资金、涨停池和腾讯行情；线上版另外只读同目录的 data.json
+    hosts = {'push2.eastmoney.com', 'push2ex.eastmoney.com', 'qt.gtimg.cn'}
+    assert set(re.findall(r"https://([^/'\"]+)", page)) == hosts and live.SCRIPT.count('fetch(') == 2
+    # 两市（上证 + 深证成指）减去科创板（科创综指）、创业板（创业板综）
+    assert "const ALL = ['1.000001', '0.399001']" in page and "const GROWTH = ['1.000680', '0.399102']" in page
+    # 池子只留主板、情绪阈值和复盘一样：都从 Python 那边的同一份常量写进页面
+    assert json.dumps([[p, lo, hi] for p, _, lo, hi in board.RANGES]) in page
+    assert json.dumps({'strong': list(recap.MOOD_STRONG), 'weak': list(recap.MOOD_WEAK)}) in page
+    site = live.page(online=True)
+    assert 'id="gate"' in site and 'id="page-data"' not in site and '最新.html' not in site and 'noindex' in site
