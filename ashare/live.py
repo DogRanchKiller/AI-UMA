@@ -1015,7 +1015,7 @@ function start() {
 
 // —— 线上版的其余栏目：复盘、历史、体检、规则整页加密在 pages.json，第一次点开时取，解开后放进 iframe ——
 const VIEWS = [...document.querySelectorAll('.site a[data-v]')].map(a => a.dataset.v);
-let viewUrl = '', pagesLoad = null;
+let pagesLoad = null;
 
 function viewName() {
   const m = /^#v=(.+)$/.exec(location.hash);
@@ -1073,10 +1073,8 @@ async function route() {
   }
   if (viewName() !== v) return;      // 等的时候又点了别的栏目
   if (!pages[v]) return fail('网站上还没有「' + v + '」这一页，等下一次更新。');
-  if (viewUrl) URL.revokeObjectURL(viewUrl);
-  // 用 blob 网址而不是 srcdoc：页面里的 #锚点 链接才会在 iframe 自己里面跳
-  viewUrl = URL.createObjectURL(new Blob([pages[v]], {type: 'text/html'}));
-  f.src = viewUrl;
+  // 用 srcdoc：iPhone Safari 不显示 blob 网址的 iframe（白屏）。页内 #锚点 由页面自己的 EMBED 脚本接管
+  f.srcdoc = pages[v];
   f.hidden = false;
   msg.textContent = '';
   S.view = v;

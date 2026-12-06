@@ -24,8 +24,19 @@ ALIGN = {'name': 'name', 'code': 'code', 'industry': 'ind', 'first_seal': 'c', '
 
 
 PAGES = (('复盘', '最新.html'), ('盘中', '盘中.html'), ('历史', '历史.html'), ('体检', '体检.html'), ('规则', '规则.html'))
-# 线上版把这些页面放进 iframe：页面自己认出来，藏起自己的栏目条和只在本机能打开的链接
-EMBED = "<script>if (window.top !== window) document.documentElement.classList.add('embed');</script>\n"
+# 线上版把这些页面用 srcdoc 放进 iframe：页面自己认出来，藏起自己的栏目条和只在本机能打开的链接；
+# srcdoc 里的 #锚点 会按外层网址跳（iframe 里又载入一遍外层页），所以改成页内滚动
+EMBED = """<script>if (window.top !== window) {
+  document.documentElement.classList.add('embed');
+  document.addEventListener('click', e => {
+    const a = e.target.closest && e.target.closest('a[href^="#"]');
+    if (!a) return;
+    e.preventDefault();
+    const t = document.getElementById(a.getAttribute('href').slice(1));
+    if (t) t.scrollIntoView();
+  });
+}</script>
+"""
 
 
 def _e(v) -> str:
