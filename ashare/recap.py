@@ -13,12 +13,15 @@ from . import board
 
 LIST_COLS = ['code', 'name', 'industry', 'boards', 'first_seal', 'breaks', 'seal_fund', 'pct', 'close',
              'amount', 'turnover', 'net_main', 'net_am', 'net_pm', 'since_zt', 'drawdown', 'vol_x', 'ma10_gap']
+FATES = ('连板', '炸板', '跌停', '其他', '停牌或缺行情')
+FATE_COLS = ['code', 'name', 'industry', 'y_boards', 'fate', 'boards', 'pct', 'net_main']
 
 
 def _yi(v) -> float | None:
     return None if v is None or pd.isna(v) else round(float(v) / 1e8, 2)
 
 
+MID_COVER = 0.98          # 主板上午 / 下午资金合计：至少这么多只票有午间净额才算
 MOOD_STRONG = (2, 0.3)    # 昨日涨停今天平均涨 ≥ 2% 且炸板率 ≤ 30%：偏强
 MOOD_WEAK = (0, 0.45)     # 平均 < 0%，或炸板率 ≥ 45%：偏弱。盘中页（live）用的也是这两组数
 
@@ -54,9 +57,9 @@ def _attach(df: pd.DataFrame, snap, mid, info) -> pd.DataFrame:
         for col in ('turnover', 'amount'):
             if col not in df or df[col].isna().all():
                 df[col] = df['code'].map(s[col])
-    if mid is not None and len(mid) and 'net_main' in df:
+    if mid is not None and len(mid):
         am = df['code'].map(mid.set_index('code')['net_main'])
-        df['net_am'], df['net_pm'] = am, df['net_main'] - am
+        df['net_am'], df['net_pm'] = am, df.get('net_main', np.nan) - am
     for col in LIST_COLS:
         if col not in df:
             df[col] = np.nan
@@ -65,15 +68,71 @@ def _attach(df: pd.DataFrame, snap, mid, info) -> pd.DataFrame:
     return df[LIST_COLS].reset_index(drop=True)
 
 
+def _fates(y, today, zt, dt, zb, snap, names, info):
+    rows = y.copy().reset_index(drop=True)
+    codes = rows['code']
+    name = rows.get('name', codes.map(names)).replace('', np.nan).fillna(codes.map(names))
+    if snap is not None and 'name' in snap:
+        name = codes.map(snap.set_index('code')['name']).replace('', np.nan).fillna(name)
+    rows['name'] = name.fillna(codes)
+    rows = rows.loc[codes.map(board.is_main).astype(bool) & rows['name'].map(board.tradable_name).astype(bool)].copy()
+    codes = rows['code']
+    industry = rows.get('industry', pd.Series(index=rows.index, dtype=str))
+    if snap is not None and 'industry' in snap:
+        industry = codes.map(snap.set_index('code')['industry']).replace('', np.nan).fillna(industry)
+    if info is not None and 'industry' in info:
+        full = codes.map(info.drop_duplicates('code', keep='last').set_index('code')['industry'])
+        industry = full.replace('', np.nan).fillna(industry)
+    rows['industry'] = industry.fillna('')
+    rows['boards'] = codes.map(zt.set_index('code')['boards'])
+    traded = codes.isin(today['code'])
+    pct = codes.map(today.set_index('code')['pct']) * 100
+    rows['net_main'] = np.nan
+    if snap is not None and len(snap):
+        market = snap.set_index('code')
+        pct = codes.map(market['pct']).fillna(pct)
+        traded |= codes.isin(market.index)
+        rows['net_main'] = codes.map(market['net_main'])
+    down = codes.isin(today.loc[today['dt'], 'code'])
+    if dt is not None and len(dt):
+        down |= codes.isin(dt['code'])
+    sealed = codes.isin(zt['code'])
+    broken = codes.isin(zb['code']) if zb is not None and len(zb) else False
+    rows['fate'] = np.select([sealed, down, broken, traded], ['连板', '跌停', '炸板', '其他'], default=FATES[-1])
+    rows['pct'] = rows.get('pct', pct).fillna(pct).where(rows['fate'] != FATES[-1])
+    rows['y_boards'] = rows['y_boards'].astype('Int64')
+    rows = rows.assign(_order=rows['fate'].map(dict(zip(FATES, range(len(FATES)))))).sort_values(
+        ['y_boards', '_order', 'pct', 'code'], ascending=[False, True, False, True])
+    levels = []
+    for level, group in rows.groupby(rows['y_boards'].clip(upper=3), dropna=False):
+        counts = group['fate'].value_counts()
+        median = group['pct'].dropna().median()
+        levels.append({'level': int(level) if pd.notna(level) else None, 'n': len(group), **{k: int(counts.get(k, 0)) for k in FATES},
+                       'median': round(float(median), 2) if pd.notna(median) else None})
+    return rows[FATE_COLS].reset_index(drop=True), levels
+
+
 def build(day: str, f: pd.DataFrame, pools: dict, snap=None, mid=None, info=None) -> dict:
     """f：patterns.signals 之后的全量表；pools：kind → DataFrame 或 None，
     涨停池不是东财原样时另带 note（写进摘要的 source）。"""
-    today = f[f['date'] == day]
-    s = {'day': day}
+    # 日线不带名称；同一代码优先认当天快照，查不到名称时不因此剔除。
+    if snap is not None and 'net_main' not in snap:
+        snap = snap.assign(net_main=np.nan)
+    names = pd.Series(dtype=str)
+    for frame in (info, snap):
+        if frame is not None and 'name' in frame:
+            named = frame.loc[frame['name'].notna() & frame['name'].ne(''), ['code', 'name']]
+            names = named.drop_duplicates('code', keep='last').set_index('code')['name'].combine_first(names)
+    excluded = names.index[~names.map(board.tradable_name).astype(bool)]
+    today = f[(f['date'] == day) & ~f['code'].isin(excluded)].copy()
+    today['name'] = today['code'].map(names).fillna(today['code'])
+    prev = f.loc[f['date'] < day, 'date'].max()
+    yesterday = f[f['date'] == prev]
+    s = {'day': day, 'net_am': None, 'net_pm': None}
     zt, zb, dt, yzt = (pools.get(k) for k in ('zt', 'zb', 'dt', 'yzt'))
     if zt is None:  # 池子取不到：用日线推算
         z = today[today['zt']]
-        zt = pd.DataFrame({'code': z['code'], 'boards': z['boards'], 'pct': z['pct'] * 100,
+        zt = pd.DataFrame({'code': z['code'], 'name': z['name'], 'boards': z['boards'], 'pct': z['pct'] * 100,
                            'close': z['close'], 'amount': z['amount']})
         s['source'] = '日线推算（涨停池没取到，没有封板时间和炸板数据）'
     elif pools.get('note'):
@@ -82,35 +141,41 @@ def build(day: str, f: pd.DataFrame, pools: dict, snap=None, mid=None, info=None
     s['dt'] = len(dt) if dt is not None else int(today['dt'].sum())
     s['zb'] = len(zb) if zb is not None else None
     s['zb_rate'] = round(s['zb'] / (s['zt'] + s['zb']), 3) if s['zb'] is not None and s['zt'] + s['zb'] else None
-    if yzt is not None and len(yzt):
-        s['y_zt'] = len(yzt)
-        s['y_zt_avg'] = round(float(yzt['pct'].mean()), 2)
-        promoted = yzt['code'].isin(zt['code'])
-        s['y_promote'] = round(float(promoted.mean()), 3)
-        first = yzt['y_boards'] == 1
-        s['y_first_promote'] = round(float(promoted[first].mean()), 3) if first.any() else None
+    if yzt is not None:
+        y = yzt.reindex(columns=['code', 'name', 'industry', 'y_boards', 'pct'])
+        y = y[y['code'].isin(yesterday['code'])]
+        prior_boards = yesterday.loc[yesterday['zt'] & yesterday['boards'].gt(0)].set_index('code')['boards']
+        y['y_boards'] = y['y_boards'].where(y['y_boards'].gt(0)).fillna(y['code'].map(prior_boards))
     else:
-        prev = f[(f['date'] < day)]['date'].max() if len(f) else None
-        y = f[(f['date'] == prev) & f['zt']]['code'] if prev else pd.Series(dtype=str)
-        t = today.set_index('code')
-        if len(y):
-            s['y_zt'] = len(y)
-            s['y_zt_avg'] = round(float(t['pct'].reindex(y).mean() * 100), 2)
-            s['y_promote'] = round(float(y.isin(zt['code']).mean()), 3)
+        y = yesterday.loc[yesterday['zt'], ['code', 'boards']].rename(columns={'boards': 'y_boards'})
+    fate, s['fate'] = _fates(y[~y['code'].isin(excluded)], today, zt, dt, zb, snap, names, info)
+    s['y_zt'] = len(fate)
+    avg = fate['pct'].mean()
+    s['y_zt_avg'] = round(float(avg), 2) if pd.notna(avg) else None
+    promoted = fate['fate'] == '连板'
+    s['y_promote'] = round(float(promoted.mean()), 3) if len(fate) else None
+    first = fate['y_boards'] == 1
+    s['y_first_promote'] = round(float(promoted[first].mean()), 3) if first.any() else None
     ladder_counts = zt['boards'].value_counts().sort_index(ascending=False)
     s['ladder'] = {int(k): int(v) for k, v in ladder_counts.items()}
-    s['top_boards'] = int(zt['boards'].max()) if len(zt) else 0
+    s['top_boards'] = max(s['ladder'], default=0)
     if snap is not None and len(snap):
-        live = snap[snap['name'].map(board.tradable_name)]
+        live = snap[~snap['code'].isin(excluded)]
         s['up'], s['down'] = int((live['pct'] > 0).sum()), int((live['pct'] < 0).sum())
         s['amount'] = _yi(live['amount'].sum())
         s['net_main'] = _yi(live['net_main'].sum()) if live['net_main'].notna().any() else None
-        if s['net_main'] is not None and mid is not None and len(mid):
-            am = mid[mid['code'].isin(live['code'])]['net_main'].sum()
-            s['net_am'], s['net_pm'] = _yi(am), _yi(live['net_main'].sum() - am)
     else:
         s['up'], s['down'] = int((today['pct'] > 0).sum()), int((today['pct'] < 0).sum())
         s['amount'] = _yi(today['amount'].sum())
+    if mid is not None and len(mid):
+        universe = live if snap is not None and len(snap) else today
+        am = universe['code'].map(mid.set_index('code')['net_main'])
+        # 有数的票不到 MID_COVER 就不报合计（午间走了没有主力净额的腾讯备用、或回包不全）；
+        # 够了的话，午间快照里没有的多半是上午停牌，上午净额按 0 算。个股有数的时段仍逐只保留。
+        if len(am) and am.notna().mean() >= MID_COVER:
+            s['net_am'] = _yi(am.sum())
+            if 'net_main' in universe and universe['net_main'].notna().mean() >= MID_COVER:
+                s['net_pm'] = _yi((universe['net_main'] - am.fillna(0)).sum())
     s['mood'] = mood(s)
 
     lists = {}
@@ -130,7 +195,7 @@ def build(day: str, f: pd.DataFrame, pools: dict, snap=None, mid=None, info=None
     bo = _attach(t[t['breakout']], snap, mid, info)
     lists['breakout'] = bo.sort_values('amount', ascending=False).reset_index(drop=True)
     if snap is not None and len(snap) and 'industry' in snap:
-        flow = snap.groupby('industry')['net_main'].sum().drop('', errors='ignore').sort_values()
+        flow = live.groupby('industry')['net_main'].sum(min_count=1).dropna().drop('', errors='ignore').sort_values()
         s['flow_in'] = [(k, _yi(v)) for k, v in flow[::-1].head(5).items()]
         s['flow_out'] = [(k, _yi(v)) for k, v in flow.head(5).items()]
-    return {'summary': s, 'lists': lists}
+    return {'summary': s, 'lists': lists, 'fate': fate}

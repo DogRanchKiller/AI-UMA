@@ -24,7 +24,7 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
-from . import paths, patterns, recap, track
+from . import paths, patterns, recap, track, trend
 
 ENTRIES = {'close': '当天尾盘买', 'open': '次日开盘买', 'board': '次日涨停时打板', 'dip': '次日回落 3% 低吸',
            'hit': '当天碰到涨停就打板'}
@@ -59,8 +59,12 @@ SAMPLE_ALL = 0.03
 MAX_HOLD = 60
 W = MAX_HOLD + 2                   # 信号日、买入日、之后最多 60 天
 CURRENT = ('open', 'weak', -0.07)  # 每天记账用的那一种
-FWD = ('o', 'h', 'l', 'c', 'lu_a', 'zt', 'one_word', 'touch', 'open_lu', 'locked', 'below5', 'below10', 'up5', 'up10', 'shadow', 'stall')
+FWD = ('o', 'l', 'c', 'close_fill', 'close_wait', 'lu_a', 'zt', 'one_word', 'touch', 'open_lu', 'locked', 'below5', 'below10', 'up5', 'up10', 'shadow', 'stall')
 RULES_CSV = 'rules.csv'
+TREND_CASES = {CURRENT: '默认记账：次日开盘，不涨停收盘卖，止损 7%',
+               ('dip', 'weak', -0.07): '偏弱日低吸 3%，不涨停收盘卖，止损 7%',
+               ('dip', 'weak', -0.10): '偏弱日低吸 3%，不涨停收盘卖，止损 10%',
+               ('dip', 'ext5', -0.07): '偏弱日低吸 3%，默认持有 3 天、5 日线上升趋势延长，止损 7%'}
 
 
 def prepare(f: pd.DataFrame) -> pd.DataFrame:
@@ -72,9 +76,8 @@ def prepare(f: pd.DataFrame) -> pd.DataFrame:
         f[f'up{n}'] = (f[f'ma{n}'] > f.groupby('code', sort=False)[f'ma{n}'].shift()).to_numpy(bool)
     f['shadow'] = ((f['high'] - np.maximum(f['open'], f['close'])) / f['preclose'] >= SHADOW).to_numpy(bool)
     f['stall'] = ((f['volume'] >= f['v5'] * 2) & (f['pct'] < 0.02) & ~f['zt']).to_numpy(bool)
-    f['touch'] = f['high'] >= f['lu'] - 1e-3
+    f['touch'] = f['high'].between(f['lu'] - 1e-3, f['lu'] + 1e-3)
     f['open_lu'] = f['open'] >= f['lu'] - 1e-3
-    f['locked'] = (f['high'] - f['low'] < 1e-3) & (f['low'] <= f['ld'] + 1e-3)
     f['lu_a'] = f['lu'] * f['adj']
     return f
 
@@ -84,7 +87,8 @@ def day_moods(f: pd.DataFrame) -> pd.Series:
     live = (f['n'] > 5).to_numpy()  # 新股头几天不限涨幅，不算
     zt = f['zt'].to_numpy(bool) & live
     touch = f['touch'].to_numpy(bool) & live
-    prev = f.groupby('code', sort=False)['zt'].shift(fill_value=False).to_numpy(bool) & live
+    g_code = f.groupby('code', sort=False)
+    prev = g_code['zt'].shift(fill_value=False) & (g_code['market_day'].diff() == 1) & live
     d = pd.DataFrame({'date': f['date'], 'zt': zt, 'touch': touch})
     g = d.groupby('date')
     n_touch = g['touch'].sum()
@@ -92,7 +96,7 @@ def day_moods(f: pd.DataFrame) -> pd.Series:
     avg = (f['pct'][prev] * 100).groupby(f['date'][prev]).mean().reindex(rate.index)
 
     def one(a, r):
-        return recap.mood({'y_zt_avg': None if pd.isna(a) else a, 'zb_rate': None if pd.isna(r) else r})
+        return recap.mood({'y_zt_avg': None if pd.isna(a) else round(float(a), 2), 'zb_rate': None if pd.isna(r) else r})
     return pd.Series([one(a, r) for a, r in zip(avg, rate)], index=rate.index)
 
 
@@ -105,7 +109,8 @@ def forward(f: pd.DataFrame, rows) -> dict:
     pos = np.minimum(pos, n - 1)
     code = pd.factorize(f['code'])[0]
     ok &= code[pos] == code[rows][:, None]
-    M = {'ok': ok}
+    day = f['market_day'].to_numpy()
+    M = {'ok': ok, 'next_day': ok[:, 1] & (day[pos[:, 1]] == day[rows] + 1)}
     for k in FWD:
         M[k] = f[k].to_numpy()[pos]
     return M
@@ -127,11 +132,11 @@ def buy(M: dict, entry: str) -> tuple[int, np.ndarray]:
         px = np.where(o <= level, o, np.where(l <= level, level, np.nan))
     else:
         raise ValueError(entry)
-    return 1, np.where(M['ok'][:, 1], px, np.nan)
+    return 1, np.where(M['next_day'], px, np.nan)
 
 
 def gap(M: dict) -> np.ndarray:
-    return np.where(M['ok'][:, 1], M['o'][:, 1] / M['c'][:, 0] - 1, np.nan)
+    return np.where(M['next_day'], np.round(M['o'][:, 1] / M['c'][:, 0] - 1, 12), np.nan)
 
 
 def sell(M: dict, b0: int, px: np.ndarray, exit: str, stop: float) -> tuple[np.ndarray, np.ndarray]:
@@ -152,7 +157,7 @@ def sell(M: dict, b0: int, px: np.ndarray, exit: str, stop: float) -> tuple[np.n
             level = np.maximum(level, np.where(l < prev_low * (1 - 1e-6), prev_low, -np.inf))
         intraday = can & (level > -np.inf)
         last = k == MAX_HOLD
-        rest = can & ~intraday & (~M['zt'][:, t] | last)   # 收盘涨停就继续拿
+        rest = alive & ~intraday & (~M['zt'][:, t] | last)   # 收盘涨停就继续拿
         if exit == 'weak':
             at_close = rest
         elif exit in ('hold2', 'hold3'):
@@ -172,24 +177,19 @@ def sell(M: dict, b0: int, px: np.ndarray, exit: str, stop: float) -> tuple[np.n
             at_close = rest & (M['shadow'][:, t] | M['stall'][:, t] | last | ((k >= DEFAULT_DAYS) & ~trend))
         else:
             raise ValueError(exit)
-        price = np.where(intraday, np.minimum(o, level), c)
+        price = np.where(intraday, np.minimum(o, level), M['close_fill'][:, t])
         done = intraday | at_close
         ret[done] = price[done] / px[done] - 1 - patterns.COST
-        hold[done] = k
+        hold[done] = k + np.where(at_close[done], M['close_wait'][done, t], 0)
         alive &= ~done
         if not alive.any():
             break
     return ret, hold
 
 
-def _gap_labels(g: np.ndarray) -> np.ndarray:
-    bins = [track.GAPS[0][0]] + [hi for _, hi, _ in track.GAPS]
-    lab = pd.cut(pd.Series(g), bins=bins, right=False, labels=track.GAP_ORDER)
-    return lab.astype(object).where(lab.notna(), '').to_numpy()
-
-
 def _aggregate(base: pd.DataFrame, px, ret, hold, kinds) -> pd.DataFrame:
     d = base.assign(trig=~np.isnan(px), ret=ret, hold=hold, win=ret > 0)
+    random_days = d[d['setup'] == 'all'].groupby(['half', 'date'])['ret'].mean()
     out = []
     for kind in kinds:
         x = d.assign(cond='全部') if kind == 'all' else d.drop(columns='cond', errors='ignore').rename(columns={kind: 'cond'})
@@ -200,6 +200,21 @@ def _aggregate(base: pd.DataFrame, px, ret, hold, kinds) -> pd.DataFrame:
         s = s.join(tr.groupby(keys).agg(n=('ret', 'size'), trade_mean=('ret', 'mean'), win=('win', 'mean'),
                                         hold=('hold', 'mean')))
         daily = tr.groupby(keys + ['half', 'date'])['ret'].mean()
+        # 无连板数/事后封板分组的随机样本，用「全部」按信号日期匹配。
+        pairs = daily.rename('own').reset_index()
+        if kind in ('boards', 'sealed'):
+            pairs = pairs.join(random_days.rename('base'), on=['half', 'date'])
+        else:
+            by_date = ['cond', 'half', 'date']
+            ref = pairs[pairs['setup'] == 'all'].set_index(by_date)['own']
+            pairs = pairs.join(ref.rename('base'), on=by_date)
+        paired = pairs.dropna(subset=['base']).groupby(keys + ['half']).agg(
+            paired=('own', 'mean'), base=('base', 'mean'), days=('base', 'size')).unstack('half')
+        for half in ('early', 'late'):
+            for col in ('paired', 'base'):
+                s[col + '_' + half] = paired.get((col, half), np.nan)
+            s['paired_' + half + '_days'] = paired.get(('days', half), 0)
+        s['base_mean'] = pairs.groupby(keys)['base'].mean()
         full = daily.groupby(level=[0, 1]).agg(['mean', 'std', 'size'])
         s['mean'], s['days'] = full['mean'], full['size']
         s['t'] = full['mean'] / (full['std'] / np.sqrt(full['size']))
@@ -217,27 +232,24 @@ def _aggregate(base: pd.DataFrame, px, ret, hold, kinds) -> pd.DataFrame:
 
 
 def _judge(res: pd.DataFrame) -> pd.DataFrame:
-    for col in ('mean', 'early', 'late', 'early_trim', 'late_trim', 'trade_mean', 'win', 'trig'):
-        res[col] = (res[col] * 100).round(2)
-    res['hold'], res['t'] = res['hold'].round(1), res['t'].round(2)
-    for col in ('n', 'days', 'early_days', 'late_days'):
+    for col in ('n', 'days', 'early_days', 'late_days', 'paired_early_days', 'paired_late_days'):
         res[col] = res[col].fillna(0).astype(int)
-    keys = ['entry', 'exit', 'stop', 'kind', 'cond']
-    base = res[res['setup'] == 'all'].set_index(keys)
-    # 连板数、打板之后这两种情况随便买一只没有，对照用它不分情况的结果；当天打板对照「随便一只尾盘买」
-    own = ~res['kind'].isin(['boards', 'sealed'])
-    idx = pd.MultiIndex.from_arrays([res['entry'].replace('hit', 'close'), res['exit'], res['stop'],
-                                     res['kind'].where(own, 'all'), res['cond'].where(own, '全部')])
-    for col in ('early', 'late', 'mean'):
-        res['base_' + col] = base[col].reindex(idx).to_numpy()
     res['score'] = res[['early', 'late']].min(axis=1)
-    res['sure'] = ~(res['entry'].isin(['board', 'hit']) | ((res['entry'] == 'close') & res['setup'].isin(LIMIT_SETUPS)))
+    queue = (res['entry'] == 'close') & res['setup'].isin(LIMIT_SETUPS)
+    res['sure'] = ~(res['entry'].isin(['board', 'hit']) | queue)
+    res['why'] = np.where(queue, '尾盘排板，成交没保证，只作对照', '')
     res['positive'] = ((res['early'] > 0) & (res['late'] > 0) & (res['early_days'] >= MIN_DAYS)
                        & (res['late_days'] >= MIN_DAYS) & (res['t'] >= MIN_T) & (res['trade_mean'] > 0)
                        & (res['early_trim'] > 0) & (res['late_trim'] > 0))
-    res['stable'] = (res['positive'] & (res['setup'] != 'all') & ~res['kind'].isin(INFO_KINDS)
-                     & (res['early'] > res['base_early']) & (res['late'] > res['base_late']))
-    cols = ['setup', 'kind', 'cond', 'entry', 'exit', 'stop', 'stable', 'sure', 'positive', 'score', 'early', 'late',
+    res['stable'] = (res['positive'] & ~queue & (res['setup'] != 'all') & ~res['kind'].isin(INFO_KINDS)
+                     & (res['paired_early_days'] >= MIN_DAYS) & (res['paired_late_days'] >= MIN_DAYS)
+                     & (res['paired_early'] > res['base_early']) & (res['paired_late'] > res['base_late']))
+    for col in ('score', 'mean', 'early', 'late', 'early_trim', 'late_trim', 'trade_mean', 'win', 'trig',
+                'paired_early', 'paired_late', 'base_early', 'base_late', 'base_mean'):
+        res[col] = (res[col] * 100).round(2)
+    res['hold'], res['t'] = res['hold'].round(1), res['t'].round(2)
+    cols = ['setup', 'kind', 'cond', 'entry', 'exit', 'stop', 'stable', 'why', 'sure', 'positive', 'score', 'early', 'late',
+            'paired_early', 'paired_late', 'paired_early_days', 'paired_late_days',
             'base_early', 'base_late', 'mean', 'base_mean', 't', 'trade_mean', 'early_trim', 'late_trim', 'win', 'hold', 'trig', 'n', 'days',
             'early_days', 'late_days', 'signals']
     return res[cols]
@@ -267,24 +279,31 @@ def run(f: pd.DataFrame, log=print, seed: int = 0) -> pd.DataFrame:
     date = pd.Series(f['date'].to_numpy()[rows])
     is_hit = np.isin(setup, HIT_SETUPS)
     # 盘中打板时当天情绪还不知道，用前一天的
-    mood = np.where(is_hit, date.map(moods.shift()), date.map(moods))
     bd = np.where(setup == 'hit_ladder', prev_boards[rows] + 1, f['boards'].to_numpy()[rows])
     base = pd.DataFrame({'setup': setup, 'date': date.to_numpy(), 'half': np.where(date < SPLIT, 'early', 'late'),
-                         'mood': pd.Series(mood).fillna('不明').to_numpy(), 'gap': _gap_labels(gap(M)),
+                         'mood': date.map(moods).fillna('不明'), 'gap': track.gap_labels(gap(M)),
                          'boards': [('4板及以上' if b >= 4 else f'{b}板') if s in ('ladder', 'hit_ladder') else ''
                                     for s, b in zip(setup, bd)],
                          'sealed': np.where(is_hit, np.where(f['zt'].to_numpy(bool)[rows], '封住', '炸板'), '')})
     parts = []
     for entry in ENTRIES:
-        sel = is_hit if entry == 'hit' else ~is_hit
+        sel = (is_hit | (setup == 'all')) if entry == 'hit' else ~is_hit
+        sample = base[sel]
+        if entry == 'hit':
+            sample = sample.assign(mood=sample['date'].map(moods.shift()).fillna('不明'))
         b0, px = buy(M, entry)
         px = np.where(sel, px, np.nan)
         kinds = (['all', 'mood', 'boards'] + (['gap'] if b0 == 1 else [])  # 尾盘买的时候还不知道次日开盘
                  + (['sealed'] if entry == 'hit' else []))
         for exit in EXITS:
             for stop in STOPS:
-                ret, hold = sell(M, b0, px, exit, stop)
-                parts.append(_aggregate(base[sel], px[sel], ret[sel], hold[sel], kinds)
+                if (entry, exit, stop) == CURRENT:
+                    ledger = patterns.outcomes(f, rows[sel])
+                    ret, hold = ledger['rule'].to_numpy(), ledger['hold'].to_numpy()
+                else:
+                    ret, hold = sell(M, b0, px, exit, stop)
+                    ret, hold = ret[sel], hold[sel]
+                parts.append(_aggregate(sample, px[sel], ret, hold, kinds)
                              .assign(entry=entry, exit=exit, stop=stop))
         log(f'  {ENTRIES[entry]}：算完 {len(EXITS) * len(STOPS)} 种卖法')
     return _judge(pd.concat(parts, ignore_index=True))
@@ -292,6 +311,65 @@ def run(f: pd.DataFrame, log=print, seed: int = 0) -> pd.DataFrame:
 
 def _p(v) -> str:
     return '—' if v is None or pd.isna(v) else f'{v:+.2f}%'
+
+
+def _trend_pairs(sample: pd.DataFrame) -> pd.DataFrame:
+    """同走势、同日两边均已结算才配对。收益按日等权；样本数、赚钱比例按配对日内的笔数。"""
+    trades = sample.dropna(subset=['ret'])
+    keys = ['order', 'date']
+    daily = trades.groupby(['list', *keys]).agg(own=('ret', 'mean'), n=('ret', 'size'), wins=('win', 'sum')).reset_index()
+    ref = daily[daily['list'] == 'all'][[*keys, 'own']].rename(columns={'own': 'base'})
+    pairs = daily[daily['list'] != 'all'].merge(ref, on=keys)
+    pairs['half'] = np.where(pairs['date'] < SPLIT, 'early', 'late')
+    groups = pairs.groupby(['list', 'order', 'half'])
+    stats = groups.agg(own=('own', 'mean'), base=('base', 'mean'), days=('date', 'size'), n=('n', 'sum'), wins=('wins', 'sum'))
+    index = pd.MultiIndex.from_product([SETUPS, trend.ORDERS, ['early', 'late']], names=stats.index.names)
+    stats = stats.reindex(index)
+    stats['win'] = (100 * stats.pop('wins') / stats['n']).round(2)
+    stats[['own', 'base']] = (100 * stats[['own', 'base']]).round(2)
+    stats[['days', 'n']] = stats[['days', 'n']].fillna(0).astype(int)
+    return stats.reset_index()
+
+
+def trend_study(f: pd.DataFrame, ledger: pd.DataFrame) -> pd.DataFrame:
+    """f 已经由规则实验 prepare；ledger 为同次体检的五张名单和随机对照，含信号行号。"""
+    rows = ledger['row'].to_numpy()
+    ma20 = f.groupby('code', sort=False)['c'].transform(lambda s: s.rolling(20).mean())
+    sample = ledger[['list', 'date']].assign(order=trend.order(f['ma5'].to_numpy()[rows], f['ma10'].to_numpy()[rows],
+                                                               ma20.to_numpy()[rows]), ret=ledger['rule'])
+    weak = sample['date'].map(day_moods(f)).eq('偏弱').to_numpy()
+    matrix = forward(f, rows[weak])
+    offset, px = buy(matrix, 'dip')
+    parts = []
+    for entry, exit, stop in TREND_CASES:
+        part = sample
+        if entry == 'dip':
+            ret, _ = sell(matrix, offset, px, exit, stop)
+            part = sample[weak].assign(ret=ret)
+        stats = _trend_pairs(part.assign(win=part['ret'] > 0))
+        parts.append(stats.assign(entry=entry, exit=exit, stop=stop))
+    return pd.concat(parts, ignore_index=True)
+
+
+def render_trends(study: pd.DataFrame) -> str:
+    lines = ['## 按走势分', '', '用信号日收盘已经知道的均线分组：5 日 > 10 日 > 20 日为多头，'
+             '5 日 < 10 日 < 20 日为空头，其余为缠绕。默认记账不分情绪；另三种只看偏弱日，'
+             '它们原本通过的是回调名单，这里把同样做法放到五张名单上比较。', '',
+             '每段只取名单与同走势的随机样本都有已结算交易的信号日。收益先算日均再平均；笔数、赚钱比例也只取配对日。'
+             f'任一段不足 {MIN_DAYS} 个配对日就标「样本不够」。这是历史统计，不是买入信号；多分一种情况也多一次碰巧的机会。', '']
+    for case, title in TREND_CASES.items():
+        entry, exit, stop = case
+        section = study[(study['entry'] == entry) & (study['exit'] == exit) & (study['stop'] == stop)]
+        lines += [f'### {title}', '', '| 名单 | 走势 | 2019–22 名单 / 对照 | 2023–26 名单 / 对照 | 配对日（早 / 晚） | 已结算笔（早 / 晚） | 赚钱比例（早 / 晚） | 样本 |',
+                  '|---|---|---|---|---|---|---|---|']
+        for (setup, order), halves in section.groupby(['list', 'order'], sort=False):
+            a, b = halves.set_index('half').loc[['early', 'late']].itertuples()
+            label = '样本不够' if min(a.days, b.days) < MIN_DAYS else '两段均够'
+            win = ' / '.join('—' if pd.isna(x) else f'{x:.1f}%' for x in (a.win, b.win))
+            lines.append(f'| {TITLES[setup]} | {order} | {_p(a.own)} / {_p(a.base)} | {_p(b.own)} / {_p(b.base)} '
+                         f'| {a.days} / {b.days} | {a.n} / {b.n} | {win} | {label} |')
+        lines.append('')
+    return '\n'.join(lines) + '\n'
 
 
 def name(r) -> str:
@@ -350,7 +428,7 @@ def render(res: pd.DataFrame, span: tuple[str, str], generated: datetime, top: i
          '不再只用一种固定的买卖规则：把你说过的几种买入时间、几种卖出信号全部组合起来，'
          '按不同情况分开，找出历史上站得住的做法。', '',
          '## 怎么算的', '',
-         '- 买法：' + '；'.join(ENTRIES.values()) + '。尾盘买 = 信号当天收盘价；'
+         '- 买法：' + '；'.join(ENTRIES.values()) + '。尾盘买按收盘集合竞价的收盘价估算。首板、连板、最高板的尾盘买是排板，成交没保证，只作事后对照。次日停牌的不买；'
          '当天打板 = 当天盘中碰到涨停价就按涨停价买，后来炸板的也算买到（只用于「当天首板 / 连板打板」两节）；'
          '次日打板 = 次日盘中碰到涨停价就按涨停价买，'
          '没碰到不买；低吸 = 次日跌到信号日收盘价 -3% 就买（开盘已经更低按开盘价），没跌到不买。',
@@ -359,11 +437,13 @@ def render(res: pd.DataFrame, span: tuple[str, str], generated: datetime, top: i
          '「默认拿 3 天、上升趋势就放长」：买入后头 2 个交易日只在长上影、放量滞涨或止损时卖；第 3 个交易日起只要收盘还站在均线上、'
          '均线向上、价格高于买入价就继续拿，否则当天收盘卖。其余几种是「上涨趋势没走完就一直拿」，'
          '只在出现见顶信号时卖。长上影 = 上影线超过昨收的 3%；放量滞涨 = 量是前 5 日均量 2 倍以上、涨不到 2%、没涨停。',
-         f'- 止损 -7% 和 -10% 各算一遍。所有卖法都是收盘涨停就继续拿；最多拿 {MAX_HOLD} 个交易日；'
-         '跌停封死卖不出，顺延。每笔扣 0.2% 成本。',
+         f'- 止损 -7% 和 -10% 各算一遍。未触发盘中卖出时，收盘涨停就继续拿；买入后第 {MAX_HOLD} 个交易日到期卖，'
+         f'每天记账那种做法是第 {patterns.MAX_HOLD} 个交易日到期卖。收盘卖按收盘集合竞价的收盘价算。'
+         '一字跌停或收盘封在跌停价时收盘卖不出，等以后第一个开盘高于跌停价的交易日按开盘价卖；没有后续行情就留空。每笔扣 0.2% 成本。',
          '- 情况只用买入那一刻已经知道的：信号当天的情绪（偏强 / 一般 / 偏弱，和每天复盘同一标准，历史上由日线推算涨停和炸板）；'
          '次日开盘高低（竞价结果，只用于次日买的做法）；连板数。当天打板的用前一天的情绪（盘中还不知道当天收盘的情绪）。',
-         '- 收益是按天平均：先算每天所有信号的平均，再对天平均，免得某一天几百只信号扎堆决定结果。',
+         '- 收益是按天平均：先算每天所有信号的平均，再对天平均。与随便买比较时，只取两边都有已结算交易的信号日，两段各至少 40 天；'
+         '表中名单收益列用全部已结算日，对照列用配对日，两边在配对日的数字见 rules.csv。当天打板的对照也用前一天情绪、当天碰板才买。',
          f'- 「站得住」：2019–2022 和 2023–2026 两段分开看都赚钱，两段都好过「随便买一只用同样做法」，'
          f'每段至少 {MIN_DAYS} 个交易日，全期 t 值 ≥ {MIN_T:.0f}（按天算，粗略说就是不太像运气）；'
          f'按笔平均也赚钱；去掉最好的 {TRIM * 100:.0f}% 的交易日以后两段仍然赚钱（不是靠一两只暴涨股撑起来的）。',
@@ -383,7 +463,7 @@ def render(res: pd.DataFrame, span: tuple[str, str], generated: datetime, top: i
         L += [f'## {TITLES[setup]}', '']
         if len(cur):
             c = cur.iloc[0]
-            L += [f"每天记账用的那一种（次日开盘买，不涨停就收盘卖，止损 7%）：2019–22 {_p(c['early'])}，"
+            L += [f"每天记账用的那一种（次日开盘买，不涨停就收盘卖，止损 7%，买入后第 10 个交易日到期）：2019–22 {_p(c['early'])}，"
                   f"2023–26 {_p(c['late'])}。", '']
         L += HEADER
         for kind in KINDS:
@@ -400,8 +480,7 @@ def render(res: pd.DataFrame, span: tuple[str, str], generated: datetime, top: i
                     L += [_row(r) for _, r in good.iterrows()]
         if setup in LIMIT_SETUPS:
             limit = best(res, setup, 'all', '全部', top, sure=False)
-            L += ['', '要按涨停价成交才成立的（尾盘排板、次日打板；成交没保证，结果偏乐观。'
-                  '把盘中碰到涨停、后来炸板的也算进来就不赚了，见下面「当天首板 / 连板打板」两节）：', '']
+            L += ['', '次日打板且通过历史检验的做法（成交没保证；尾盘排板只作对照，不参与筛选）：', '']
             L += ([*HEADER, *[_row(r) for _, r in limit.iterrows()]] if len(limit) else ['没有。'])
         if setup in HIT_SETUPS:
             whole = part[part['kind'] == 'all'].sort_values('score', ascending=False)
@@ -424,12 +503,17 @@ def render(res: pd.DataFrame, span: tuple[str, str], generated: datetime, top: i
     return '\n'.join(L) + '\n'
 
 
-def save(res: pd.DataFrame, span: tuple[str, str], log=print) -> str:
+def save(res: pd.DataFrame, span: tuple[str, str], log=print, *, study: pd.DataFrame | None = None) -> str:
     paths.DATA.mkdir(parents=True, exist_ok=True)
     tmp = paths.DATA / (RULES_CSV + '.tmp')
     res.to_csv(tmp, index=False, encoding='utf-8-sig')
     os.replace(tmp, paths.DATA / RULES_CSV)
     text = render(res, span, datetime.now())
+    if study is not None:
+        tmp = paths.DATA / 'rules_trend.csv.tmp'
+        study.to_csv(tmp, index=False, encoding='utf-8-sig')
+        os.replace(tmp, paths.DATA / 'rules_trend.csv')
+        text += '\n' + render_trends(study)
     paths.REPORTS.mkdir(parents=True, exist_ok=True)
     (paths.REPORTS / '规则.md').write_text(text, encoding='utf-8')
     log(f"规则实验完成：站得住 {int(res['stable'].sum())} 个，见 {paths.REPORTS / '规则.md'}")

@@ -19,6 +19,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from . import board
+
 MIN_BARS = 30          # 上市不满这么多天不判断形态
 STOP = -0.07
 COST = 0.002           # 一买一卖的佣金、印花税和滑点，合计按 0.2% 扣
@@ -30,18 +32,34 @@ def _limit(pre: pd.Series, k: float) -> pd.Series:
     return np.floor(pre * k * 100 + 0.5 + 1e-6) / 100
 
 
+def upper_limit(pre: pd.Series) -> pd.Series:
+    return _limit(pre, float(board.LIMIT))
+
+
+def closed_at_limit(b: pd.DataFrame, lu: pd.Series) -> pd.Series:
+    return (b['close'] >= lu - 1e-3) & (b['high'] <= lu + 1e-3)
+
+
 def features(b: pd.DataFrame) -> pd.DataFrame:
     """b：bars 表（可含多只）。返回按 code、date 排序并加好特征列的新表。"""
     f = b.sort_values(['code', 'date']).reset_index(drop=True)
     for col in ('open', 'high', 'low', 'close'):
         f[col[0]] = f[col] * f['adj']
     g = f.groupby('code', sort=False)
+    f['market_day'] = pd.factorize(f['date'], sort=True)[0].astype('int32')
     f['n'] = g.cumcount() + 1
     f['pct'] = f['close'] / f['preclose'] - 1
-    f['lu'] = _limit(f['preclose'], 1.1)
+    f['lu'] = upper_limit(f['preclose'])
     f['ld'] = _limit(f['preclose'], 0.9)
-    f['zt'] = f['close'] >= f['lu'] - 1e-3
+    f['zt'] = closed_at_limit(f, f['lu'])
     f['dt'] = f['close'] <= f['ld'] + 1e-3
+    f['locked'] = (f['high'] - f['low'] < 1e-3) & (f['low'] <= f['ld'] + 1e-3)
+    # 收盘卖单成交不了时，找之后第一个开盘高于跌停价的日线，可超出原持仓上限。
+    blocked = f['dt'] | f['locked']
+    open_row = f.index.to_series().where(f['open'] > f['ld'])
+    next_open = open_row.groupby(f['code']).bfill().groupby(f['code']).shift(-1)
+    f['close_fill'] = f['c'].where(~blocked, next_open.map(f['o']))
+    f['close_wait'] = (next_open - f.index).where(blocked, 0)
     f['one_word'] = f['zt'] & (f['high'] - f['low'] < 1e-3)
     # 连续涨停天数：每段连续 True 内部累加
     block = (~f['zt']).astype(int).groupby(f['code']).cumsum()
@@ -80,20 +98,26 @@ def outcomes(f: pd.DataFrame, rows) -> pd.DataFrame:
     未来行情还不够时对应列为 NaN。收益已扣 0.2% 成本（day1 是浮盈，不扣）。
     """
     code = f['code'].to_numpy()
-    o, h, l, c = (f[k].to_numpy(float) for k in 'ohlc')
-    open_raw, lu, ld = f['open'].to_numpy(float), f['lu'].to_numpy(float), f['ld'].to_numpy(float)
+    o, l, c = (f[k].to_numpy(float) for k in 'olc')
+    open_raw, lu = f['open'].to_numpy(float), f['lu'].to_numpy(float)
     zt, one_word = f['zt'].to_numpy(bool), f['one_word'].to_numpy(bool)
-    high_raw, low_raw = f['high'].to_numpy(float), f['low'].to_numpy(float)
+    locked, fill, wait = (f[k].to_numpy() for k in ('locked', 'close_fill', 'close_wait'))
+    day = f['market_day'].to_numpy()
+    last_day = f['market_day'].max()
     n = len(f)
     out = []
     for i in rows:
         rec = {'row': i, 'buy': np.nan, 'gap': np.nan, 'day1': np.nan, 'd2': np.nan, 'd3': np.nan,
                'rule': np.nan, 'hold': np.nan, 'exit': '待定'}
         j = i + 1
-        if j >= n or code[j] != code[i]:
+        if day[i] == last_day:
             out.append(rec)
             continue
-        rec['gap'] = o[j] / c[i] - 1
+        if j >= n or code[j] != code[i] or day[j] != day[i] + 1:
+            rec.update(buy=0, exit='次日停牌，买不进')
+            out.append(rec)
+            continue
+        rec['gap'] = round(o[j] / c[i] - 1, 12)
         if open_raw[j] >= lu[j] - 1e-3:
             rec.update(buy=0, exit='一字/开盘涨停，买不进' if one_word[j] else '开盘涨停，买不进')
             out.append(rec)
@@ -103,19 +127,22 @@ def outcomes(f: pd.DataFrame, rows) -> pd.DataFrame:
         rec['day1'] = c[j] / px - 1
         for k, key in ((j + 1, 'd2'), (j + 2, 'd3')):
             if k < n and code[k] == code[i]:
-                rec[key] = c[k] / px - 1 - COST
+                rec[key] = fill[k] / px - 1 - COST
         for k in range(j + 1, j + 1 + MAX_HOLD):
             if k >= n or code[k] != code[i]:
                 break
-            if high_raw[k] - low_raw[k] < 1e-3 and low_raw[k] <= ld[k] + 1e-3:
-                continue  # 跌停封死，卖不出
             last = k == j + MAX_HOLD
-            if l[k] <= px * (1 + STOP):
+            if not locked[k] and l[k] <= px * (1 + STOP):
                 sell, why = min(o[k], px * (1 + STOP)), '止损'
             elif zt[k] and not last:
                 continue
             else:
-                sell, why = c[k], '收盘卖' if not last else '满10天'
+                sell, why = fill[k], '满10天' if last else '收盘卖'
+                if np.isnan(sell):
+                    break
+                if wait[k]:
+                    why += '（跌停顺延开盘卖）'
+                    k += int(wait[k])
             rec.update(rule=sell / px - 1 - COST, hold=k - j, exit=why)
             break
         out.append(rec)

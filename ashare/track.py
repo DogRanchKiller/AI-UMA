@@ -15,14 +15,17 @@ import pandas as pd
 from . import paths, patterns
 
 PICK_COLS = ['date', 'list', 'code', 'name', 'industry', 'boards', 'net_main', 'net_am', 'net_pm']
-GAPS = ((-np.inf, -0.02, '低开'), (-0.02, 0.02, '平开'), (0.02, 0.05, '高开'), (0.05, np.inf, '大幅高开'))
-GAP_ORDER = [g[2] for g in GAPS]
+GAP_ORDER = ['低开', '平开', '高开', '大幅高开']
+GAP_TEXT = '低开 ≤ -2%，平开 > -2% 且 < 2%，高开 ≥ 2% 且 < 5%，大幅高开 ≥ 5%'
+
+
+def gap_labels(values) -> np.ndarray:
+    g = np.round(values, 12)
+    return np.select([g <= -0.02, g < 0.02, g < 0.05, g >= 0.05], GAP_ORDER, default='')
 
 
 def gap_label(g: float) -> str:
-    if pd.isna(g):
-        return ''
-    return next(label for lo, hi, label in GAPS if lo <= g < hi)
+    return '' if pd.isna(g) else gap_labels(g).item()
 
 
 def flow_label(am, pm) -> str:
@@ -63,14 +66,15 @@ def evaluate(picks: pd.DataFrame, f: pd.DataFrame) -> pd.DataFrame:
     keys = pd.MultiIndex.from_arrays([picks['code'], picks['date']])
     rows = pos.reindex(keys)
     has = rows.notna().to_numpy()
-    res = patterns.outcomes(f, rows[has].astype(int).tolist())
     out = picks.reset_index(drop=True).copy()
     for col in ('buy', 'gap', 'day1', 'd2', 'd3', 'rule', 'hold'):
         out[col] = np.nan
     out['exit'] = '没有该日行情'
-    for col in res.columns.drop('row'):
-        out.loc[has, col] = res[col].to_numpy()
-    out['gap_label'] = out['gap'].map(gap_label)
+    if has.any():
+        res = patterns.outcomes(f, rows[has].astype(int).tolist())
+        for col in res.columns.drop('row'):
+            out.loc[has, col] = res[col].to_numpy()
+    out['gap_label'] = gap_labels(out['gap'])
     out['flow'] = [flow_label(a, p) for a, p in zip(out['net_am'], out['net_pm'])]
     return out
 

@@ -3,7 +3,7 @@ import math
 import pandas as pd
 import pytest
 
-from ashare import board, patterns
+from ashare import board, checkup, patterns, track
 from helpers import make_bars, trading_days
 
 
@@ -146,7 +146,7 @@ def test_outcome_does_not_cross_into_next_code():
     b = make_bars('sz000006', [20.0, 21.0, 22.0])
     f = _f(a, b)
     r = patterns.outcomes(f, [_row(f, 'sz000005', 0)]).iloc[0]
-    assert r['exit'] == '待定'
+    assert r['exit'] == '次日停牌，买不进' and r['buy'] == 0
 
 
 def test_limit_down_locked_day_is_skipped():
@@ -157,6 +157,55 @@ def test_limit_down_locked_day_is_skipped():
     highs = [10.0, 10.0, ld, ld2 * 1.06]
     lows = [10.0, 10.0, ld, ld2]
     _, r = _trade(closes, opens=opens, highs=highs, lows=lows)
-    # 第 2 天跌停封死卖不出，第 3 天开盘就在止损线下，按开盘价走
-    assert r['hold'] == 2 and r['exit'] == '止损'
-    assert r['rule'] == pytest.approx(ld2 / 10.0 - 1 - patterns.COST)
+    # 第 3 天开盘仍在跌停价，即使盘中打开，前一天的收盘卖单仍等下一个可卖开盘。
+    assert r['exit'] == '待定' and math.isnan(r['rule']) and math.isnan(r['d2'])
+
+
+def test_close_orders_wait_for_tradable_open_even_after_limit():
+    f, r = _trade([10, 11, 9.9, 8.91, 9.4], opens=[10, 10, 10.5, 9, 9.2])
+    assert r['hold'] == 2 and r['exit'] == '收盘卖（跌停顺延开盘卖）'
+    assert r['rule'] == pytest.approx(-0.102) and r['d2'] == pytest.approx(-0.102)
+    assert r['d3'] == pytest.approx(-0.082)
+    _, truncated = _trade([10, 11, 9.9, 8.91], opens=[10, 10, 10.5, 9])
+    assert math.isnan(truncated.d3)
+    # 原始开盘价只要求严格高于跌停价；0.001 容差只属于收盘封板判定。
+    _, above = _trade([10, 11, 9.9, 9.4], opens=[10, 10, 10.5, 8.9105])
+    assert above['rule'] == pytest.approx(-0.11095)
+
+
+def test_holding_cap_order_survives_locked_day():
+    closes = [10, 10, 11, 12.1, 13.31, 14.64, 16.10, 17.71, 19.48, 21.43, 23.57, 21.21, 21.6]
+    _, r = _trade(closes, opens=[10] + closes[:10] + [21.21, 21.5])
+    assert r['exit'] == '满10天（跌停顺延开盘卖）' and r['hold'] == 11
+    assert r['rule'] == pytest.approx(1.148)
+
+
+def test_suspension_blocks_entry_but_not_exit():
+    days = trading_days(4)
+    f = _f(make_bars('a', [10, 10, 10.4], days=[days[0], days[1], days[3]]),
+           make_bars('b', [10] * 4))
+    r = patterns.outcomes(f, [0, 1])
+    assert r.loc[0, 'rule'] == pytest.approx(0.038)
+    assert r.loc[1, 'buy'] == 0 and r.loc[1, 'exit'] == '次日停牌，买不进'
+    assert math.isnan(r.loc[1, 'gap'])
+
+
+def test_gap_boundaries_in_ledger_and_groups():
+    for opening, expected, label in [(9.8, -0.02, '低开'), (10.2, 0.02, '高开'), (10.5, 0.05, '大幅高开')]:
+        _, r = _trade([10, opening], opens=[10, opening])
+        assert r['gap'] == expected and track.gap_label(opening / 10 - 1) == label
+    assert track.gap_labels([-0.019999, 0.019999, 0.049999]).tolist() == ['平开', '平开', '高开']
+
+
+def test_track_all_quotes_missing():
+    picks = pd.DataFrame({'code': ['a', 'b'], 'date': ['2020-01-01'] * 2, 'net_am': [1, 0], 'net_pm': [2, 0]})
+    out = track.evaluate(picks, _f(make_bars('a', [10])))
+    assert out['exit'].tolist() == ['没有该日行情'] * 2 and out['rule'].isna().all()
+
+
+def test_history_fills_older_holes_and_keeps_seed_on_overlap(monkeypatch):
+    old = make_bars('a', [10, 12], days=['2021-01-04', '2021-01-06'])
+    local = make_bars('a', [90, 11, 13], days=['2021-01-04', '2021-01-05', '2021-01-07'])
+    monkeypatch.setattr(checkup.bars, 'seed', lambda start: old)
+    monkeypatch.setattr(checkup.bars, 'load', lambda: local)
+    assert checkup.history().sort_values('date')['close'].tolist() == [10, 11, 12, 13]

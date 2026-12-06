@@ -2,8 +2,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from ashare import board, patterns, rules
-from helpers import make_bars
+from ashare import board, patterns, rules, checkup
+from helpers import make_bars, trading_days
 
 PRE = 35        # 前 35 天平盘 10 元，第 35 行是信号日（涨停 11.00）
 COST = patterns.COST
@@ -67,12 +67,13 @@ def test_board_and_dip_entries():
 
 def test_trend_exit_holds_until_below_ma10():
     up = [(11.0 + 0.2 * i, 11.3 + 0.2 * i, 10.9 + 0.2 * i, 11.2 + 0.2 * i) for i in range(15)]
-    px, ret, hold = _trade(up + [(12.0, 12.0, 11.0, 11.0)], exit='ma10')
-    assert hold == 15 and ret == pytest.approx(11.0 / px - 1 - COST)
-    _, _, short = _trade(up + [(12.0, 12.0, 11.0, 11.0)], exit='hold3')
+    reversal = [(13.0, 13.0, 12.8, 12.8)]
+    px, ret, hold = _trade(up + reversal, exit='ma10')
+    assert hold == 15 and ret == pytest.approx(12.8 / px - 1 - COST)
+    _, _, short = _trade(up + reversal, exit='hold3')
     assert short == 3
     # 默认 3 天、趋势在就放长：一路涨就拿到跌破 5 日线；买完横着走，第 3 天就卖
-    _, _, ext = _trade(up + [(12.0, 12.0, 11.0, 11.0)], exit='ext5')
+    _, _, ext = _trade(up + reversal, exit='ext5')
     assert ext == 15
     flat = [(11.2, 11.3, 11.1, 11.2)] * 6
     _, _, ext = _trade(flat, exit='ext5')
@@ -93,11 +94,15 @@ def test_run_end_to_end_and_judge():
     assert not res['stable'].any()                                  # 天数太少，都不算站得住
     assert set(res[res['kind'] == 'gap']['entry']) == {'open', 'board', 'dip'}
     hit = res[res['entry'] == 'hit']
-    assert set(hit['setup']) <= set(rules.HIT_SETUPS) and not hit['sure'].any()
+    assert set(hit['setup']) == {*rules.HIT_SETUPS, 'all'} and not hit['sure'].any()
     assert set(res[res['kind'] == 'sealed']['cond']) <= {'封住', '炸板'}
     assert not res[res['setup'].isin(rules.HIT_SETUPS)]['entry'].ne('hit').any()
     text = rules.render(res, ('2026-01-01', '2026-03-01'), pd.Timestamp('2026-03-02'))
     assert '没有站得住的做法' in text and '主力净流出' in text and '封住和炸板分开看' in text
+    ledger = checkup.run(f)
+    text2 = checkup.render(ledger, pd.Timestamp('2026-03-02'))
+    for report in (text, text2):
+        assert all(term in report for term in ['次日停牌', '收盘集合竞价', '开盘高于跌停价', '尾盘排', '只作'])
 
 
 def test_hit_entry_buys_at_limit_even_if_board_breaks():
@@ -110,3 +115,102 @@ def test_hit_entry_buys_at_limit_even_if_board_breaks():
     f = rules.prepare(patterns.signals(patterns.features(make_bars('sz000001', o, opens=o, highs=o, lows=o))))
     _, px = rules.buy(rules.forward(f, [PRE]), 'hit')
     assert np.isnan(px[0])
+
+
+def test_no_limit_days_cannot_seal_or_hit_and_suspended_next_day_cannot_buy():
+    days = trading_days(4)
+    a = make_bars('a', [10, 12, 13], days=[days[0], days[2], days[3]], opens=[10, 9.6, 12], highs=[10, 12, 13])
+    f = rules.prepare(patterns.features(pd.concat([a, make_bars('b', [20] * 4)])))
+    assert not f.at[1, 'zt'] and not f.at[1, 'touch']
+    M = rules.forward(f, [0, 1])
+    for entry in ('open', 'dip', 'board'):
+        assert np.isnan(rules.buy(M, entry)[1][0])
+    assert np.isnan(rules.buy(M, 'hit')[1][1]) and np.isnan(rules.gap(M)[0])
+    # 复牌当天实际触及涨停价；不能当作前两天信号的「次日」打板。
+    a.loc[1, ['high', 'close']] = [11, 10]
+    M = rules.forward(rules.prepare(patterns.features(pd.concat([a, make_bars('b', [20] * 4)]))), [0])
+    assert M['touch'][0, 1] and np.isnan(rules.buy(M, 'board')[1][0])
+
+
+@pytest.mark.parametrize('exit', rules.EXITS)
+def test_expired_close_orders_wait_beyond_forward_window(exit):
+    # 每天收在涨停价才会使所有卖法持有；用 forward 的真实日期/成交/均线数据，单独构造这个条件。
+    prices = make_bars('a', [11] * 60 + [9.9, 9.5, 10.1], opens=[11] * 60 + [9.9, 8.91, 10])
+    f = rules.prepare(patterns.features(prices))
+    f.loc[1:59, 'zt'] = True
+    M = rules.forward(f, [0])
+    ret, hold = rules.sell(M, 0, np.array([11.]), exit, -0.07)
+    assert hold[0] == 62 and ret[0] == pytest.approx(-0.092909090909)
+    M = rules.forward(rules.prepare(patterns.features(prices.iloc[:61])), [0])
+    M['zt'][0, 1:60] = True
+    ret, hold = rules.sell(M, 0, np.array([11.]), exit, -0.07)
+    assert np.isnan(ret[0]) and np.isnan(hold[0])
+
+
+def test_weak_close_at_limit_overridden_only_by_intraday_stop():
+    tail = [(11, 12.1, 11, 12.1), (11.8, 12, 10.89, 10.89), (10.4, 11, 10.4, 10.9)]
+    _, ret, hold = _trade(tail, stop=-0.10)
+    assert ret == pytest.approx(-0.056545454545) and hold == 2
+    tail[1] = (11.8, 12, 10.2, 10.89)
+    _, ret, hold = _trade(tail)
+    assert ret == pytest.approx(-0.072) and hold == 1
+
+
+def test_market_yesterday_and_display_rounding_in_mood():
+    days = trading_days(9)
+    a = make_bars('a', [10]*6 + [11, 11.219648], days=days[1:])
+    b = make_bars('b', [10]*6 + [11, 9.9], days=days[:7] + days[8:])
+    c = make_bars('c', [10]*8 + [11])
+    f = rules.prepare(patterns.features(pd.concat([a, b, c])))
+    assert rules.day_moods(f).loc[days[-1]] == '偏强'
+
+
+def test_aggregate_compares_only_same_dates():
+    base = pd.DataFrame({'setup': ['all', 'all', 'all', 'first', 'first', 'first'],
+                         'half': ['early', 'early', 'late'] * 2,
+                         'date': ['a', 'b', 'd', 'a', 'c', 'd']})
+    r = rules._aggregate(base, np.ones(6), np.array([.01, .30, -.01, .02, -.5, .04]), np.ones(6), ['all'])
+    r = r.set_index('setup').loc['first']
+    assert r['paired_early'] == .02 and r['paired_late'] == .04
+    assert r['base_early'] == .01 and r['base_late'] == -.01 and r['base_mean'] == 0
+    assert r['early'] == -.24 and r['paired_early_days'] == 1
+
+
+def test_judge_uses_raw_values_and_excludes_only_tail_queues():
+    r = dict(setup='pullback', entry='close', exit='weak', stop=-0.07, kind='mood', cond='偏强', early=.010011,
+             late=.011, paired_early=.010011, paired_late=.011, base_early=.010010, base_late=.01, base_mean=.01,
+             paired_early_days=40, paired_late_days=40, mean=.01, t=2, trade_mean=.01, early_trim=.000001,
+             late_trim=.01, win=.5, hold=1, trig=1, n=80, days=80, early_days=40, late_days=40, signals=80)
+    res = rules._judge(pd.DataFrame([r, dict(r, t=1.996), *[dict(r, setup=s) for s in rules.LIMIT_SETUPS],
+                                     dict(r, paired_late_days=0, base_late=np.nan)]))
+    assert res.stable.tolist() == [True, False, False, False, False, False]
+    assert res['why'].iloc[2:5].tolist() == ['尾盘排板，成交没保证，只作对照'] * 3
+    assert res.at[1, 't'] == 2 and res.at[0, 'early_trim'] == 0
+
+
+def test_current_uses_ledger_ten_day_exit(monkeypatch):
+    closes = [10]*35 + [11, 11, 12.1, 13.31, 14.64, 16.1, 17.71, 19.48, 21.43, 23.57, 25.93, 28.52, 30]
+    f = patterns.signals(patterns.features(make_bars('a', closes)))
+    f['first'] = f.index == 35  # 只取这一笔，对照逐笔记账
+    monkeypatch.setattr(rules, 'ENTRIES', {'open': '开盘'})
+    monkeypatch.setattr(rules, 'EXITS', {'weak': '不涨停卖'})
+    monkeypatch.setattr(rules, 'STOPS', (-.07,))
+    r = rules.run(f).query("setup == 'first' and kind == 'all'").iloc[0]
+    assert r['hold'] == 10 and r['late'] == 159.07
+    assert patterns.outcomes(f, [35]).iloc[0]['rule'] == pytest.approx(1.5907272727)
+
+
+def test_random_hit_uses_previous_mood_and_actual_hit_price(monkeypatch):
+    # 第 36 天从 10 元打 11 元的板，尾盘炸到 10.5；第 37 天收 10.8。
+    closes = [10]*35 + [10.5, 10.8]
+    f = patterns.signals(patterns.features(make_bars('a', closes, highs=[10]*35 + [11, 10.8])))
+    moods = pd.Series('一般', index=f['date'])
+    moods.iloc[34:36] = ['偏弱', '偏强']
+    monkeypatch.setattr(rules, 'day_moods', lambda _: moods)
+    monkeypatch.setattr(rules, 'ENTRIES', {'hit': '当天打板'})
+    monkeypatch.setattr(rules, 'EXITS', {'weak': '不涨停卖'})
+    monkeypatch.setattr(rules, 'STOPS', (-.10,))
+    monkeypatch.setattr(rules, 'SAMPLE_ALL', 1)
+    rows = rules.run(f).query("kind == 'mood' and cond == '偏弱'").set_index('setup')
+    assert rows.at['all', 'n'] == 1 and rows.at['all', 'late'] == -2.02
+    assert rows.at['hit_first', 'base_late'] == -2.02 and rows.at['hit_first', 'paired_late_days'] == 1

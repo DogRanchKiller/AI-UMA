@@ -27,9 +27,7 @@ def history(log=print) -> pd.DataFrame:
     log('读取 2019 年以来主板日线……')
     old = bars.seed('2019-01-01')
     new = bars.load()
-    if len(new):
-        new = new[new['date'] > old['date'].max()]
-    return pd.concat([old, new], ignore_index=True)
+    return pd.concat([old, new], ignore_index=True).drop_duplicates(['code', 'date'], ignore_index=True)
 
 
 def load(log=print) -> pd.DataFrame:
@@ -48,6 +46,8 @@ def run(f: pd.DataFrame, log=print, seed: int = 0) -> pd.DataFrame:
         else:
             rows = np.flatnonzero(f[key].to_numpy())
         log(f'  {TITLES[key]}：{len(rows)} 个信号')
+        if not len(rows):
+            continue
         res = patterns.outcomes(f, rows.tolist())
         res['list'] = key
         parts.append(res)
@@ -55,7 +55,7 @@ def run(f: pd.DataFrame, log=print, seed: int = 0) -> pd.DataFrame:
     t['date'] = f['date'].to_numpy()[t['row']]
     t['code'] = f['code'].to_numpy()[t['row']]
     t['year'] = t['date'].str[:4]
-    t['gap_label'] = t['gap'].map(track.gap_label)
+    t['gap_label'] = track.gap_labels(t['gap'])
     return t
 
 
@@ -74,8 +74,11 @@ def render(t: pd.DataFrame, generated: datetime) -> str:
     L = ['# 体检：四种买点的历史表现（沪深主板）', '',
          f"数据：{t['date'].min()} 到 {t['date'].max()} 的日线（BaoStock 起步，之后每天收盘追加）。"
          f" 生成于 {generated:%Y-%m-%d %H:%M}。", '',
-         '买卖规则和每天给名单记账的一样：信号日的下一个交易日开盘买入（开盘就涨停的算买不进）；'
-         '第 2 天起盘中跌到 -7% 止损，收盘涨停就继续拿，否则当天收盘卖，最多 10 天。每笔扣 0.2% 成本。', '',
+         '买卖规则和每天给名单记账的一样：信号日的下一个市场交易日开盘买入，次日停牌或开盘涨停的不买。'
+         '买入后的下一个交易日起，盘中跌到 -7% 止损；收盘涨停继续拿，否则收盘卖，买入后第 10 个交易日到期卖。'
+         '收盘卖按收盘集合竞价的收盘价算。当天一字跌停或收盘封在跌停价，收盘卖不出，等以后第一个开盘高于跌停价的交易日按开盘价卖；'
+         '还没等到就留空。第 2、3 天收盘卖两栏也一样。每笔扣 0.2% 成本。', '',
+         '另见规则实验：尾盘买也按收盘集合竞价的收盘价估算；尾盘排涨停板不保证成交，只作事后对照。', '',
          f'买点由日线判断：收盘到涨停价就算涨停，上市不满 {patterns.MIN_BARS} 个交易日的不算。'
          '每天的首板、连板名单取自东财涨停池，和这里差几只：东财把少数收在涨停价的票算作炸板，名单也不看上市天数。', '',
          '## 1. 总表', '',
@@ -98,7 +101,7 @@ def render(t: pd.DataFrame, generated: datetime) -> str:
                  for y in ys]
         L.append(f'| {TITLES[key]} | ' + ' | '.join(cells) + ' |')
     L += ['', '## 3. 次日开盘高低（就是集合竞价结果）之后的表现', '',
-          '低开 ≤-2%，平开 -2%~2%，高开 2%~5%，大幅高开 ≥5%（开盘直接涨停的不在这里，算买不进）。', '',
+          track.GAP_TEXT + '（开盘直接涨停的算买不进）。', '',
           '| 买点 | ' + ' | '.join(track.GAP_ORDER) + ' |', '|---|' + '---|' * len(track.GAP_ORDER)]
     for key in KEYS:
         part = gaps[gaps['list'] == key].set_index('gap_label')
@@ -134,5 +137,7 @@ def main(log=print) -> str:
     (paths.REPORTS / '体检.md').write_text(text, encoding='utf-8')
     log(f'体检完成：{paths.REPORTS / "体检.md"}')
     log(f'规则实验：{len(rules.ENTRIES)} 种买法 × {len(rules.EXITS)} 种卖法 × {len(rules.STOPS)} 档止损……')
-    rules.save(rules.run(f, log), (f['date'].min(), f['date'].max()), log)
+    result = rules.run(f, log)
+    log('按信号日均线走势分组：默认记账和三种偏弱日做法……')
+    rules.save(result, (f['date'].min(), f['date'].max()), log, study=rules.trend_study(f, t))
     return text

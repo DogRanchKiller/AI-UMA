@@ -38,7 +38,7 @@ def main(argv=None) -> int:
     sub.add_parser('live')
     args = p.parse_args(argv)
 
-    from . import checkup, daily, online
+    from . import checkup, daily, online, paths, run_status
     if args.cmd == 'password':
         try:
             online.set_password()
@@ -46,6 +46,8 @@ def main(argv=None) -> int:
             print(exc)
             return 1
         daily.log('线上页的密码设好了')
+    result, msg = 'ok', '完成'
+    token = daily.pending_refresh.set(False)
     try:
         if args.cmd == 'close':
             daily.close(force=args.force)
@@ -57,18 +59,45 @@ def main(argv=None) -> int:
             daily.backfill(args.n, args.force)
         elif args.cmd == 'checkup':
             checkup.main(daily.log)
+            daily.write_doc_pages()
         elif args.cmd == 'note':
             daily.add_note(args.slot, args.file.read_text(encoding='utf-8-sig'))
-        elif args.cmd in ('password', 'live') and not daily.refresh_live():
-            return 1
+        elif args.cmd in ('password', 'live'):
+            daily.pending_refresh.set(True)
     except daily.Skip as exc:
         daily.log(f'{args.cmd}：跳过，{exc}')
-        return 0
+        result, msg = 'skip', str(exc)
     except Exception as exc:
         daily.log(f'{args.cmd}：出错 {type(exc).__name__}: {str(exc)[:300]}')
+        result, msg = 'error', str(exc)
         traceback.print_exc()
-        return 1
-    return 0
+    finally:
+        refresh = daily.pending_refresh.get()
+        daily.pending_refresh.reset(token)
+
+    def record_result():
+        if args.cmd != 'password':
+            try:
+                run_status.record(args.cmd, result, msg)
+            except Exception as exc:
+                daily.log(f'记录 {args.cmd} 状态失败：{exc}')
+
+    record_result()
+    if refresh:
+        try:
+            if not daily.refresh_live() and args.cmd in ('live', 'password'):
+                result, msg = 'error', '线上页未更新，见线上发布状态'
+                record_result()
+        except Exception as exc:
+            daily.log(f'更新盘中页失败：{exc}')
+            result, msg = 'error', str(exc)
+            record_result()
+    try:
+        if args.cmd != 'password' and (paths.REPORTS / '历史.html').is_file():
+            daily.write_history_page()
+    except Exception as exc:
+        daily.log(f'刷新历史页失败：{exc}')
+    return int(result == 'error')
 
 
 if __name__ == '__main__':

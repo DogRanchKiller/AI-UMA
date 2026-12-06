@@ -5,19 +5,24 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
+import tempfile
+from contextvars import ContextVar
 from datetime import date, datetime, time, timedelta
 
 import pandas as pd
 
-from . import bars, live, online, paths, patterns, recap, report, rules, sources, track, web
+from . import bars, board, live, online, paths, patterns, recap, report, rules, sources, track, trend, web
+from .run_status import status
 
 INFO = paths.DATA / 'info.csv'      # 代码 → 名称、行业，取自最近的快照
 RULES = paths.DATA / rules.RULES_CSV
 CHECKUP_TOTAL = paths.DATA / 'checkup_total.csv'
 MIN_SNAPSHOT = 1000                 # 东财快照少于这么多只，当作没取全，改用腾讯
+pending_refresh = ContextVar('pending_refresh', default=None)  # CLI 完成本地工作并记状态后才打包
 
 
 class Skip(Exception):
@@ -41,9 +46,15 @@ def _write_csv(df: pd.DataFrame, path) -> None:
 
 def _write_text(text: str, path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + '.tmp')
-    tmp.write_text(text, encoding='utf-8')
-    os.replace(tmp, path)
+    # 不同命令收尾时都会刷新历史页，各用自己的临时文件。
+    tmp = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(text)
+        os.replace(tmp.name, path)
+    finally:
+        if os.path.exists(tmp.name):
+            os.unlink(tmp.name)
 
 
 def _read_csv(path):
@@ -188,6 +199,85 @@ def _summaries(upto: str, n: int = 5) -> list[dict]:
     return rows
 
 
+def _industry_frame(frame, meta):
+    if frame is None or frame.empty:
+        return pd.DataFrame(columns=['code', 'industry', 'boards', 'net_main', 'list'])
+    frame = frame.copy()
+    known = frame['code'].map(meta['industry']).replace('', pd.NA)
+    frame['industry'] = known.fillna(frame.get('industry', ''))
+    known_name = frame['code'].map(meta['name'])
+    name = frame.get('name', known_name).replace('', pd.NA).fillna(known_name).fillna(frame['code'])
+    return frame[frame['code'].map(board.is_main) & name.map(board.tradable_name)
+                 & frame['industry'].notna() & frame['industry'].ne('')]
+
+
+def _cached_pool(directory, kind):
+    try:
+        return _read_csv(directory / f'{kind}.csv')
+    except pd.errors.EmptyDataError:  # 早期空池落盘时可能连表头也没有
+        return pd.DataFrame(columns=['code', 'name', 'industry', 'boards', 'y_boards', 'pct'])
+
+
+def industry_days(day, n=5) -> dict:
+    day = str(day)
+    if n < 1:
+        return {'days': [], 'rows': []}
+    prior = sorted(p.name for p in paths.DAILY.glob('????-??-??') if p.name < day and
+                   any((p / name).is_file() for name in ('summary.json', 'zt.csv', 'picks.csv')))
+    days = (prior + [day])[-min(n, 5):]
+    meta = load_info().set_index('code')
+    directory = paths.day_dir(day)
+    picks = _industry_frame(_read_csv(directory / 'picks.csv'), meta)
+    counts = []
+    for d in days:
+        pool = _cached_pool(paths.day_dir(d), 'zt')
+        if pool is None:   # 缺池那天的首板和连板已由 recap 按日线整理
+            historical = picks if d == day else _industry_frame(_read_csv(paths.day_dir(d) / 'picks.csv'), meta)
+            sealed = historical[historical['list'].isin(['first', 'ladder'])]
+        else:
+            sealed = _industry_frame(pool, meta)
+        sealed = sealed.drop_duplicates('code')
+        counts.append(sealed['industry'].value_counts())
+    moves = pd.concat(counts, axis=1).fillna(0).astype(int)
+    total = moves.sum(axis=1)
+    ranking = pd.DataFrame({'today': moves.iloc[:, -1], 'total': total}).sort_index()
+    ranking = ranking[(ranking['today'] > 0) | (total >= 3)].sort_values(['today', 'total'], ascending=False)
+    first = sealed[sealed['boards'] == 1]['industry'].value_counts()
+    ladder = sealed[sealed['boards'] >= 2]['industry'].value_counts()
+    top = sealed.groupby('industry')['boards'].max()
+    unknown = set(sealed.loc[sealed['boards'].isna(), 'industry'])
+    broken_pool = _cached_pool(directory, 'zb')
+    broken = _industry_frame(broken_pool, meta).drop_duplicates('code')['industry'].value_counts()
+    market = _industry_frame(_read_csv(directory / 'market.csv'), meta)
+    net = market.groupby('industry')['net_main'].agg(lambda g: g.sum(min_count=len(g))) if 'net_main' in market else {}
+    selected = picks.drop_duplicates('code')['industry'].value_counts()
+    rows = [{'industry': ind, 'zt': moves.loc[ind].tolist(), 'first': None if ind in unknown else int(first.get(ind, 0)),
+             'ladder': None if ind in unknown else int(ladder.get(ind, 0)),
+             'zb': int(broken.get(ind, 0)) if broken_pool is not None else None,
+             'top': None if ind in unknown else int(top.get(ind, 0)),
+             'net': recap._yi(net.get(ind)), 'picks': int(selected.get(ind, 0))} for ind in ranking.index[:12]]
+    return {'days': days, 'rows': rows}
+
+
+def history_rows() -> list[dict]:
+    rows = []
+    for path in sorted(paths.DAILY.glob('????-??-??/summary.json')):
+        d = path.parent
+        s = json.loads(path.read_text(encoding='utf-8'))
+        row = {k: s.get(k) for k in ('mood', 'zt', 'zb', 'dt', 'zb_rate', 'y_zt', 'y_zt_avg', 'y_promote',
+                                     'top_boards', 'net_main', 'amount')}
+        picks = _read_csv(d / 'picks.csv')
+        counts = picks['list'].value_counts() if picks is not None else {}
+        src = d / 'source.txt'
+        source = s.get('source') or ''
+        kind = 'bars' if '日线推算' in source else 'rebuilt' if '重建' in source else ''
+        rows.append({**row, 'day': d.name, 'source': source, 'source_kind': kind,
+                     'snap': src.read_text(encoding='utf-8').strip() if src.is_file() else '',
+                     'page': (paths.REPORTS / f'{d.name}.html').is_file(),
+                     'lists': {k: int(counts.get(k, 0)) for k in report.LIST_TITLES}})
+    return rows
+
+
 def process_day(day: date, f: pd.DataFrame, snap=None, mid=None, pools=None) -> dict:
     """整理一天并落盘；返回 recap。"""
     pools = pools if pools is not None else _pools(day, f)
@@ -201,23 +291,51 @@ def process_day(day: date, f: pd.DataFrame, snap=None, mid=None, pools=None) -> 
     return r
 
 
-def publish(day: date, r: dict, f: pd.DataFrame) -> str:
-    t = track.evaluate(track.load_picks(), f)
-    track.save_track(t)
+def publish(day: date, r: dict, f: pd.DataFrame, b=None) -> str:
+    picks = track.load_picks()
+    if (f['date'] > str(day)).any() or (picks['date'] > str(day)).any():
+        b = b if b is not None else bars.load()
+        cutoff = _features(b[b['date'] <= str(day)])
+        t = track.evaluate(picks[picks['date'] <= str(day)], cutoff)
+    else:
+        t = track.evaluate(picks, f)
+        track.save_track(t)
     args = (r['summary'], _summaries(str(day)), r['lists'], track.summarize(t), datetime.now())
-    kw = dict(history=_read_csv(CHECKUP_TOTAL), rule_res=rules.load(RULES))
-    text, page = report.daily(*args, **kw), web.page(*args, **kw)
+    kw = dict(history=_read_csv(CHECKUP_TOTAL), rule_res=rules.load(RULES), ind5=industry_days(day), fate=r['fate'])
+    text = report.daily(*args, **kw)
+    codes = {code for frame in r['lists'].values() for code in frame['code']}
+    codes.update(r['fate']['code'])
+    cards = trend.cards(b if b is not None else bars.load(), codes, day) if codes else {}
+    page = web.page(*args, **kw, cards=cards)
     _write_text(text, paths.REPORTS / f'{day}.md')
     _write_text(page, paths.REPORTS / f'{day}.html')
+    write_doc_pages(args[-1])
     _latest(text, page)
     return text
+
+
+def write_doc_pages(generated=None) -> None:
+    generated = generated or datetime.now()
+    for kind in ('体检', '规则'):
+        md = paths.REPORTS / f'{kind}.md'
+        if md.is_file():
+            _write_text(web.doc_page(kind, md.read_text(encoding='utf-8'), generated), md.with_suffix('.html'))
+            _copy_out(f'{kind}.html')
+
+
+def write_history_page(packing=False) -> None:
+    rows, state = history_rows(), status()
+    if packing and 'online' in state:
+        state['online']['note'] = '截至打包前'
+    _write_text(web.history_page(rows, state, datetime.now()), paths.REPORTS / '历史.html')
+    _copy_out(*(f"{r['day']}.html" for r in rows if r['page']), '历史.html')
 
 
 def _latest(text: str, page: str) -> None:
     for name, body in (('最新.md', text), ('最新.html', page)):
         _write_text(body, paths.REPORTS / name)
     _copy_out('最新.md', '最新.html')
-    refresh_live()
+    _request_refresh()
 
 
 def _copy_out(*names: str) -> None:
@@ -231,12 +349,33 @@ def _copy_out(*names: str) -> None:
             log(f'复制到 {target} 失败：{exc}')
 
 
+def _request_refresh():
+    if pending_refresh.get() is None:
+        refresh_live()
+    else:
+        pending_refresh.set(True)
+
+
+def _pages():
+    pages = {}
+    for kind, name in (('复盘', '最新'), ('历史', '历史'), ('体检', '体检'), ('规则', '规则')):
+        path = paths.REPORTS / f'{name}.html'
+        if path.is_file():
+            pages[kind] = path.read_text(encoding='utf-8')
+    return pages
+
+
 def refresh_live() -> bool:
-    """重出盘中页（带名单和点评）、复制出去，再更新线上页。线上页没设密码或推送失败只记日志，返回 False。"""
-    data = live_data()
+    """本地状态已就绪，再打包栏目；线上推送结果只能留待下一包展示。"""
+    try:
+        write_history_page(packing=True)
+    except Exception as exc:
+        log(f'刷新历史页失败：{exc}')
+    pages = _pages()
+    data = live_data(pages)
     _write_text(live.page(data), paths.REPORTS / '盘中.html')
     _copy_out('盘中.html')
-    return online.publish(data, log)
+    return online.publish(data, log, pages=pages)
 
 
 LIVE_SUMMARY = ('day', 'mood', 'zt', 'zb', 'dt', 'zb_rate', 'y_zt_avg')   # 盘中页拿来和收盘比的几项
@@ -248,7 +387,7 @@ def _plain(v):
     return None if isinstance(v, float) and v != v else v
 
 
-def live_data() -> dict:
+def live_data(pages=None) -> dict:
     """盘中页的数据（见 live.page）：最近一次复盘的名单、最近两次复盘的情绪、agent 的点评。"""
     done = sorted(p.parent.name for p in paths.DAILY.glob('????-??-??/summary.json'))[-2:]
     days = [json.loads((paths.DAILY / d / 'summary.json').read_text(encoding='utf-8')) for d in done]
@@ -258,7 +397,10 @@ def live_data() -> dict:
     lists = [] if picks is None else [
         {'code': r.code, 'name': r.name, 'list': r.list, 'boards': int(r.boards) if r.boards == r.boards else 0,
          'close': _plain(round(float(r.close), 2))} for r in picks.itertuples()]
-    return {'day': day, 'made': f'{datetime.fromtimestamp(f.stat().st_mtime):%m-%d %H:%M}' if picks is not None else '',
+    pages = _pages() if pages is None else pages
+    payload = json.dumps(pages, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    version = hashlib.sha256(payload).hexdigest()[:16] if pages else ''
+    return {'day': day, 'pages_v': version, 'made': f'{datetime.fromtimestamp(f.stat().st_mtime):%m-%d %H:%M}' if picks is not None else '',
             'lists': lists, 'days': [{k: _plain(s.get(k)) for k in LIVE_SUMMARY} for s in days], 'notes': _notes()}
 
 
@@ -272,13 +414,24 @@ def add_note(slot: str, text: str, now: datetime | None = None) -> None:
     text = text.strip()
     if not text:
         raise ValueError('点评是空的')
-    old, day = _notes(), str(now.date())
+    day = now.date()
+    try:
+        # 多查前两周：能查到近期交易日、却没有今天，才是日历确认了休市。
+        days = sources.trade_days(day - timedelta(days=14), day)
+    except Exception:
+        days = []
+    if days and day not in days:
+        raise ValueError(f'{day} 不是交易日，不写点评')
+    evidence = ('auction.csv', 'auction_picks.csv', 'midday.csv', 'market.csv', 'summary.json', 'picks.csv')
+    if not days and not any((paths.day_dir(day) / name).is_file() for name in evidence):
+        raise ValueError(f'{day} 交易日历不可用，且没有当天的竞价、午间或盘后数据，不写点评')
+    old, day = _notes(), str(day)
     items = [it for it in old['items'] if old['day'] == day and it['slot'] != NOTE_SLOTS[slot]]
     items.append({'slot': NOTE_SLOTS[slot], 'at': f'{now:%H:%M}', 'text': text})
     items.sort(key=lambda it: it['at'], reverse=True)    # 新的在上面
     _write_text(json.dumps({'day': day, 'items': items}, ensure_ascii=False, indent=1), paths.NOTES)
     log(f'点评（{NOTE_SLOTS[slot]}）已写入，{len(text)} 字')
-    refresh_live()
+    _request_refresh()
 
 
 SOURCE_RANK = {'': 0, '腾讯（无主力资金、无行业）': 1, '东财': 2}
@@ -289,16 +442,17 @@ def _has_pools(day: date) -> bool:
     return (d / 'zt.csv').is_file() and (d / 'zb.csv').is_file()
 
 
-def _catch_up(before: date, pools_too: bool = False) -> list[date]:
+def _catch_up(before: date, pools_too: bool = False) -> date | None:
     """before 之前两周内没整理过的交易日（那几天电脑没开），用涨停池历史和本地日线补上。
 
     pools_too：当时没取到涨停池或炸板池的日子也重做一遍。涨停池重取还不完整时，
-    按下一个交易日的昨日涨停池重建（见 _pools）。
+    按下一个交易日的昨日涨停池重建（见 _pools）。返回日历里的上一个交易日，供竞价对照。
     """
-    days = [d for d in sources.trade_days(before - timedelta(days=14), before - timedelta(days=1))
-            if d < before and (not (paths.day_dir(d) / 'summary.json').exists()
-                               or (pools_too and not _has_pools(d)))]
-    return _reprocess(days) if days else []
+    calendar = sources.trade_days(before - timedelta(days=14), before - timedelta(days=1))
+    days = [d for d in calendar if not (paths.day_dir(d) / 'summary.json').exists() or (pools_too and not _has_pools(d))]
+    if days:
+        _reprocess(days)
+    return max(calendar, default=None)
 
 
 def _reprocess(days: list[date]) -> list[date]:
@@ -307,7 +461,8 @@ def _reprocess(days: list[date]) -> list[date]:
     这次已经有一天没取全涨停池、炸板池时，后面整理过、只缺池子的日子留到下次：接口多半还没好，
     请求超时的话每天要好几分钟，会拖住当天的复盘。没整理过的日子照样整理。
     """
-    f = _features(ensure_bars(days[-1]))
+    b = ensure_bars(days[-1])
+    f = _features(b)
     done, stuck, later = [], False, 0
     for d in days:
         again = (paths.day_dir(d) / 'summary.json').exists()
@@ -329,7 +484,7 @@ def _reprocess(days: list[date]) -> list[date]:
     if later:
         log(f'涨停池或炸板池仍有缺失，另外 {later} 天缺池子的日子下次盘后再重做')
     if done:
-        publish(done[-1][0], done[-1][1], f)
+        publish(done[-1][0], done[-1][1], f, b)
     return [d for d, _ in done]
 
 
@@ -365,7 +520,7 @@ def close(force: bool = False, now: datetime | None = None) -> date:
     f = _features(b)
     mid = _read_csv(d / 'midday.csv')
     r = process_day(day, f, snap, mid)
-    publish(day, r, f)
+    publish(day, r, f, b)
     s = r['summary']
     log(f"完成：情绪{s['mood']}，涨停{s['zt']}，首板{len(r['lists']['first'])}，"
         f"回调{len(r['lists']['pullback'])}，突破{len(r['lists']['breakout'])}")
@@ -383,13 +538,10 @@ def midday(now: datetime | None = None) -> date:
     if src != '东财':
         raise Skip('东财不可用，午间没有主力资金数据，跳过')
     _write_csv(snap[['code', 'name', 'pct', 'amount', 'net_main']], paths.day_dir(day) / 'midday.csv')
-    log(f'午间快照 {day}：{len(snap)} 只，主板主力净额 {snap["net_main"].sum() / 1e8:+.1f} 亿')
+    net = snap.loc[snap['name'].map(board.tradable_name), 'net_main']
+    amount = f'{net.sum() / 1e8:+.1f} 亿' if len(net) and net.notna().all() else '—'
+    log(f'午间快照 {day}：{len(snap)} 只，主板主力净额 {amount}')
     return day
-
-
-def _prev_recap(before: date) -> str | None:
-    days = [d['day'] for d in _summaries(str(before - timedelta(days=1)), 1)]
-    return days[0] if days else None
 
 
 def gap_hints(rows: pd.DataFrame) -> dict:
@@ -408,24 +560,25 @@ def gap_hints(rows: pd.DataFrame) -> dict:
     return out
 
 
-def auction(now: datetime | None = None) -> date:
-    now = now or datetime.now()
+def auction(now: datetime | None = None, *, clock=datetime.now) -> date:
+    now = now or clock()
     if not time(9, 25) <= now.time() < time(9, 30):
         raise Skip('竞价结果只在 9:25–9:30 之间取')
     snap, src = take_snapshot()
+    if clock() >= datetime.combine(now.date(), time(9, 30)):
+        raise Skip('竞价数据 9:30 以后才取完，可能混进开盘后的成交，今天不出竞价表')
     day = _data_day(snap)
     if day != now.date():
         raise Skip('今天不是交易日')
     _write_csv(snap[['code', 'name', 'pct', 'close', 'amount']], paths.day_dir(day) / 'auction.csv')
-    _catch_up(day)  # 昨天盘后没跑的话先补上，不然没有名单可对照
-    prev = _prev_recap(day)
+    prev = _catch_up(day)  # 先补漏报，但只对照日历里的上一个交易日
     if not prev:
-        raise Skip('没有前一个交易日的复盘，竞价表无从对照')
+        raise Skip('交易日历没有上一个交易日，竞价表无从对照')
     md, html = paths.REPORTS / f'{prev}.md', paths.REPORTS / f'{prev}.html'
     if not md.is_file() or not html.is_file():
-        raise Skip(f'{prev} 的复盘没生成，竞价表无从对照')
-    picks = _read_csv(paths.DAILY / prev / 'picks.csv')
-    market = _read_csv(paths.DAILY / prev / 'market.csv')
+        raise Skip(f'上一个交易日 {prev} 的复盘没生成，竞价表无从对照')
+    picks = _read_csv(paths.day_dir(prev) / 'picks.csv')
+    market = _read_csv(paths.day_dir(prev) / 'market.csv')
     rows = picks[picks['list'].isin(['ladder', 'first', 'pullback', 'breakout'])][['list', 'code', 'name', 'amount']]
     rows = rows.rename(columns={'amount': 'prev_amount'})
     rows = rows.merge(snap[['code', 'pct', 'amount']], on='code', how='inner')
@@ -474,8 +627,15 @@ def backfill(n: int = 15, force: bool = False) -> list[date]:
     last = days[-1]
     summary = paths.day_dir(last) / 'summary.json'
     if summary.exists():
-        r = {'summary': json.loads(summary.read_text(encoding='utf-8')), 'lists': _lists(last)}
-        publish(last, r, f)
+        if last not in done:
+            d = paths.day_dir(last)
+            pools = {k: _cached_pool(d, k) for k in ('zt', 'zb', 'dt', 'yzt')}
+            previous = json.loads(summary.read_text(encoding='utf-8'))
+            if previous.get('source') == ZT_REBUILT:
+                pools['note'] = ZT_REBUILT
+            r = recap.build(str(last), f, pools, _read_csv(d / 'market.csv'), _read_csv(d / 'midday.csv'), load_info())
+            r['lists'] = _lists(last)  # 复用已存名单；仅为旧存档补出当时还没有的去向数据
+        publish(last, r, f, b)
     return done
 
 
