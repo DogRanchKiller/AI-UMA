@@ -305,6 +305,13 @@ def test_web_page_sections_escaped_and_colored():
     assert stale in page and page.index(stale) < page.index(web.AUCTION_SLOT)
 
 
+def test_every_section_has_a_nav_icon():
+    # 手机标签栏和宽屏侧栏的图标按栏目名配；漏配的栏目在标签栏上会显示成一个实心方块
+    assert set(web.NAV_ICONS) == {name for name, _ in web.PAGES}
+    for name in web.NAV_ICONS:
+        assert f'.views a[data-v="{name}"]{{--ico:url("data:image/svg+xml,%3Csvg%20xmlns' in web.CSS
+
+
 def test_web_list_columns_reason_and_trigger():
     r = recap.build(DAY, _market(), {}, _snap(), None, INFO)
     first = r['lists']['first'].assign(reason='芯片+卫星通信', top_concept='量子科技')

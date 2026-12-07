@@ -1,4 +1,4 @@
-"""生成给人看的网页：和 Markdown 同一份内容，深色，一个自带样式的 HTML 文件。
+"""生成给人看的网页：和 Markdown 同一份内容，跟着系统的浅色 / 深色走，一个自带样式的 HTML 文件。
 
 双击 复盘/最新.html 就能用浏览器打开，不用开服务，也不联网。颜色按 A 股习惯红涨绿跌。
 9:26 竞价那次把今早的表插在 AUCTION_SLOT 的位置（见 daily.auction）。
@@ -11,6 +11,7 @@ import re
 from datetime import date, datetime
 from html import escape
 from itertools import groupby
+from urllib.parse import quote
 
 import pandas as pd
 
@@ -31,6 +32,8 @@ ALIGN = {'name': 'name', 'code': 'code', 'industry': 'ind', 'first_seal': 'c', '
 PAGES = (('复盘', '最新.html'), ('盘中', '盘中.html'), ('历史', '历史.html'), ('体检', '体检.html'), ('规则', '规则.html'),
          ('模拟', '模拟.html'))
 LOCAL_PAGES = {'模拟'}   # 只在本机：线上版不放，放进线上 iframe 时也藏起来（.embed .local）
+# viewport-fit=cover：iPhone 上页面铺到刘海和底部横条下面，靠 CSS 的 env(safe-area-inset-*) 让开
+VIEWPORT = '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">'
 # 各页侧边栏「本页」里的小节：(锚点, 名字)。页面里没有的那节（比如还没插进来的今早竞价）由 NAV_SCRIPT 藏起来
 RECAP_TOC = (('auction', '今早竞价'), ('mood', '今天情绪'), ('ladder', '连板梯队'), ('fate', '昨天涨停的今天去哪了'),
              ('hot', '热点和主力资金'), ('lists', '明天可以看的'), ('trend', '近几个交易日'),
@@ -124,7 +127,7 @@ def nav(current: str, online: bool = False, toc=()) -> str:
 
 def _doc(title: str, body: str, script: str = '') -> str:
     return ('<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
-            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            f'{VIEWPORT}\n'
             f'<title>{_e(title)}</title>\n{EMBED}<style>{CSS}{viz.CSS}</style>\n</head>\n<body>\n{body}'
             f'<script>{NAV_SCRIPT}</script>\n' + (f'<script>{script}</script>\n' if script else '') + '</body>\n</html>\n')
 
@@ -922,7 +925,7 @@ def doc_page(kind: str, md: str, generated: datetime) -> str:
     return _doc(title, nav(kind, toc=toc) + f'<main class="wrap">\n{body}\n</main>\n')
 
 
-PAPER_TOC = (('p-now', '账户'), ('p-curve', '资金曲线'), ('p-pos', '当前持仓'), ('p-trades', '每一笔'),
+PAPER_TOC = (('p-now', '账户'), ('p-curve', '资金曲线'), ('p-rank', '前 5 榜'), ('p-pos', '当前持仓'), ('p-trades', '每一笔'),
              ('p-orders', '下单记录'), ('p-rules', '规矩和判定'))
 PAPER_NOTE = ('模拟账户，没有真钱，没有通过检验，不是买卖建议。只用日线结算：盘中先后看不出来时按不利的一边算，'
               '没有盘口排队和滑点，真实成交可能更差，也可能更好。')
@@ -996,27 +999,88 @@ def _paper_kpis(L: dict) -> str:
     ag = L.get('agent') or {}
     eq, cash = _last(ag.get('equity')), _last(ag.get('cash'))
     v = L.get('verdict') or {}
+    va, vr = v.get('account') or {}, v.get('ranking') or {}
     mirror, hs = _last((L.get('mirror') or {}).get('equity')), _last(L.get('hs300'))
-    k, total = v.get('k'), len((L.get('shadow') or {}).get('final') or [])
+    total = len((L.get('shadow') or {}).get('final') or [])
+    lo, hi, est = va.get('k_min'), va.get('k_max'), va.get('k_est')
+    if lo is not None:
+        k, k_note = (f'{lo}' if lo == hi else f'{lo}–{hi}'), '有待核的替身时给区间' if lo != hi else '名次只作描述，不是检验'
+    else:
+        k, k_note = ('—', '还没结算') if est is None else (f'约 {est}', 'A1 有待核，按暂估净值数的，名次定不了')
 
     def kpi(label, big, small, cls=''):
         return f'<div class="kpi"><span class="k">{label}</span><b class="{cls}">{big}</b><small>{small}</small></div>'
     ret = None if eq is None else eq - cap
+    mean, t = vr.get('mean'), vr.get('t')
+    n, end = len(L.get('days') or []), (L.get('account') or {}).get('end_n', 120)
     items = [
-        kpi('总资产', _yuan(eq if eq is not None else cap), f'本金 {_yuan(cap)}，' + (f'盈亏 {_yuan(ret, True)}' if ret is not None else '还没结算'),
-            _sign(ret)),
-        kpi('随机替身里不低于它的', '—' if k is None else f'{k}<small class="of"> / {total}</small>',
-            '—' if v.get('p') is None else f'p = {v["p"]:.3f}，≤ 9 个才算领先'),
-        kpi('进度', f'{v.get("n", 0)}<small class="of"> / {v.get("end_n", 120)} 天</small>',
-            f'完整买卖 {v.get("round_trips", 0)} 笔，要 40 笔'),
-        kpi('现金', _yuan(cash if cash is not None else cap), f'持仓 {len(ag.get("positions") or [])} 只，最多 2 只'),
+        kpi('总资产', _yuan(eq if eq is not None else cap), f'本金 {_yuan(cap)}，' + (f'盈亏 {_yuan(ret, True)}' if ret is not None else '还没结算')
+            + f'<br>现金 {_yuan(cash if cash is not None else cap)}，持仓 {len(ag.get("positions") or [])} / 2 只', _sign(ret)),
+        kpi('前 5 榜比同晚名单', '—' if mean is None else f'{mean:+.2f}<small class="of"> 点/只</small>',
+            ('t 算不出' if t is None else f't = {t:.2f}，要大于 {vr["t_crit"]:.2f}' if vr.get('t_crit') else f't = {t:.2f}')
+            + f'，{vr.get("valid", 0)} 晚有效、{vr.get("missing", 0)} 晚缺榜', _sign(mean)),
+        kpi('随机替身里不低于它的', k if k == '—' else f'{k}<small class="of"> / {total}</small>', k_note),
+        kpi('进度', f'{n}<small class="of"> / {end} 天</small>', f'完整买卖 {va.get("round_trips", 0)} 笔'),
         kpi('同样的票、机械卖法', _yuan(mirror), '盈亏 ' + (_yuan(mirror - cap, True) if mirror is not None else '—'),
             _sign(None if mirror is None else mirror - cap)),
         kpi('沪深 300 同期', _yuan(hs), '折成 2 万本金，只作背景' if hs is not None else '没取到或还没开始',
             _sign(None if hs is None else hs - cap)),
     ]
-    text = v.get('text') or '还没开始。'
-    return f'<div class="panel hero"><p class="verdict">{_e(text)}</p><div class="kpis">{"".join(items)}</div></div>'
+    lines = [t for t in (va.get('text'), vr.get('text') and '挑票：' + vr['text']) if t] or ['还没开始。']
+    return ('<div class="panel hero">' + ''.join(f'<p class="verdict">{_e(t)}</p>' for t in lines)
+            + f'<div class="kpis">{"".join(items)}</div></div>')
+
+
+def _paper_rank(R: dict) -> str:
+    """前 5 榜：每晚榜内平均减同晚名单平均（百分点），画累计和，下面列最近 10 晚。"""
+    series = R.get('series') or []
+    if not series:
+        return '<p class="empty">还没有结算过的晚。</p>'
+    run, pts = 0.0, []
+    for s in series:
+        run += s.get('score') or 0
+        pts.append(run)
+    lo, hi = min(0, *pts), max(0, *pts)
+    pad = max((hi - lo) * .1, .5)
+    lo, hi = lo - pad, hi + pad
+    W, H, n = 1000, 160, len(pts)
+
+    def xy(i, v):
+        return f'{W * (i / (n - 1) if n > 1 else .5):.1f},{H * (hi - v) / (hi - lo):.1f}'
+    line = ' '.join(xy(i, v) for i, v in enumerate(pts)) if n > 1 else f'{W/2-40:.1f},{H*(hi-pts[0])/(hi-lo):.1f} {W/2+40:.1f},{H*(hi-pts[0])/(hi-lo):.1f}'
+    zero = H * hi / (hi - lo)
+    chart = (f'<div class="panel pad pchart"><div class="pplot short"><svg viewBox="0 0 {W} {H}" preserveAspectRatio="none" role="img" '
+             f'aria-label="前 5 榜累计超额"><line class="base" x1="0" x2="{W}" y1="{zero:.1f}" y2="{zero:.1f}"/>'
+             f'<polyline class="agent" points="{line}"/></svg>'
+             f'<span class="ya t" style="top:0">{hi:+.1f}</span><span class="ya" style="top:{zero / H * 100:.1f}%">0</span>'
+             f'<span class="ya b" style="top:100%">{lo:+.1f}</span></div>'
+             f'<p class="xa{" one" if n == 1 else ""}"><span>{_e(series[0].get("signal_day", "")[5:])}</span>'
+             + (f'<span>{_e(series[-1].get("signal_day", "")[5:])}</span>' if n > 1 else '') + '</p>'
+             '<p class="legend"><i class="agent"></i>每晚超额的累计和（百分点）</p></div>')
+    label = {'valid': '有效', 'missing': '缺榜', 'empty': '名单空'}
+
+    def pct(v):
+        return '—' if v is None else f'{v:+.2f}'
+    rows = ''.join(
+        f'<tr><td class="name">{_md(s["signal_day"]) if s.get("signal_day") else "—"}</td>'
+        f'<td class="c"><span class="st {"ok" if s.get("status") == "valid" else "err"}">{label.get(s.get("status"), "—")}</span></td>'
+        f'<td>{"—" if s.get("M") is None else s["M"]}</td><td>{pct(s.get("top_mean"))}</td><td>{pct(s.get("pool_mean"))}</td>'
+        f'<td>{_signed(s.get("score"), lambda v: f"{v:+.2f}") if s.get("score") is not None else "—"}</td>'
+        f'<td class="ind">{"待核" if s.get("undetermined") else ""}</td></tr>'
+        for s in reversed(series[-10:]))
+    cov = R.get('coverage')
+    facts = (f'计入 {R.get("counted", 0)} 晚：有效 {R.get("valid", 0)}、缺榜 {R.get("missing", 0)}（记 0 分）、'
+             f'名单空 {R.get("empty", 0)}（不计入）、待核 {R.get("undetermined", 0)}；'
+             f'覆盖 {"—" if cov is None else f"{cov:.0%}"}，不到 90% 不下结论。')
+    alt = R.get('alt') or {}
+    if alt.get('mean') is not None:
+        facts += f'剔除待核晚：每只 {alt["mean"]:+.2f} 点' + (f'，t = {alt["t"]:.2f}' if alt.get('t') is not None else '') + '（只作参考）。'
+    return (chart + f'<p class="note">{_e(facts)}</p>'
+            '<div class="tbl"><table><thead><tr><th class="name">信号日</th><th class="c">状态</th><th>名单只数</th>'
+            '<th>榜内平均</th><th>名单平均</th><th>超额</th><th class="ind">备注</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table></div>'
+            '<p class="note">每晚 agent 报 5 只最看好的票，不占资金。每只按 1 万元在目标日开盘买、跌破买价 7% 止损、最多拿 3 天，'
+            '和同晚名单每只同样做法的平均比。单位是百分点。测的是挑票，不是账户的钱。</p>')
 
 
 def _paper_positions(ps: list) -> str:
@@ -1067,7 +1131,8 @@ def _paper_orders(L: dict) -> str:
              f'<td class="c">{"不操作" if o.get("action") == "none" else "下单"}</td>'
              f'<td>{o.get("n_buys", 0)} / {o.get("n_sells", 0)}</td>'
              f'<td class="code">{_e((o.get("received_at") or "")[11:16])}</td>'
-             f'<td class="c"><span class="st {"ok" if o.get("pushed") else "err"}">{"已推送" if o.get("pushed") else "没推上"}</span></td>'
+             f'<td class="c"><span class="st {"ok" if o.get("pushed") and not o.get("late_local") else "err"}">'
+             f'{("已推送，本机推完晚于 19:00" if o.get("late_local") else "已推送") if o.get("pushed") else "没推上，无凭证"}</span></td>'
              f'<td class="code">{_e((o.get("commit") or "")[:7]) or "—"}</td><td class="ind msg">{_e(o.get("note") or "")}</td></tr>')
             for o in os_]
     rows += [(d, f'<tr><td class="name">{_md(d)}</td><td class="c"><span class="st err">没交单</span></td>'
@@ -1088,13 +1153,17 @@ def _paper_rules(acc: dict) -> str:
     items = (f'本金 {_yuan(cap)} 元，不追加、不取出；只从当晚封存的复盘名单里选；同时最多 2 只；100 股一手，不透支，T+1。',
              '每笔都带止损；按最坏买价到止损的价差加双边费用，不超过下单时总资产的 2%。开盘买必须写最高买价。',
              '每个交易日 18:20 叫 agent 下单，当晚 19:00 截止，交了不能改；第二天早上不能补单。',
-             '开盘涨停买不到；限价买要穿价 0.3%；一字跌停卖不掉、收盘封跌停的到期单转成待卖。',
+             '开盘买只参加集合竞价，开盘涨停就作废；限价买要穿价 0.3%。一字跌停卖不掉转待卖；盘中跌破止损、收盘封在跌停价的，'
+             '也算没卖掉、转待卖（打开过又封回时偏悲观）。限价卖只在第二天有效，价格要高于跌停价。',
+             '除权按「持仓上一日收盘 / 当天昨收」折算股数和止损；本地缺日线、对不上时不折算，记待核。',
              '佣金万 2.5、每笔最低 5 元，卖出印花税 0.05%，过户费十万分之一，按分四舍五入。',
-             '随机替身：每张收下的买单（不管成交没有）都让 200 个替身从同一份名单里随机挑一只，按同样的价格幅度、止损幅度、'
-             '资金比例和天数去做，只用机械卖法。',
-             '固定在第 120 个交易日收盘算账，不提前、不延长。完整买卖不到 40 笔写「样本不足」；'
-             '200 个替身里总资产不低于 agent 的不超过 9 个（p ≤ 0.05）才写「本期在登记的比较里领先随机」。',
-             '中途改规矩只能另开新账户，旧账户照样跑完、原样展示。')
+             '每晚另报前 5 榜（不占资金）：每只 1 万元、目标日开盘买、跌破买价 7% 止损、最多 3 天，和同晚名单平均比。'
+             '这是唯一的检验：第 120 晚时，每晚超额的平均数用 Newey–West（滞后 5 晚）做单边 5% 检验。'
+             '缺榜记 0 分、留在分母里；有选择的晚交齐不到 90%、有待核的晚、或从某天起没核清，都不下结论。',
+             '随机替身：A1 每条买单（不管成交没有），200 个替身各从同一份名单里自己下得了单的票中随机挑一只，'
+             '按同样的价格幅度、止损幅度和资金比例取整一次，再按现金和 2% 风险往下减，只用机械卖法。'
+             '「200 个替身里有几个不低于 A1」只作描述，不是检验。',
+             '固定在第 120 个交易日收盘算账，不提前、不延长。中途改规矩只能另开新账户，旧账户照样跑完、原样展示。')
     return '<ul class="prules">' + ''.join(f'<li>{_e(t)}</li>' for t in items) + '</ul>'
 
 
@@ -1112,8 +1181,14 @@ def paper_page(L: dict | None, generated: datetime) -> str:
         warns.append('总资产已经跌到本金的 70% 以下，照规矩继续跑到终点。')
     for f in L.get('flags') or []:
         warns.append(f)
+    if L.get('blocked'):
+        b = L['blocked']
+        warns.insert(0, f'从 {b.get("day")} 起未核（{b.get("reason")}），结算只到 {L.get("last_settled") or "—"}，两项都不下结论。')
     if L.get('pending'):
-        warns.append('还没结算的单子：' + '、'.join(L['pending']) + '（等目标日收盘以后的日线）。')
+        warns.append('还没结算的单子：' + '、'.join(
+            p if isinstance(p, str) else f'{p.get("signal_day")}（{p.get("reason")}）' for p in L['pending']) + '。')
+    if any(o.get('late_local') for o in L.get('orders') or []):
+        warns.append('有单子本机推完的时间晚于 19:00，要去私库 Activity 页核对推送时间。')
     last = L.get('last_settled')
     sub = f'账户 {acc.get("id", "A1")}，最后结算到 {last}' if last else '还没开始结算'
     body = [f'<header class="top"><div><h1>模拟账户</h1><p>agent 每晚下单，程序按日线结算，和随机挑的比</p></div>'
@@ -1122,10 +1197,12 @@ def paper_page(L: dict | None, generated: datetime) -> str:
             ('<ul class="warn plist">' + ''.join(f'<li>{_e(w)}</li>' for w in warns) + '</ul>') if warns else '',
             _section('p-now', '账户', _paper_kpis(L)),
             _section('p-curve', '资金曲线', _paper_curve(L)),
+            _section('p-rank', '前 5 榜', _paper_rank(dict((L.get('verdict') or {}).get('ranking') or {}, **(
+                L.get('ranking') or {})))),
             _section('p-pos', '当前持仓', _paper_positions((L.get('agent') or {}).get('positions') or [])),
             _section('p-trades', '每一笔', _paper_trades((L.get('agent') or {}).get('trades') or [])),
             _section('p-orders', '下单记录', _paper_orders(L)),
-            _section('p-rules', '规矩和判定', _paper_rules(acc), '12-07 登记，之后不改')]
+            _section('p-rules', '规矩和判定', _paper_rules(acc), '12-08 登记，之后不改')]
     # 窄屏栏目条横向滚动，「模拟」排在最后会被挤出去，把它滚进来
     script = ("const a=document.querySelector('.views a[aria-current]'),v=a&&a.parentNode;"
               "if(v)v.scrollLeft+=a.getBoundingClientRect().right-v.getBoundingClientRect().right+4;")
@@ -1691,6 +1768,7 @@ dialog.card::backdrop{background:rgba(0,0,0,.55);-webkit-backdrop-filter:blur(6p
 .kpi b small.of{display:inline;font-size:15px;font-weight:500;color:var(--text3);margin:0}
 .pplot{position:relative;height:260px}
 .pplot svg{display:block;width:100%;height:100%;overflow:visible}
+.pplot.short{height:140px}
 .pplot svg *{vector-effect:non-scaling-stroke}
 .pchart .base{stroke:var(--line2);stroke-dasharray:4 4}
 .pplot .ya{position:absolute;left:0;transform:translateY(-50%);padding:0 6px;border-radius:6px;background:rgba(28,28,30,.85);color:var(--text3);font-size:12px}
@@ -1780,3 +1858,90 @@ dialog.card{width:100%;max-width:none;margin:auto 0 0;border-radius:16px 16px 0 
 .tabs button b{margin-left:4px}
 }
 """
+
+# 系统设成浅色时用：上面的深色是默认，这里只换颜色，连同上面写死的几处深色值
+LIGHT_CSS = """
+@media (prefers-color-scheme:light){
+:root{color-scheme:light;--bg:#f2f2f7;--panel:#fff;--panel2:#f2f2f7;--panel3:#e5e5ea;
+--line:rgba(60,60,67,.16);--line2:rgba(60,60,67,.3);
+--text:#1d1d1f;--text2:#515156;--text3:#6a6a6f;
+--fill:rgba(118,118,128,.12);--fill2:rgba(118,118,128,.08);--sel:#fff;
+--up:#d70015;--up-bg:rgba(215,0,21,.08);--down:#1a7f37;--down-bg:rgba(26,127,55,.08);
+--mid:#9c5b00;--mid-bg:rgba(156,91,0,.1);--accent:#0066cc;--accent-bg:rgba(0,102,204,.1)}
+:focus-visible,table.sortable thead button:focus-visible{outline-color:rgba(0,102,204,.55)}
+.warn{color:#6b3500}
+.site{background:rgba(249,249,250,.82)}
+.views a:hover{background:rgba(0,0,0,.04)}
+.views a[aria-current=page],.tabs button[aria-selected=true]{box-shadow:0 1px 2px rgba(0,0,0,.1),0 0 0 .5px rgba(0,0,0,.05)}
+.more:hover,.x:hover{background:rgba(118,118,128,.2)}
+tbody tr:hover>td{background:rgba(0,0,0,.025)}
+tr.pick:hover>td,tr.pick:hover>th:not(.tier){background:rgba(0,102,204,.06)}
+.trend thead th:last-child,.trend td:last-child{background:rgba(0,0,0,.03)}
+.side-toc{background:rgba(255,255,255,.94);box-shadow:0 0 0 .5px rgba(0,0,0,.08),0 12px 36px rgba(0,0,0,.16)}
+.auction .tbl{box-shadow:inset 0 0 0 1px rgba(156,91,0,.4)}
+.stack i.gray{background:#aeaeb2}.stack i.na{background:#d1d1d6}
+.spark i{background:rgba(215,0,21,.22)}
+dialog.card{background:var(--panel);box-shadow:0 0 0 .5px rgba(0,0,0,.08),0 24px 80px rgba(0,0,0,.22)}
+dialog.card::backdrop{background:rgba(0,0,0,.25)}
+.card-in::before{background:rgba(60,60,67,.3)}
+.card-chart rect.hollow{fill:var(--panel)}
+.card-chart circle.zt{stroke:var(--panel)}
+.card-chart .grid{stroke:rgba(60,60,67,.12)}
+.l5{stroke:#1d1d1f;background:#1d1d1f}.l10{stroke:#a66f00;background:#a66f00}.l20{stroke:#0071a4;background:#0071a4}
+.pplot .ya{background:rgba(255,255,255,.88)}
+.pchart polyline.mirror{stroke:#8944ab}.pchart polyline.hs300{stroke:#8f6f00}
+.legend i.mirror{background:#8944ab}.legend i.hs300{background:#8f6f00}}
+@media (prefers-color-scheme:light) and (min-width:1240px){
+.site{background:#ebebf0}
+.views a[aria-current=page]{box-shadow:none}
+.side-toc{background:none;box-shadow:none}}
+"""
+
+# 手机上栏目放到屏幕底部的标签栏（图标在上、字在下），顶上一条只剩名字和「本页」。
+# 手机上顶栏不用毛玻璃：父元素带 backdrop-filter 时，里面 position:fixed 的标签栏会跟着顶栏定位，贴不到屏幕底部。
+# iPhone 上左右的刘海、底部的横条用 env(safe-area-inset-*) 让开（要配合 VIEWPORT 里的 viewport-fit=cover）。
+TABBAR_CSS = """
+.wrap{padding-left:max(32px,env(safe-area-inset-left,0px));padding-right:max(32px,env(safe-area-inset-right,0px))}
+@media (max-width:1239px){.site-in{padding-left:max(32px,env(safe-area-inset-left,0px));padding-right:max(32px,env(safe-area-inset-right,0px))}}
+@media (max-width:640px){
+:root{--tab:50px}
+body{padding-bottom:calc(var(--tab) + env(safe-area-inset-bottom,0px))}
+.wrap{padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+.site{-webkit-backdrop-filter:none;backdrop-filter:none;background:rgba(0,0,0,.92)}
+.site-in{padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(12px,env(safe-area-inset-right,0px))}
+.brand{display:block}
+.views{position:fixed;left:0;right:0;bottom:0;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:0;overflow:visible;
+padding:0 env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px);border-radius:0;
+background:rgba(22,22,23,.82);-webkit-backdrop-filter:saturate(180%) blur(20px);backdrop-filter:saturate(180%) blur(20px);border-top:1px solid var(--line)}
+.views a{flex-direction:column;justify-content:center;gap:3px;height:var(--tab);padding:0;border-radius:0;color:var(--text2);
+font-size:11px;font-weight:500;line-height:1.1;-webkit-tap-highlight-color:transparent}
+.views a::before{content:"";width:24px;height:24px;background:currentColor;-webkit-mask:var(--ico) center/contain no-repeat;mask:var(--ico) center/contain no-repeat}
+.views a:hover{background:none;text-decoration:none}
+.views a[aria-current=page]{background:none;box-shadow:none;color:var(--accent);font-weight:600}
+.side-toc{max-height:calc(100dvh - 64px - var(--tab) - env(safe-area-inset-bottom,0px))}
+.card-in{padding-bottom:calc(14px + env(safe-area-inset-bottom,0px))}}
+@media (max-width:640px) and (prefers-color-scheme:light){
+.site{background:rgba(242,242,247,.94)}
+.views{background:rgba(249,249,250,.86)}}
+@media (min-width:1240px){
+.views a{gap:10px}
+.views a::before{content:"";flex:none;width:18px;height:18px;background:var(--accent);-webkit-mask:var(--ico) center/contain no-repeat;mask:var(--ico) center/contain no-repeat}}
+"""
+
+# 栏目图标（手机标签栏、宽屏侧栏）：24×24 的 SVG 只当遮罩，颜色跟着文字或强调色。PAGES 加栏目时这里也要加
+NAV_ICONS = {
+    '复盘': "<path fill-rule='evenodd' d='M7.5 2.5h9A2.5 2.5 0 0 1 19 5v14a2.5 2.5 0 0 1-2.5 2.5h-9A2.5 2.5 0 0 1 5 19V5a2.5 2.5 0 0 1 2.5-2.5z"
+            "M8.5 7.2h7v1.7h-7zm0 4h7v1.7h-7zm0 4h4.5v1.7H8.5z'/>",
+    '盘中': "<g fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'>"
+            "<path d='M3.5 3.5v17h17'/><path d='M7.5 15.5l3.8-4.3 3 2.6 5.2-5.8M16 8h3.5v3.5'/></g>",
+    '历史': "<mask id='m'><rect width='24' height='24' fill='white'/><path d='M12 6.8V12l3.6 2.2' fill='none' stroke='black' "
+            "stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/></mask><circle cx='12' cy='12' r='9.8' mask='url(#m)'/>",
+    '体检': "<mask id='m'><rect width='24' height='24' fill='white'/><path d='M7.6 12.4l3 3 5.8-6.4' fill='none' stroke='black' "
+            "stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/></mask><circle cx='12' cy='12' r='9.8' mask='url(#m)'/>",
+    '规则': "<path d='M3 5.2c2.9-1.4 5.9-1.3 8.1.5v14.1c-2.3-1.5-5.2-1.6-8.1-.5zM21 5.2c-2.9-1.4-5.9-1.3-8.1.5v14.1c2.3-1.5 5.2-1.6 8.1-.5z'/>",
+    '模拟': "<path fill-rule='evenodd' d='M3.5 6h17a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-17a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z"
+            "M12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6zM5.5 11a1 1 0 1 0 0 2 1 1 0 0 0 0-2zm13 0a1 1 0 1 0 0 2 1 1 0 0 0 0-2z'/>",
+}
+_SVG = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>{}</svg>"
+CSS += LIGHT_CSS + TABBAR_CSS + ''.join(
+    f'.views a[data-v="{name}"]{{--ico:url("data:image/svg+xml,{quote(_SVG.format(body))}")}}\n' for name, body in NAV_ICONS.items())

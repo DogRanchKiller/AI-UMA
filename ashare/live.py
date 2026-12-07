@@ -109,7 +109,7 @@ def page(data: dict | None = None, online: bool = False) -> str:
     embed = '' if online else ('<script type="application/json" id="page-data">'
                                + json.dumps(data, ensure_ascii=False).replace('<', '\\u003c') + '</script>\n')
     return ('<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
-            '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            f'{web.VIEWPORT}\n'
             + ('<meta name="robots" content="noindex">\n' if online else '') +
             f'<title>盘中</title>\n<style>{web.CSS}{viz.CSS}{CSS}</style>\n</head>\n<body>\n{web.nav("盘中", online, TOC)}'
             f'<main class="wrap" id="main">\n'
@@ -1466,4 +1466,12 @@ td.name small{margin-left:6px;color:var(--up);font-size:11.5px;font-weight:600}
 @media (max-width:640px){.lv-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.chart{height:220px}.plot{padding:10px 8px 8px}
 .parts{padding:10px 12px 12px;gap:4px 16px}.parts .all{margin-left:0}.btn{margin-left:0}
 .jrow{grid-template-columns:2.4em minmax(0,1fr);gap:4px 10px;padding:12px 14px}.pool-lines{padding:12px 14px}.gate{padding:16px 14px}}
+.view{padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)}
+@media (max-width:640px){
+.view{background:linear-gradient(0deg,#121213 env(safe-area-inset-bottom,0px),var(--bg) 0)}
+.view.wait{top:0;bottom:calc(var(--tab) + env(safe-area-inset-bottom,0px));padding-bottom:0}}
+@media (prefers-color-scheme:light){
+.status.bad{border-color:rgba(156,91,0,.35);color:#6b3500}}
+@media (max-width:640px) and (prefers-color-scheme:light){
+.view{background:linear-gradient(0deg,#fafafa env(safe-area-inset-bottom,0px),var(--bg) 0)}}
 """

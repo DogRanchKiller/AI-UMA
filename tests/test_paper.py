@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -10,7 +11,7 @@ import pandas as pd
 import pytest
 
 from ashare import backup, daily, paper, paths
-from helpers import make_bars
+from helpers import make_bars, trading_days
 from test_online import site, remotes, _git_at
 
 A, B, C = 'sh600000', 'sz000001', 'sh600001'
@@ -23,7 +24,7 @@ def buy(**kwargs):
 
 
 def draft(*buys):
-    return dict(signal_day=DAYS[0], action='trade', buys=list(buys), sells=[], stops=[], note='')
+    return dict(signal_day=DAYS[0], action='trade', buys=list(buys), sells=[], stops=[], top5=[A, B, C], note='')
 
 
 def run(quotes, leg=None, *, sell=False, mechanical=False):
@@ -83,13 +84,14 @@ def test_sell_priority_and_mechanical():
     assert run([flat, (10, 10.5, 10, 10)], sell=True, mechanical=True)['positions']
 
 
-@pytest.mark.parametrize('days,trips,k,text', [(119, 40, 9, '不能当结论'),
-    (120, 39, 0, '样本不足'), (120, 40, 9, '比较里领先随机'), (120, 40, 10, '没有领先随机')])
-def test_verdict(days, trips, k, text):
-    v = paper._verdict(days, 120, [{'sell_day': DAYS[2]}] * trips, [20000]*k + [19999]*(200-k), 20000)
-    assert v['k'] == k and text in v['text']
-    if k == 9:
-        assert v['p'] == pytest.approx(0.04975124378109453)
+@pytest.mark.parametrize('days,trips,k', [(119, 40, 9), (120, 39, 0), (120, 40, 9), (120, 40, 10)])
+def test_verdict(days, trips, k):
+    agent = dict(equity=[20000], trades=[{'sell_day': DAYS[2]}]*trips, undetermined=False)
+    shadow = dict(final=[20000]*k + [19999]*(200-k), undetermined=[False]*200)
+    v = paper._verdict(days, dict(end_n=120, capital=20000), agent, shadow)
+    assert (v['k_min'], v['k_max'], v['round_trips']) == (k, k, trips)
+    assert v['vs_median'] == 1 and v['vs_capital'] == 0 and 'p' not in v
+    assert ('第 119 / 120' in v['text']) == (days < 120)
 
 
 def test_pending_hold_on_missing_bar_and_stop_update():
@@ -113,11 +115,13 @@ def market(site, remotes, monkeypatch):
     folder = paths.DAILY / DAYS[0]
     folder.mkdir(parents=True)
     (folder / 'summary.json').write_text('{}')
-    (folder / 'published.txt').write_text('已发布', encoding='utf-8')
     # sh600002 没取到收盘价（11-27 的名单里真有这种行）
     (folder / 'picks.csv').write_text(f'code,name,close\n{A},A,10\n{B},B,10\n{C},C,10\nsh600002,D,\n')
     paths.REPORTS.mkdir()
     (paths.REPORTS / f'{DAYS[0]}.md').write_text('test')
+    (folder / 'published.txt').write_text('已发布', encoding='utf-8')
+    monkeypatch.setattr(paths, 'BARS', site / 'bars.csv.gz')
+    paths.BARS.touch()
     frames = [make_bars(c, [10, 11 if c == A else 10, 10], opens=[10, 11 if c == A else 10, 10],
                         days=DAYS[:3]) for c in (A, B, C)]
     frame = pd.concat(frames, ignore_index=True).astype({'high': float, 'close': float})
@@ -126,6 +130,11 @@ def market(site, remotes, monkeypatch):
         [[DAYS[0], 100, 100], [DAYS[1], 101, 102], [DAYS[2], 102, 103]]}}})
     paper.pack()
     return frame
+
+
+def clock(monkeypatch, day, hour=18):
+    now = datetime.fromisoformat(f'{day}T{hour:02d}:20:00+08:00')
+    monkeypatch.setattr(paper, '_now', lambda: now)
 
 
 @pytest.mark.parametrize('legs,reason', [([buy(shares=1000, stop=9)], '2%'),
@@ -148,11 +157,13 @@ def test_deadline(market, site, monkeypatch):
         paper.order(file)
     with pytest.raises(daily.Skip):
         paper.pack()
+    clock(monkeypatch, DAYS[1])
     assert paper.settle()['missed'] == [DAYS[0]]
 
 
 def test_cli_utf8_pack_and_relative_draft(market, site):
     # 真实 -m 入口，子进程的数据目录和北京时间固定在临时市场。
+    paper.bars.save(market, site / 'data/bars.csv.gz')
     (site / 'sitecustomize.py').write_text('''
 import os
 from datetime import datetime
@@ -161,6 +172,8 @@ from ashare import paper, paths
 root = Path.cwd()
 paths.DATA = root / 'data'
 paths.PAPER = paths.DATA / 'paper'
+paths.BARS = paths.DATA / 'bars.csv.gz'
+paper.net.get_json = lambda *args: {'data': {'sh000300': {'day': []}}}
 paths.DAILY = root / 'daily'
 paths.REPORTS = root / 'reports'
 paper._now = lambda: datetime.fromisoformat('2026-12-08T18:20:00+08:00')
@@ -190,6 +203,7 @@ def test_seal_shadow_and_private_push(market, site, remotes, monkeypatch):
     assert receipt['commit'] == _git_at(remotes[1], 'rev-parse', 'main')
     files = _git_at(remotes[1], 'ls-tree', '-r', '--name-only', 'main').splitlines()
     assert set(files) == {'paper/account.json', f'paper/inputs/{DAYS[0]}/manifest.json', f'paper/orders/{DAYS[0]}.json'}
+    clock(monkeypatch, DAYS[2])
     ledger = paper.settle()
     assert ledger['agent']['trades'][0]['status'] == '没买到：开盘涨停'
     assert set(ledger['shadow']['final']) == {20000, 19989.48}
@@ -205,10 +219,11 @@ def test_seal_shadow_and_private_push(market, site, remotes, monkeypatch):
     assert not any('state.json' in f or 'hs300' in f for f in files)
 
 
-def test_corrections_and_adjustment(market, site):
+def test_corrections_and_adjustment(market, site, monkeypatch):
     file = site / 'draft.json'
     file.write_text(json.dumps(draft(buy(code=B))))
     assert '没有时间凭证' in paper.order(file)
+    clock(monkeypatch, DAYS[2])
     ledger = paper.settle()
     assert ledger['agent']['equity'] == [19989.48, 19989.48]
     settled = (paths.PAPER / 'settled.csv').read_bytes()
@@ -217,7 +232,374 @@ def test_corrections_and_adjustment(market, site):
     revised = paper.settle()
     pos = revised['agent']['positions'][0]
     assert (pos['shares'], pos['stop']) == (200, 4.75)
-    assert '复权因子变了' in pos['flags'][0]
+    assert pos['flags'] == [f'{DAYS[2]} 除权，按昨收折算'] and not revised['agent']['undetermined']
     assert revised['corrections'] == 1 and paper.settle() == revised
     assert settled == (paths.PAPER / 'settled.csv').read_bytes()
     assert paper._rows(paths.PAPER / 'corrections.csv')[0]['now'] == '20029.46'
+
+
+def submit(site, data):
+    file = site / 'draft.json'
+    file.write_text(json.dumps(data), encoding='utf-8')
+    return paper.order(file)
+
+
+def publish(day):
+    folder = paths.DAILY / day
+    folder.mkdir(exist_ok=True)
+    (folder / 'summary.json').write_text('{}')
+    (folder / 'picks.csv').write_text(f'code,name,close\n{B},B,10\n')
+    (paths.REPORTS / f'{day}.md').write_text(day)
+    (folder / 'published.txt').write_text('已发布', encoding='utf-8')
+    return folder / 'published.txt'
+
+
+@pytest.mark.parametrize('top', [None, [], [A, A, C], [A, B, 'x'], [A, B, C, A], [A, B, {}]])
+def test_top5_reject_and_audit(market, site, monkeypatch, top):
+    bad = dict(draft(), action='none', top5=top)
+    with pytest.raises(ValueError, match='top5'):
+        submit(site, bad)
+    with pytest.raises(ValueError, match='trade 单没有委托'):
+        submit(site, draft())
+    cfg = site / '.StanAgent/agents/paper-trader.md'
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text('---\nmodel: demo\n---\n', encoding='utf-8')
+    monkeypatch.setattr(paths, 'ROOT', site)
+    submit(site, dict(draft(), action='none'))
+    audit = paper._orders()[0]['agent']
+    assert audit['model'] == 'demo' and audit['config_sha256'] == paper._digest(cfg)
+    rows = paper._rows(paths.PAPER / 'rejects' / f'{DAYS[0]}.csv')
+    assert audit['rejected'] == len(rows) == 2 and audit['reject_reasons'] == [r['errors'] for r in rows]
+    assert rows[0]['draft_sha256'] == paper.hashlib.sha256(json.dumps(bad).encode()).hexdigest()
+
+
+def test_empty_pool_and_registration(market, site, monkeypatch):
+    config = paths.PAPER / 'account.json'
+    account = paper._read(config)
+    assert (account['version'], account['start'], account['ranking']) == (2, DAYS[0], paper.RANKING)
+    assert len(account['spec_sha256']) == 3 and all(paper._digest(paths.ROOT/'docs'/k) == v
+                                                   for k, v in account['spec_sha256'].items())
+    folder = paths.PAPER / 'inputs' / DAYS[0]
+    shutil.rmtree(folder)
+    daily_dir = paths.DAILY / DAYS[0]
+    (daily_dir/'picks.csv').write_text('code,name,close\n')
+    (daily_dir/'published.txt').touch()
+    paper.pack()
+    submit(site, dict(draft(), action='none', top5=[]))
+    clock(monkeypatch, DAYS[1])
+    ledger = paper.settle()
+    night, = ledger['ranking']['series']
+    assert (night['M'], night['status'], ledger['verdict']['ranking']['counted']) == (0, 'empty', 0)
+    assert paper._read(config) == account
+    config.unlink()
+    monkeypatch.setattr(paths, 'ROOT', site)
+    with pytest.raises(daily.Skip, match='缺登记文件'):
+        paper.settle()
+    assert not config.exists()
+
+
+@pytest.mark.parametrize('stop', [9, 9.01])
+def test_intraday_stop_resealed_or_open(stop):
+    quotes = [(10, 10, 10, 10), (10, 10, 9, 9)]
+    result = run(quotes, buy(stop=stop))
+    assert result['positions'][0]['pending_sell']
+    t = run(quotes + [(9.2, 9.2, 9.2, 9.2)], buy(stop=stop))['trades'][0]
+    assert (t['sell_day'], t['sell_price'], t['sell_reason']) == (DAYS[3], 9.2, '止损')
+    t = run([quotes[0], (10, 10, 9, 9.1)], buy(stop=stop))['trades'][0]
+    assert (t['sell_price'], t['sell_reason']) == (stop, '跌停打开' if stop == 9 else '止损')
+
+
+def test_limit_sell_expires_after_reference_changes():
+    state = dict(rules=dict(top_n=5, max_positions=2), positions=[dict(code=A, last_close=11)], signal_close={}, cash=0)
+    limit = dict(code=A, mode='limit', limit_price=9.9)
+    assert '高于跌停价' in '；'.join(paper._validate(dict(draft(), sells=[limit], top5=[]), state))
+    frame = make_bars(A, [10.0, 9.9, 10.0], days=DAYS[1:])
+    frame.loc[1, ['open', 'high', 'low', 'preclose']] = [9.9, 9.9, 9.9, 11]
+    quotes = {(r['date'], A): r for r in frame.to_dict('records')}
+    orders = {DAYS[1]: draft(buy(stop=8)), DAYS[2]: dict(sells=[dict(limit, limit_price=9.8)])}
+    result = paper.simulate(orders, quotes, DAYS[1:], 20000, paper.FEES)
+    assert not result['positions'][0]['pending_sell'] and result['trades'][0]['sell_day'] is None
+
+
+@pytest.mark.parametrize('pre,adj,discarded,shares,unknown', [
+    (10, float('nan'), False, 100, False), (5, float('nan'), False, 100, True),
+    (5, 1, False, 200, False), (5, 1, True, 100, True)])
+def test_adjustment_across_gap(pre, adj, discarded, shares, unknown):
+    frame = make_bars(A, [10, 10], days=[DAYS[1], DAYS[3]])
+    frame['adj'] = [float('nan'), adj]
+    frame.loc[1, 'preclose'] = pre
+    quotes = {(r['date'], A): r for r in frame.to_dict('records')}
+    result = paper.simulate({DAYS[1]: draft(buy())}, quotes, DAYS[1:], 20000, paper.FEES,
+                            discarded={(DAYS[2], A)} if discarded else set())
+    pos, = result['positions']
+    assert (pos['shares'], pos['last_day']) == (shares, DAYS[3])
+    assert any('除权未核' in f for f in pos['flags']) == unknown
+    assert result['undetermined']  # 中间缺一根日线本身待核
+
+
+@pytest.mark.parametrize('bad', [0, float('nan')])
+def test_bad_quotes_and_unknown_stock_in_small_pool(market, site, monkeypatch, bad):
+    submit(site, draft(buy(code=B)))
+    market.loc[(market.code == B) & (market.date == DAYS[1]), 'preclose'] = bad
+    clock(monkeypatch, DAYS[2])
+    ledger = paper.settle()
+    t, = ledger['agent']['trades']
+    assert (t['target_day'], t['status']) == (DAYS[1], '没买到：没有行情，待核')
+    assert f'{DAYS[1]} {B} 行情不全，待核' in ledger['flags'] and ledger['agent']['undetermined']
+    first = ledger['ranking']['series'][0]
+    assert (first['M'], first['score'], first['stock_pending'], first['undetermined']) == (3, 0, True, False)
+
+
+def test_bad_gap_propagates_to_position(market, site, monkeypatch):
+    submit(site, draft(buy(code=B)))
+    extra = make_bars(B, [10], days=[DAYS[3]])
+    extra['preclose'] = 5
+    market.loc[(market.code == B) & (market.date == DAYS[2]), 'high'] = float('inf')
+    monkeypatch.setattr(paper.bars, 'load', lambda: pd.concat([market, extra]))
+    clock(monkeypatch, DAYS[3])
+    result = paper.settle()['agent']
+    pos, = result['positions']
+    assert pos['shares'] == 100 and f'{DAYS[3]} 跨缺口，除权未核' in pos['flags'] and result['undetermined']
+
+
+def test_union_calendar_and_intraday_cache(market, site, monkeypatch):
+    submit(site, draft(buy(code=B)))
+    monkeypatch.setattr(paper.bars, 'load', lambda: market[market.date != DAYS[1]])
+    clock(monkeypatch, DAYS[2], 12)
+    ledger = paper.settle()
+    t, = ledger['agent']['trades']
+    assert ledger['days'] == [DAYS[1]] and t['target_day'] == DAYS[1] and '待核' in t['status']
+    assert [r['day'] for r in paper._rows(paths.PAPER/'hs300.csv')] == DAYS[:2]
+    clock(monkeypatch, DAYS[2])
+    publish(DAYS[2])
+    state = paper._read(paper.pack()/'state.json')
+    assert state['positions'] == [] and state['equity'] == paper.settle()['agent']['equity'][-1]
+    assert paper._index_curve(DAYS[0], DAYS[1:], {DAYS[0]: 100, DAYS[2]: 105}, 20000) == [None, 21000, None]
+
+
+@pytest.mark.parametrize('ordered,removed,reason', [(False, False, ''), (True, False, '资料包校验失败'),
+                                                     (True, True, '资料包不见了')])
+def test_bad_pack_truncation(market, site, monkeypatch, ordered, removed, reason):
+    if ordered:
+        submit(site, draft(buy()))
+    folder = paths.PAPER/'inputs'/DAYS[0]
+    if removed:
+        shutil.rmtree(folder)
+    else:
+        (folder/'holdings.csv').write_text('bad')
+    clock(monkeypatch, DAYS[1])
+    publish(DAYS[1])
+    ledger = paper.settle()
+    if ordered:
+        assert ledger['blocked'] == dict(day=DAYS[1], reason=reason) and not ledger['days']
+        assert ledger['pending'] == [dict(signal_day=DAYS[0], reason=reason)]
+        with pytest.raises(daily.Skip, match='账户状态没核清'):
+            paper.pack()
+    else:
+        night, = ledger['ranking']['series']
+        assert (night['M'], night['status'], night['score']) == (None, 'missing', 0)
+        assert ledger['days'] == [DAYS[1]] and not ledger['blocked'] and paper.pack().is_dir()
+
+
+def test_start_without_pack_and_missing_start(market, monkeypatch):
+    shutil.rmtree(paths.PAPER)
+    clock(monkeypatch, DAYS[0], 17)
+    assert paper.settle() is None and not (paths.PAPER/'account.json').exists()
+    clock(monkeypatch, DAYS[1])
+    ledger = paper.settle()
+    assert ledger['account']['start'] == DAYS[0] and ledger['missed'] == DAYS[:1]
+    assert ledger['ranking']['series'][0]['status'] == 'missing'
+    (paths.PAPER/'hs300.csv').unlink()
+    monkeypatch.setattr(paper.net, 'get_json', lambda *_: {})
+    monkeypatch.setattr(paper.bars, 'load', lambda: market[market.date > DAYS[0]])
+    ledger = paper.settle()
+    assert ledger['blocked'] == dict(day=DAYS[0], reason='起始日不在日历里') and not ledger['days']
+
+
+def test_calendar_gap_day_80_and_absent_signal(market, monkeypatch):
+    dates = trading_days(83, datetime.fromisoformat(DAYS[0]).date())
+    dates.pop(80)
+    frame = make_bars(B, [10]*len(dates), days=dates)
+    monkeypatch.setattr(paper.bars, 'load', lambda: frame)
+    monkeypatch.setattr(paper.net, 'get_json', lambda *_: {})
+    clock(monkeypatch, dates[-1])
+    ledger = paper.settle()
+    assert ledger['days'] == dates[1:80] and ledger['blocked'] == dict(day=dates[80], reason='日历没核清')
+    for v in ledger['verdict'].values():
+        assert all(x in v['text'] for x in (dates[79], dates[80], '日历没核清', '不下结论'))
+    assert ledger['verdict']['ranking']['passed'] is None
+    record = dict(order=dict(signal_day=DAYS[1]))
+    result = paper._timeline([record], ledger['account'], market, [DAYS[0], DAYS[2]], {DAYS[2]: 100})
+    assert result[2:5] == ([], [dict(signal_day=DAYS[1], reason='信号日不在日历里')],
+                           dict(day=DAYS[1], reason='信号日不在日历里'))
+
+
+@pytest.mark.parametrize('cause', ['早于名单', '摘要', '待发布', '日线重做'])
+def test_pack_retries_whole_snapshot(market, monkeypatch, cause):
+    shutil.rmtree(paths.PAPER/'inputs'/DAYS[0])
+    marker = paths.DAILY/DAYS[0]/'published.txt'
+    loads, sleeps = [], []
+    def load():
+        loads.append(1)
+        if cause == '日线重做' and len(loads) == 1:
+            os.utime(paths.BARS, (1000000, 1000000))
+        return market
+    def sleep(seconds):
+        sleeps.append(seconds)
+        if cause == '待发布':
+            marker.write_text('等盘中页', encoding='utf-8')
+    monkeypatch.setattr(paper.bars, 'load', load)
+    monkeypatch.setattr(paper.time, 'sleep', sleep)
+    if cause == '早于名单':
+        os.utime(marker, (1000000, 1000000))
+    elif cause == '待发布':
+        marker.write_text('待发布', encoding='utf-8')
+    elif cause == '摘要':
+        copy = shutil.copyfile
+        def corrupt(src, dst):
+            copy(src, dst)
+            if dst.name == '复盘.md':
+                dst.write_text('wrong')
+        monkeypatch.setattr(shutil, 'copyfile', corrupt)
+    if cause in ('早于名单', '摘要'):
+        with pytest.raises(daily.Skip, match='复盘正在重做'):
+            paper.pack()
+        assert len(loads) == 3 and sleeps == [20, 20] and not list((paths.PAPER/'inputs').iterdir())
+    else:
+        folder = paper.pack()
+        assert len(loads) == (2 if cause == '日线重做' else 1) and sleeps == [20]
+        manifest = paper._read(folder/'manifest.json')
+        assert manifest['asof'].keys() == manifest['files'].keys() and manifest['asof']['state.json'] == DAYS[0]+' 收盘'
+        assert paper._rows(folder/'holdings.csv') == []
+
+
+def test_pack_holdings_and_late_receipt(market, site, monkeypatch):
+    submit(site, draft(buy(code=B)))
+    receipt = paths.PAPER/'orders'/f'{DAYS[0]}.receipt.json'
+    paper._write(receipt, dict(pushed=True, commit='abc', local_time=DAYS[0]+'T19:01:02+08:00'))
+    assert paper.settle()['pending'] == [dict(signal_day=DAYS[0], reason='待结算')]
+    clock(monkeypatch, DAYS[1])
+    publish(DAYS[1])
+    rows = paper._rows(paper.pack()/'holdings.csv')
+    assert [(r['code'], r['date']) for r in rows] == [(B,d) for d in DAYS[:2]]
+    o, = paper.settle()['orders']
+    assert o['evidence'] == '已推送，是否在 19:00 前以 Activity 页为准' and o['late_local'] and o['commit'] == 'abc'
+
+
+def test_shadow_legal_draw_risk_and_funnel():
+    leg = buy(max_price=99.90, stop=96.10)
+    state = dict(signal_close={A:99.90, B:2.50, C:1000}, equity=20000)
+    order = dict(draft(leg, leg), state=state, names={}, shadow=1, seed='abc')
+    funds = Decimal(20000)
+    assert paper._risk(Decimal('99.9'), Decimal('96.1'), 100, paper.FEES) == Decimal('395.01')
+    assert paper._risk(Decimal('2.50'), Decimal('2.40'), 4000, paper.FEES) == Decimal('415.00')
+    funnel = dict(sent=0, slot=0, cand=0, filled=0)
+    attempts = []
+    legs = paper._shadow_buys(order, {A}, funds, funds, paper.FEES, funnel, attempts)
+    assert [(b['code'], b['shares']) for b in legs] == [(B, 3800)]
+    assert funnel == dict(sent=2, slot=1, cand=1, filled=0)
+    assert attempts[1]['reason'] == '没名额'
+    paper._shadow_buys(order, {A}, Decimal(1), funds, paper.FEES, funnel, attempts)
+    assert attempts[-1]['reason'] == '没候选'
+    frame = make_bars(B, [2.5], days=[DAYS[1]])
+    quotes = {(DAYS[1], B): frame.to_dict('records')[0]}
+    result = paper.simulate({DAYS[1]: order}, quotes, DAYS[1:2], funds, paper.FEES, mechanical=True)
+    repeat = paper.simulate({DAYS[1]: order}, quotes, DAYS[1:2], funds, paper.FEES, mechanical=True)
+    assert result == repeat and result['funnel'] == dict(sent=2, slot=2, cand=2, filled=1)
+    assert all(t['planned_risk'] <= 400 and t['code'] != C for t in result['trades'])
+
+
+def test_ranking_stop_fractional_fees_and_limit():
+    frame = make_bars(A, [12.03, 12.03], days=DAYS[1:3], lows=[11, 10])
+    lookup = {(r['date'], A):r for r in frame.to_dict('records')}
+    def score():
+        return paper._rank_return(A, DAYS[0], DAYS[1], lookup, DAYS[1:3], {A:12}, paper.FEES, paper.RANKING)
+    # 按 12.03 开盘买，止损 11.19，卖出金额 9301.75，费 9.74；买入费 5.10。
+    assert score() == ((Decimal('9301.75') - Decimal('9.74') - Decimal('10005.10')) / Decimal('10005.10'), False)
+    lookup[DAYS[1], A]['open'] = 13.23
+    assert score() == (0, False)
+    lookup[DAYS[1], A]['preclose'] = 13
+    assert score() == (0, False)  # 目标日没涨停，但超过信号日上限
+    del lookup[DAYS[1], A]
+    assert score() == (0, True)
+
+
+def test_newey_west_and_rank_decisions():
+    assert paper._newey_west([], 5) == (None, None, None)
+    assert paper._newey_west([2.5], 5) == (2.5, None, None)
+    assert paper._newey_west([0]*6, 5) == (0, None, None)
+    se = (179/216)**.5
+    assert paper._newey_west([1, 2, 3, 4, 5, 6], 2) == pytest.approx((3.5, se, 3.5/se))
+    assert paper._t_crit(119, .05) == pytest.approx(1.65776, abs=.0001)
+    row = dict(status='valid', M=6, score=0, undetermined=False)
+    def verdict(rows):
+        return paper._rank_verdict(rows, paper.RANKING, 120, 120)
+    coverage = verdict([row, dict(row, M=None, status='missing'), dict(row, M=3), dict(row, M=0, status='empty')])
+    assert coverage['coverage'] == .5 and coverage['passed'] is None and '覆盖不足' in coverage['text']
+    for rows in ([], [row], [row]*3):
+        v = verdict(rows)
+        assert v['t'] is v['t_crit'] is v['passed'] is None
+    uncertain = verdict([dict(row, undetermined=True)])
+    assert uncertain['alt'] == dict(mean=None, t=None) and '待核' in uncertain['text']
+    for sign in (1, -1):
+        v = verdict([dict(row, score=sign*(1+i%2)) for i in range(120)])
+        assert v['passed'] == (sign == 1) and v['mean'] == sign*1.5
+
+
+def test_account_unknown_shadow_bounds():
+    account = dict(end_n=120, capital=20000)
+    shadow = dict(final=[20000, 21000, 19000, 18000], undetermined=[False, True, True, False])
+    agent = dict(equity=[20000], trades=[], undetermined=False)
+    v = paper._verdict(1, account, agent, shadow)
+    assert (v['k_min'], v['k_max'], v['k_est']) == (1, 3, None) and '1–3' in v['text']
+    v = paper._verdict(1, account, dict(agent, undetermined=True), shadow)
+    assert (v['k_min'], v['k_max'], v['k_est']) == (None, None, 2) and '暂估' in v['text']
+
+
+def test_fingerprint_coverage(monkeypatch):
+    first = paper._fingerprint()
+    with monkeypatch.context() as mp:
+        mp.setattr(paper.board, 'LIMIT', Decimal('1.11'))
+        assert paper._fingerprint() != first
+    seen = set()
+    original = paper.inspect.getsource
+    def getsource(func):
+        seen.add(func.__name__)
+        return original(func) + ('\n# test' if func is paper._validate else '')
+    monkeypatch.setattr(paper.inspect, 'getsource', getsource)
+    assert paper._fingerprint() != first
+    assert {'_validate', '_valid_price', '_sealed', '_check_copy', '_calendar', '_rank_return', '_rank_nights',
+            '_newey_west', '_t_crit', '_rank_verdict', 'limit_up', 'limit_down', '_index_curve'} <= seen
+
+
+def test_large_pool_ranking_reuses_scores_and_marks_only_valid_unknown(monkeypatch):
+    codes = [f'sh60000{i}' for i in range(6)]
+    account = dict(start=DAYS[0], fees=paper.FEES, ranking=paper.RANKING)
+    packs = {DAYS[0]:dict(signal_close=dict.fromkeys(codes, 10))}
+    orders = {DAYS[1]:dict(top5=codes[:5])}
+    lookup = {}
+    for code in codes[:5]:
+        frame = make_bars(code, [10, 10.5], days=DAYS[1:3])
+        lookup.update({(r['date'], code):r for r in frame.to_dict('records')})
+    actual, calls = paper._rank_return, []
+    def count(code, *args):
+        calls.append(code)
+        return actual(code, *args)
+    monkeypatch.setattr(paper, '_rank_return', count)
+    series = paper._rank_nights(DAYS[1:3], packs, orders, lookup, account, set())
+    valid, missing = series
+    assert calls == codes and valid['M'] == 6 and valid['undetermined'] and valid['stock_pending']
+    assert valid['top_mean'] > valid['pool_mean'] > 0 and valid['score'] == pytest.approx(valid['top_mean']/6)
+    assert missing['M'] is None and missing['score'] == 0 and not missing['undetermined']
+    assert paper._rank_nights(DAYS[1:3], packs, orders, lookup, account, set()) == series
+    missing, = paper._rank_nights(DAYS[1:2], packs, {}, lookup, account, set())
+    assert missing['M'] == 6 and missing['stock_pending'] and not missing['undetermined'] and missing['score'] == 0
+
+
+def test_pack_without_current_local_day(market, monkeypatch):
+    clock(monkeypatch, DAYS[1])
+    publish(DAYS[1])
+    monkeypatch.setattr(paper.bars, 'load', lambda: market[market.date != DAYS[1]])
+    with pytest.raises(daily.Skip, match='缺今天的市场日线'):
+        paper.pack()
+    assert not (paths.PAPER/'inputs'/DAYS[1]).exists()
