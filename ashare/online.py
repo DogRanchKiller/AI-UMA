@@ -11,14 +11,17 @@ from __future__ import annotations
 
 import base64
 import getpass
+import gzip
 import hashlib
 import hmac
 import json
 import os
 import re
 import secrets
+import socket
 import subprocess
 from datetime import datetime
+from time import monotonic
 
 from . import live, paths, run_status
 
@@ -77,14 +80,120 @@ def _last_line(text: str) -> str:
     return lines[-1][:300] if lines else '没有输出'
 
 
-def _git(*args, check: bool = True, timeout: int = 60) -> subprocess.CompletedProcess:
+def _git(*args, check: bool = True, timeout: float = 60, cwd=None) -> subprocess.CompletedProcess:
     # 计划任务里没人能点登录窗口：不弹窗、不等输入，凭据用 Git 凭据管理器里存着的
-    env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0', 'GCM_INTERACTIVE': 'never', 'LC_ALL': 'C'}
-    r = subprocess.run(['git', *args], cwd=paths.SITE, env=env, capture_output=True, text=True,
-                       encoding='utf-8', errors='replace', timeout=timeout)
+    env = {**os.environ, 'GIT_TERMINAL_PROMPT': '0', 'GCM_INTERACTIVE': 'never', 'LC_ALL': 'C',
+           'GIT_HTTP_LOW_SPEED_LIMIT': '1000', 'GIT_HTTP_LOW_SPEED_TIME': '30'}
+    proc = subprocess.Popen(['git', *args], cwd=cwd or paths.SITE, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace')
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # Git for Windows 的孙进程也持有输出管道，要在结束外壳之前收掉整棵树。
+        try:
+            if os.name == 'nt':
+                subprocess.run(['taskkill', '/T', '/F', '/PID', str(proc.pid)], timeout=3,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        finally:
+            proc.kill()
+            proc.wait()
+        raise
+    r = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
     if check and r.returncode:
         raise subprocess.SubprocessError(f'git {args[0]}：{_last_line(r.stderr or r.stdout)}')
     return r
+
+
+def _push(git=None, repo=None, github=None):
+    git = git or _git
+    repo = repo or paths.SITE
+    push = ('push', '--porcelain', '-q', 'origin', 'main')
+    behind = ('\t[rejected] (fetch first)', '\t[rejected] (non-fast-forward)')
+    rebased = False
+    options = [()]
+    deadline = monotonic() + 180
+
+    def remaining():
+        seconds = deadline - monotonic()
+        if seconds <= 0:
+            raise subprocess.TimeoutExpired('git push', 180)
+        return min(60, seconds)
+
+    for config in options:
+        try:
+            r = git(*config, *push, check=False, timeout=remaining())
+            if not rebased and any(line.startswith('!\t') and line.endswith(behind) for line in r.stdout.splitlines()):
+                git(*config, 'fetch', 'origin', 'main', timeout=remaining())
+                try:
+                    git('rebase', 'origin/main', timeout=remaining())
+                except subprocess.SubprocessError:
+                    if any((repo / '.git' / d).exists() for d in ('rebase-merge', 'rebase-apply')):
+                        git('rebase', '--abort')
+                        raise subprocess.SubprocessError('rebase 未完成，已中止并保留本地提交')
+                    raise
+                rebased = True
+                r = git(*config, *push, check=False, timeout=remaining())
+            if not r.returncode:
+                return
+            msg = _last_line(r.stderr or r.stdout)
+            if not any(word in r.stderr.lower() for word in ('failed to connect', 'could not resolve host',
+                       'timed out', 'connection reset', 'connection was reset', 'connection refused',
+                       'network is unreachable', 'schannel', 'ssl', 'tls', 'http2', 'early eof', 'remote end hung up')):
+                break
+        except subprocess.TimeoutExpired:
+            msg = '连接超时'
+        if monotonic() >= deadline:
+            break
+        if not config and (url() if github is None else github):
+            try:
+                ips = [a[4][0] for a in socket.getaddrinfo('github.com', 443, type=socket.SOCK_STREAM)]
+            except OSError:
+                ips = []
+            for ip in list(dict.fromkeys([*ips, '20.205.243.166', '140.82.113.3']))[:4]:
+                address = f'[{ip}]' if ':' in ip else ip
+                options.append(('-c', f'http.curloptResolve=github.com:443:{address}'))
+    raise subprocess.SubprocessError(f'推送失败，下次再推：{msg}')
+
+
+def _finished(log, result, msg):
+    log(msg)
+    try:
+        run_status.record('online', result, msg)
+    except Exception as exc:
+        log(f'记录线上状态失败：{exc}')
+    return result == 'ok'
+
+
+def retry_pending(log):
+    if not paths.SITE_KEY.is_file() or not (paths.SITE / '.git').exists():
+        return
+    try:
+        if _git('rev-parse', '--verify', '--quiet', 'refs/heads/main', check=False).returncode:
+            return
+        # 首次推送失败时没有跟踪分支，main 上已有的提交也要补推。
+        ref = 'refs/remotes/origin/main'
+        tracked = _git('rev-parse', '--verify', '--quiet', ref, check=False).returncode == 0
+        if tracked and not _git('rev-list', '-1', ref+'..refs/heads/main').stdout.strip():
+            return
+        _push()
+        _finished(log, 'ok', '线上页积压提交已补推')
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        _finished(log, 'error', f'线上页补推失败：{exc}')
+
+
+def site_files(data: dict, pages: dict | None, key: bytes, salt: str, iterations: int) -> dict:
+    def box(obj, compress=False):
+        plain = json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        header = {'v': 1, 'salt': salt, 'iter': iterations}
+        if compress:
+            plain = gzip.compress(plain, mtime=0)
+            header['z'] = 'gzip'
+        return json.dumps({**header, **seal(key, plain)}) + '\n'
+
+    files = {'index.html': live.page(online=True), 'data.json': box(data), '.nojekyll': ''}
+    if pages:
+        files['pages.json'] = box({'v': data['pages_v'], 'pages': pages}, compress=True)
+    return files
 
 
 def publish(data: dict, log, pages: dict | None = None) -> bool:
@@ -92,50 +201,23 @@ def publish(data: dict, log, pages: dict | None = None) -> bool:
 
     pages：页面名 → 整页 HTML（复盘、历史、体检、规则），用同一把钥匙加密成 pages.json，线上页点开对应栏目时才取。
     """
-    def finished(result, msg):
-        log(msg)
-        try:
-            run_status.record('online', result, msg)
-        except Exception as exc:
-            log(f'记录线上状态失败：{exc}')
-        return result == 'ok'
-
     if not paths.SITE_KEY.exists():
-        return finished('skip', '线上页没设密码，没有更新（设密码：python -m ashare password）')
+        return _finished(log, 'skip', '线上页没设密码，没有更新（设密码：python -m ashare password）')
     try:
         k = json.loads(paths.SITE_KEY.read_text(encoding='utf-8'))
         key = base64.b64decode(k['key'])
 
-        def box(obj) -> str:
-            plain = json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-            return json.dumps({'v': 1, 'salt': k['salt'], 'iter': k['iter'], **seal(key, plain)}) + '\n'
+        files = site_files(data, pages, key, k['salt'], k['iter'])
         if not (paths.SITE / '.git').exists():
             paths.SITE.mkdir(parents=True, exist_ok=True)
             _git('init', '-q', '-b', 'main')
             _git('remote', 'add', 'origin', _remote())
-        files = {'index.html': live.page(online=True), 'data.json': box(data), '.nojekyll': ''}
-        if pages:
-            files['pages.json'] = box(pages)
         for name, body in files.items():
             (paths.SITE / name).write_text(body, encoding='utf-8', newline='\n')
         _git('add', '--', *files)
         if _git('diff', '--cached', '--quiet', check=False).returncode:
             _git('commit', '-q', '-m', f'更新 {datetime.now():%m-%d %H:%M}')
-        push = ('push', '--porcelain', '-q', 'origin', 'main')
-        r = _git(*push, check=False, timeout=180)
-        behind = ('\t[rejected] (fetch first)', '\t[rejected] (non-fast-forward)')
-        if r.returncode and any(line.startswith('!\t') and line.endswith(behind) for line in r.stdout.splitlines()):
-            _git('fetch', 'origin', 'main', timeout=180)
-            try:
-                _git('rebase', 'origin/main')
-            except subprocess.SubprocessError:
-                if any((paths.SITE / '.git' / d).exists() for d in ('rebase-merge', 'rebase-apply')):
-                    _git('rebase', '--abort')
-                    return finished('error', '线上页推送失败：rebase 未完成，已中止并保留本地提交，下次再推')
-                raise
-            r = _git(*push, check=False, timeout=180)
+        _push()
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-        return finished('error', f'线上页没更新成功：{exc}')
-    if r.returncode:
-        return finished('error', f'线上页推送失败，下次再推：{_last_line(r.stderr)}')
-    return finished('ok', '线上页已推送' + (f'：{url()}' if url() else ''))
+        return _finished(log, 'error', f'线上页没更新成功：{exc}')
+    return _finished(log, 'ok', '线上页已推送' + (f'：{url()}' if url() else ''))

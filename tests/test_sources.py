@@ -16,7 +16,7 @@ def api(monkeypatch):
     def fake(url, params):
         d = params['date']
         rows = [ROW, {**ROW, 'c': '300001', 'm': 0}] if d in ('20261203', '20261204', '20261205') else []
-        return {'data': {'qdate': 20261204, 'pool': rows}}
+        return {'rc': 0, 'data': {'qdate': 20261204, 'pool': rows, 'tc': len(rows)}}
     monkeypatch.setattr(sources, 'get_json', fake)
 
 
@@ -36,12 +36,16 @@ def test_pool_refetches_until_clean(monkeypatch):
     replies = [dirty, dirty, clean]
     monkeypatch.setattr(sources, 'POOL_WAIT', 0)
     monkeypatch.setattr(sources, 'get_json',
-                        lambda url, params: {'data': {'qdate': 20261204, 'tc': 2, 'pool': replies.pop(0)}})
+                        lambda url, params: {'rc': 0, 'data': {'qdate': 20261204, 'tc': 2, 'pool': replies.pop(0)}})
     assert sources.pool('zt', date(2026, 12, 3))[1]['code'].tolist() == ['sh600001', 'sh600002']
     assert not replies
-    monkeypatch.setattr(sources, 'get_json', lambda url, params: {'data': {'qdate': 20261204, 'tc': 2, 'pool': dirty}})
-    with pytest.raises(sources.PoolError):
+    monkeypatch.setattr(sources, 'get_json', lambda url, params: {'rc': 0, 'data': {'qdate': 20261204, 'tc': 2, 'pool': dirty}})
+    with pytest.raises(sources.PoolError) as dirty_error:
         sources.pool('zt', date(2026, 12, 3))
+    assert dirty_error.value.queryable
+    with pytest.raises(sources.PoolError) as stale_error:
+        sources.pool('zt', date(2026, 12, 5))
+    assert not stale_error.value.queryable
 
 
 @pytest.fixture

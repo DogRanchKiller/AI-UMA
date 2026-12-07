@@ -1,0 +1,64 @@
+[
+  {
+    "height": 3,
+    "code_list": [
+      {
+        "code": "000536",
+        "market_id": 33,
+        "continue_num": 3
+      },
+      {
+        "code": "600198",
+        "market_id": 17,
+        "continue_num": 3
+      },
+      {
+        "code": "603232",
+        "market_id": 17,
+        "continue_num": 3
+      }
+    ],
+    "number": 3
+  },
+  {
+    "height": 2,
+    "code_list": [
+      {
+        "code": "000545",
+        "market_id": 33,
+        "continue_num": 2
+      },
+      {
+        "code": "000555",
+        "market_id": 33,
+        "continue_num": 2
+      },
+      {
+        "code": "001255",
+        "market_id": 33,
+        "continue_num": 2
+      },
+      {
+        "code": "002226",
+        "market_id": 33,
+        "continue_num": 2
+      },
+      {
+        "code": "002268",
+        "market_id": 33,
+        "continue_num": 2
+      },
+      {
+        "code": "603169",
+        "market_id": 17,
+        "continue_num": 2
+      },
+      {
+        "code": "688489",
+        "market_id": 17,
+        "continue_num": 2
+      }
+    ],
+    "number": 7
+  }
+]

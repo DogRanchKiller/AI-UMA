@@ -1,11 +1,13 @@
 import json
+import os
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 
 import pandas as pd
 import pytest
 
 from ashare import __main__ as cli
-from ashare import bars, board, daily, paths, report, sources, web
+from ashare import bars, board, daily, paths, report, sources, themes, web
 from helpers import make_bars, trading_days
 
 DAYS = trading_days(41)
@@ -18,19 +20,24 @@ def env(tmp_path, monkeypatch):
     for name, rel in (('DATA', 'data'), ('BARS', 'data/bars.csv.gz'), ('DAILY', 'data/daily'),
                       ('PICKS', 'data/picks.csv'), ('TRACK', 'data/track.csv'), ('LOG', 'data/run.log'),
                       ('NOTES', 'data/notes.json'), ('SITE', 'data/site'), ('SITE_KEY', 'data/site_key.json'),
-                      ('REPORTS', '复盘')):
+                      ('REPORTS', '复盘'), ('PAPER', 'data/paper')):
         monkeypatch.setattr(paths, name, tmp_path / rel)
     monkeypatch.setattr(daily, 'INFO', tmp_path / 'data/info.csv')
     monkeypatch.setattr(daily, 'RULES', tmp_path / 'data/rules.csv')
     monkeypatch.setattr(daily, 'CHECKUP_TOTAL', tmp_path / 'data/checkup_total.csv')
     monkeypatch.delenv('ASHARE_REPORT_COPY_DIR', raising=False)
     monkeypatch.setattr(daily, 'MIN_SNAPSHOT', 1)
+    monkeypatch.setattr(daily.regime, 'stale', lambda *_: False)
     hist = pd.concat([make_bars(c, [10.0] * len(HIST), days=HIST) for c in CODES], ignore_index=True)
     bars.save(bars.upsert(bars.load(), hist))
     monkeypatch.setattr(sources, 'trade_days', lambda beg, end: [date.fromisoformat(d) for d in DAYS
                                                                 if beg <= date.fromisoformat(d) <= end])
     monkeypatch.setattr(sources, 'pool', lambda kind, day: (None, pd.DataFrame()))
+    monkeypatch.setattr(themes.net, 'get_json', lambda *args: {'status_code': 1, 'status_msg': '离线夹具'})
+    monkeypatch.setattr(sources, 'index_quotes', lambda day: None)
+    monkeypatch.setattr(sources, 'sina_flow', lambda: sources.parse_sina_flow([]))
     monkeypatch.setattr(bars, 'fetch_days', lambda *a, **k: pd.DataFrame(columns=bars.COLS[:-1]))
+    monkeypatch.setattr(themes, 'fetch', lambda day: None)
     return tmp_path
 
 
@@ -51,11 +58,98 @@ def _pool_has(monkeypatch, day, snap):
     """day 的东财涨停池取得到：snap 里涨停的票，都是首板、09:35 封板。别的池子、别的日子照旧取不到。"""
     zt = snap[snap['pct'] >= 10.0][['code', 'name', 'close', 'pct', 'amount', 'industry']].assign(
         boards=1, first_seal='09:35', last_seal='09:35', seal_fund=1e7, breaks=0, turnover=2.0, float_mv=1e9)
-    monkeypatch.setattr(sources, 'pool', lambda kind, d: (d, zt) if kind == 'zt' and d == day else (None, pd.DataFrame()))
+    empty = zt.iloc[:0].assign(y_boards=1)
+    empty.attrs['empty_pool'] = True
+    monkeypatch.setattr(sources, 'pool', lambda kind, d: (d, zt) if kind == 'zt' and d == day else (None, empty))
 
 
 def _summary(day):
     return json.loads((paths.day_dir(day) / 'summary.json').read_text(encoding='utf-8'))
+
+
+def test_picks_and_md_show_order_and_cut_prices(env, monkeypatch):
+    snap = _snap()
+    b = bars.upsert(bars.load(), bars.from_snapshot(snap, TODAY))
+    rule = dict(setup='first', kind='all', cond='全部', entry='dip', exit='weak', stop=-.07, status='observe')
+    cfg = dict(date=str(TODAY), dip=.97, through=.003, rules=[rule])
+    monkeypatch.setattr(daily.frozen, 'load', lambda: cfg)
+    r = daily.process_day(TODAY, daily._features(b), snap, pools={})
+    picks = daily._read_csv(paths.day_dir(TODAY) / 'picks.csv')
+    first = picks[picks['list'] == 'first']
+    assert first[['trigger_price', 'trigger_cut']].iloc[0].tolist() == [10.67, 10.64]
+    mixed = pd.concat([first, first.assign(trigger_price=None, trigger_cut=None)])
+    table = report._table(mixed, report.FIRST_COLS)
+    assert '触发价 / 穿价' in table[0] and '10.67 / 10.64' in table[2] and table[3].endswith('— |')
+    assert table.count(report.TRIGGER_NOTE) == 1
+    empty = report._table(r['lists']['first'].assign(trigger_price=None, trigger_cut=None), report.FIRST_COLS)
+    assert '触发价' not in empty[0] and report.TRIGGER_NOTE not in empty
+
+
+@pytest.mark.parametrize('problem', ['gbk', 'date', 'side', 'locked'])
+def test_ledger_error_does_not_block_process_day(env, monkeypatch, problem):
+    if problem == 'locked' and os.name != 'nt':
+        pytest.skip('此用例验证 Windows 打开文件时不允许替换')
+    snap = _snap()
+    f = daily._features(bars.upsert(bars.load(), bars.from_snapshot(snap, TODAY)))
+    cfg = dict(date=HIST[0], rules=[], seed=0, sample=0.)
+    monkeypatch.setattr(daily.frozen, 'load', lambda: cfg)
+    ledger = paths.DATA/'frozen_track.csv'
+    row = dict(date='2026/12/7' if problem == 'date' else HIST[-1], id=0,
+               side='其他' if problem == 'side' else 'calendar', status='已观察')
+    pd.DataFrame([row]).to_csv(ledger, encoding='gbk' if problem == 'gbk' else 'utf-8-sig', index=False)
+    original = ledger.read_bytes()
+    with ledger.open('rb') if problem == 'locked' else nullcontext():
+        daily.process_day(TODAY, f, snap, pools={})
+    error = _summary(TODAY)['frozen_error']
+    if problem in ('date', 'side'):
+        assert 'frozen_track.csv 格式不对' in error and '没有改动账本' in error
+    elif problem == 'locked':
+        assert 'PermissionError' in error
+    else:
+        assert 'UnicodeDecodeError' in error
+    picks = pd.read_csv(paths.day_dir(TODAY)/'picks.csv')
+    assert picks.loc[picks['list'] == 'first', 'code'].tolist() == [CODES[0]]
+    assert '冻结账出错' in paths.LOG.read_text(encoding='utf-8')
+    assert ledger.read_bytes() == original
+
+
+@pytest.mark.parametrize('net', [(5e7, -1e7, 2e6), (5e7, None, 2e6)])
+def test_close_retries_frozen_error_from_saved_snapshot(env, monkeypatch, net):
+    snap = _snap(net=net)
+    _use(monkeypatch, snap)
+    _pool_has(monkeypatch, TODAY, snap)
+    monkeypatch.setattr(daily, '_catch_up', lambda *args, **kwargs: None)
+    daily.close(now=_at(TODAY, 15, 40))
+    directory = paths.day_dir(TODAY)
+    previous = _summary(TODAY)
+    previous['frozen_error'] = 'PermissionError：账本被占用'
+    daily._write_text(json.dumps(previous), directory/'summary.json')
+    if None not in net:
+        monkeypatch.setattr(daily, 'take_snapshot', lambda *a: pytest.fail('快照完整时不应重取'))
+    assert daily.close(now=_at(TODAY, 18)) == TODAY
+    assert '冻结账没记上' in paths.LOG.read_text(encoding='utf-8')
+    assert 'frozen_error' not in _summary(TODAY)
+
+
+def test_old_header_ledger_migrates_with_observation_context(env, monkeypatch):
+    ledger = paths.DATA/'frozen_track.csv'
+    original = 'date,id,side,code,target,status,entry_price,sold,ret\r\n'.encode('utf-8-sig')
+    assert len(original) == 57
+    ledger.write_bytes(original)
+    cfg = dict(date=HIST[-3], evaluation=dict(start=HIST[-2], window_days=60), rules=[], seed=0, sample=0.)
+    monkeypatch.setattr(daily.frozen, 'load', lambda: cfg)
+    snap = _snap()
+    f = daily._features(bars.upsert(bars.load(), bars.from_snapshot(snap, TODAY)))
+    for _ in range(2):
+        summary = daily.process_day(TODAY, f, snap, pools={})['summary']
+    table = pd.read_csv(ledger)
+    assert table.columns.tolist() == daily.frozen.FIELDS and table.columns[-2:].tolist() == ['mood', 'note']
+    assert not table.duplicated(['date', 'id', 'side', 'code']).any()
+    observed = table[table.status == '已观察'].iloc[0]
+    assert observed.date == str(TODAY) and observed.mood == summary['mood']
+    assert summary['source'] in observed.note and '涨停池、炸板池、跌停池、昨日涨停池' in observed.note
+    skipped = table[table.status == '仅有行情']
+    assert len(skipped) == 2 and skipped[['mood', 'note']].isna().all().all()
 
 
 def test_close_waits_for_market_close(env, monkeypatch):
@@ -82,8 +176,20 @@ def test_close_end_to_end_then_skip_on_holiday(env, monkeypatch):
     b = bars.load()
     assert b['date'].max() == str(TODAY) and len(b) == len(CODES) * len(DAYS)
     # 第二天的快照还是这一天（休市）：已经整理过、涨停池也存下了，就跳过
+    monkeypatch.setattr(sources, 'snapshot_qq', lambda codes: _snap().assign(net_main=float('nan'), industry=''))
     with pytest.raises(daily.Skip):
         daily.close(now=datetime(TODAY.year, TODAY.month, TODAY.day, 20) + pd.Timedelta(days=1))
+
+
+def test_close_survives_theme_errors(env, monkeypatch):
+    def broken(day):
+        raise ConnectionError('同花顺连不上')
+    monkeypatch.setattr(themes, 'fetch', broken)
+    _use(monkeypatch, _snap())
+    _pool_has(monkeypatch, TODAY, _snap())
+    assert daily.close(now=_at(TODAY, 15, 40)) == TODAY
+    assert (env / '复盘' / '最新.html').exists()
+    assert '同花顺连不上' in (env / 'data' / 'run.log').read_text(encoding='utf-8')
 
 
 @pytest.fixture
@@ -159,7 +265,7 @@ def test_live_page_carries_list_and_notes(env, monkeypatch):
 def test_midday_split_shows_in_close(env, monkeypatch):
     noon = datetime.combine(TODAY, datetime.min.time()).replace(hour=11, minute=35)
     _use(monkeypatch, _snap(net=(8e7, 1e7, 0.0)))
-    daily.midday(now=noon)
+    daily.midday(clock=lambda:noon)
     assert (env / 'data' / 'daily' / str(TODAY) / 'midday.csv').exists()
     _use(monkeypatch, _snap())
     daily.close(now=noon.replace(hour=15, minute=40))
@@ -183,7 +289,7 @@ def test_note_rejected_on_holiday_or_without_evidence(env, monkeypatch):
     saved = paths.NOTES.read_bytes()
     text = env / 'note.txt'
     text.write_text('点评', encoding='utf-8')
-    monkeypatch.setattr(sources, 'trade_days', lambda beg, end: [date(2026, 12, 4)])
+    monkeypatch.setattr(sources, 'trade_days', lambda beg, end: sources.TradeDays([date(2026, 12, 4)],day))
     assert cli.main(['note', 'noon', str(text)]) == 1
     assert '不是交易日，不写点评' in paths.LOG.read_text(encoding='utf-8')
     assert paths.NOTES.read_bytes() == saved
@@ -217,7 +323,7 @@ def test_midday_and_auction_windows(env, monkeypatch):
 def test_midday_log_excludes_st(env, monkeypatch):
     snap = _snap(net=(2e8, 1e8, -7e8)).assign(name=['甲', '乙', '*ST丙'])
     _use(monkeypatch, snap)
-    daily.midday(now=_at(TODAY, 11, 35))
+    daily.midday(clock=lambda:_at(TODAY, 11, 35))
     assert '主板主力净额 +3.0 亿' in paths.LOG.read_text(encoding='utf-8')
 
 
@@ -321,6 +427,39 @@ def test_tencent_fallback_when_eastmoney_down(env, monkeypatch):
         daily.midday(now=datetime.combine(TODAY, datetime.min.time()).replace(hour=11, minute=40))
 
 
+def test_snapshot_ignores_future_rows(env, monkeypatch):
+    valid = _snap(day=date(2026, 12, 4))
+    future = valid.iloc[:1].assign(code='sh600002', trade_date=date(2027, 1, 1))
+    info = pd.DataFrame({'code': [*CODES, 'sh600002', 'sh600003', 'sh600004']})
+    monkeypatch.setattr(daily, 'load_info', lambda: info)
+    monkeypatch.setattr(sources, 'snapshot', lambda: future)
+    monkeypatch.setattr(sources, 'snapshot_qq', lambda codes: pd.concat([valid, future], ignore_index=True))
+    snap, src = daily.take_snapshot(today=date(2026, 12, 7))
+    assert src.startswith('腾讯')
+    pd.testing.assert_frame_equal(snap, valid)
+
+
+def test_snapshot_rejects_sparse_tencent(env, monkeypatch):
+    info = pd.DataFrame({'code': CODES})
+    monkeypatch.setattr(daily, 'load_info', lambda: info)
+    monkeypatch.setattr(sources, 'snapshot', lambda: pd.DataFrame())
+    monkeypatch.setattr(sources, 'snapshot_qq', lambda codes: _snap(day=date(2026, 12, 4)).iloc[:1])
+    with pytest.raises(ValueError, match=r'腾讯.*只有 1 只，平时约 3 只'):
+        daily.take_snapshot(today=date(2026, 12, 7))
+
+
+def test_snapshot_uses_eastmoney_at_95_percent(monkeypatch):
+    info = pd.DataFrame({'code': [f'sh{600000 + i}' for i in range(20)]})
+    valid = info.iloc[:19].assign(trade_date=date(2026, 12, 7))
+    future = info.iloc[19:].assign(trade_date=date(2027, 1, 1))
+    monkeypatch.setattr(daily, 'load_info', lambda: info)
+    monkeypatch.setattr(sources, 'snapshot', lambda: pd.concat([valid, future]))
+    monkeypatch.setattr(sources, 'snapshot_qq', lambda codes: pytest.fail('东财已够数，不应取腾讯'))
+    snap, src = daily.take_snapshot(today=date(2026, 12, 7))
+    assert src == '东财'
+    pd.testing.assert_frame_equal(snap, valid)
+
+
 def test_update_info_dedupes_codes(env):
     """多个涨停池拼起来会有重复代码；旧 info 里有重复也不能崩。"""
     daily._write_csv(pd.DataFrame({'code': ['sh600001', 'sh600001'], 'name': ['甲', '甲'],
@@ -360,10 +499,11 @@ def test_second_close_keeps_better_source(env, monkeypatch):
     market = pd.read_csv(env / 'data' / 'daily' / str(TODAY) / 'market.csv', encoding='utf-8-sig')
     assert market['net_main'].notna().all()
 
-    daily.close(now=_at(TODAY, 18), force=True)                     # 强制重做：现在是腾讯的结果
-    assert (env / 'data' / 'daily' / str(TODAY) / 'source.txt').read_text(encoding='utf-8').startswith('腾讯')
+    daily.close(now=_at(TODAY, 18), force=True)
+    assert (env / 'data' / 'daily' / str(TODAY) / 'source.txt').read_text(encoding='utf-8') == '东财'
     _use(monkeypatch, _snap())
-    assert daily.close(now=_at(TODAY, 19)) == TODAY                 # 东财恢复：重做
+    with pytest.raises(daily.Skip):
+        daily.close(now=_at(TODAY, 19))
     assert (env / 'data' / 'daily' / str(TODAY) / 'source.txt').read_text(encoding='utf-8') == '东财'
 
 
@@ -378,18 +518,29 @@ def test_missed_days_are_caught_up(env, monkeypatch):
     assert (env / '复盘' / '最新.md').read_text(encoding='utf-8').startswith(f'# {prev.month}月{prev.day}日')
 
 
-def test_gap_hints_from_rules(env):
-    base = dict(kind='gap', exit='weak', stop=-0.07, stable=True, early=1.0, late=0.8, base_early=0.1,
-                base_late=0.0, win=50.0, hold=1.2)
-    res = pd.DataFrame([base | dict(setup='first', cond='高开', entry='open', sure=True, score=0.8),
-                        base | dict(setup='first', cond='高开', entry='board', sure=False, score=2.0),
-                        base | dict(setup='breakout', cond='低开', entry='board', sure=False, score=0.5)])
-    daily._write_csv(res, daily.RULES)
-    rows = pd.DataFrame({'list': ['first', 'first', 'breakout', 'ladder'], 'label': ['高开', '平开', '低开', '高开']})
-    hints = daily.gap_hints(rows)
-    assert hints['first'][0].startswith('平开：历史上没有') and '次日开盘买，' in hints['first'][1]
-    assert '次日涨停时打板＊' in hints['breakout'][0]
-    assert hints['ladder'] == ['高开：历史上没有站得住的做法']
+def test_close_does_not_compute_daily_regime(env, monkeypatch):
+    monkeypatch.setattr(daily.regime.Picker, 'choose', lambda *a: pytest.fail('盘后不挑做法'))
+    _use(monkeypatch, _snap())
+    _pool_has(monkeypatch, TODAY, _snap())
+    daily.close(force=True, now=_at(TODAY, 15, 40))
+    assert 'regime' not in json.loads((paths.day_dir(TODAY)/'summary.json').read_text(encoding='utf-8'))
+
+
+def test_skipped_close_retries_existing_commit(env, monkeypatch):
+    from subprocess import CompletedProcess
+    from ashare import online, run_status
+    monkeypatch.setattr(daily, 'close', lambda **kw: (_ for _ in ()).throw(daily.Skip('已经整理过')))
+    (paths.SITE / '.git').mkdir(parents=True)
+    paths.SITE_KEY.touch()
+    pushed = []
+    def git(*args, **kw):
+        if args[0] == 'push':
+            pushed.append(args)
+            return CompletedProcess(args, 1, '', 'Authentication failed')
+        return CompletedProcess(args, 0, 'abc', '')
+    monkeypatch.setattr(online, '_git', git)
+    assert cli.main(['close']) == 0 and len(pushed) == 1
+    assert run_status.status()['online']['result'] == 'error'
 
 
 def test_bad_zt_pool_rebuilt_from_next_day(env, monkeypatch):
@@ -456,7 +607,8 @@ def test_close_retries_missing_zb(env, monkeypatch):
         if day == TODAY and kind == 'yzt':
             return day, snap.iloc[:1].assign(y_boards=1)
         if day == TODAY and kind == 'zb':
-            return None, pd.DataFrame(columns=['code'])
+            empty = pd.DataFrame(columns=['code']); empty.attrs['empty_pool'] = True
+            return None, empty
         return pool(kind, day)
 
     def missing_zb(kind, day):
@@ -529,5 +681,5 @@ def test_redo_tries_one_day_while_pool_is_down(env, monkeypatch):
     monkeypatch.setattr(sources, 'pool', pool)
     _use(monkeypatch, _snap())
     daily.close(now=_at(TODAY, 15, 40))
-    assert asked == [window[0], str(TODAY)]
+    assert asked == [str(TODAY), window[0]]
     assert (env / '复盘' / '最新.md').read_text(encoding='utf-8').startswith(f'# {TODAY.month}月{TODAY.day}日')

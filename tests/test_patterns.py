@@ -52,6 +52,23 @@ def test_first_board_needs_enough_history():
     assert f['zt'].iloc[-1] and not f['first'].iloc[-1]
 
 
+def test_ipo_without_limits_first_five_sessions_and_old_regime():
+    from ashare import rules, trend
+    days = trading_days(6, pd.Timestamp('2026-05-15').date())
+    bars = make_bars('sz001393',[120.67,95.26,104.79,104.79,104.79,115.27], days=days)
+    bars.loc[2,['open','low','high']] = 104.79
+    market = make_bars('sh600001',[10.]*7,days=['2026-05-14',*days])
+    f = rules.prepare(_f(market,bars)); g = f[f.code == 'sz001393']
+    assert not g.dt.iloc[1] and g.close_fill.iloc[1] == 95.26
+    assert not g.iloc[:5][['zt','dt','locked','one_word','touch','open_lu']].any().any()
+    assert g.zt.iloc[5] and patterns.outcomes(f,[g.index[1]]).buy.item() == 1
+    assert trend.cards(pd.concat([market,bars]), ['sz001393'],days[-1])['sz001393']['zt'] == [False]*5+[True]
+    days = ['2023-04-06','2023-04-07','2023-04-10']
+    old = make_bars('sz001393',[11.,12.1],days=days[1:]); old.loc[0,'preclose']=10.
+    f = _f(make_bars('sh600001',[10.]*3,days=days),old)
+    assert f[f.code=='sz001393'].zt.tolist() == [False,True]
+
+
 def test_ladder_and_top_need_enough_history():
     """上市不满 30 个交易日的连板（新股开板前的一字板）不算连板，也不占当天最高板。"""
     days = trading_days(37)
@@ -164,20 +181,20 @@ def test_limit_down_locked_day_is_skipped():
 def test_close_orders_wait_for_tradable_open_even_after_limit():
     f, r = _trade([10, 11, 9.9, 8.91, 9.4], opens=[10, 10, 10.5, 9, 9.2])
     assert r['hold'] == 2 and r['exit'] == '收盘卖（跌停顺延开盘卖）'
-    assert r['rule'] == pytest.approx(-0.102) and r['d2'] == pytest.approx(-0.102)
-    assert r['d3'] == pytest.approx(-0.082)
+    assert r['rule'] == pytest.approx(-0.103) and r['d2'] == pytest.approx(-0.103)
+    assert r['d3'] == pytest.approx(-0.083)
     _, truncated = _trade([10, 11, 9.9, 8.91], opens=[10, 10, 10.5, 9])
     assert math.isnan(truncated.d3)
     # 原始开盘价只要求严格高于跌停价；0.001 容差只属于收盘封板判定。
     _, above = _trade([10, 11, 9.9, 9.4], opens=[10, 10, 10.5, 8.9105])
-    assert above['rule'] == pytest.approx(-0.11095)
+    assert above['rule'] == pytest.approx(-0.11195)
 
 
 def test_holding_cap_order_survives_locked_day():
     closes = [10, 10, 11, 12.1, 13.31, 14.64, 16.10, 17.71, 19.48, 21.43, 23.57, 21.21, 21.6]
     _, r = _trade(closes, opens=[10] + closes[:10] + [21.21, 21.5])
     assert r['exit'] == '满10天（跌停顺延开盘卖）' and r['hold'] == 11
-    assert r['rule'] == pytest.approx(1.148)
+    assert r['rule'] == pytest.approx(1.147)
 
 
 def test_suspension_blocks_entry_but_not_exit():
@@ -185,7 +202,7 @@ def test_suspension_blocks_entry_but_not_exit():
     f = _f(make_bars('a', [10, 10, 10.4], days=[days[0], days[1], days[3]]),
            make_bars('b', [10] * 4))
     r = patterns.outcomes(f, [0, 1])
-    assert r.loc[0, 'rule'] == pytest.approx(0.038)
+    assert r.loc[0, 'rule'] == pytest.approx(0.037)
     assert r.loc[1, 'buy'] == 0 and r.loc[1, 'exit'] == '次日停牌，买不进'
     assert math.isnan(r.loc[1, 'gap'])
 

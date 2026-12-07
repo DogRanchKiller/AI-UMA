@@ -1,0 +1,135 @@
+"""仅备份每日复盘的公开行情数据和用户点评到指定私库。"""
+import filecmp
+import json
+import re
+import shutil
+import subprocess
+from datetime import date
+from functools import partial
+from pathlib import Path
+
+from . import online, paths, run_status
+
+REMOTE = 'https://github.com/DogRanchKiller/ashare-data.git'
+FILES = ('notes.json','picks.csv','track.csv','info.csv','frozen_rules.json','frozen_track.csv','frozen_impl.json')
+DAILY = {'market.csv','picks.csv','summary.json','zt.csv','zb.csv','dt.csv','yzt.csv','midday.csv',
+         'auction.csv','auction_picks.csv','source.txt','midday_source.txt','zt.empty','zb.empty','dt.empty','yzt.empty',
+         'zt_rebuilt','zt.ths','zb.ths','dt.ths','published.txt'}
+
+
+def _paper_files():
+    root = paths.DATA / 'paper'
+    files = [root / name for name in ('account.json', 'ledger.json', 'settled.csv', 'corrections.csv')]
+    files.extend(root.glob('inputs/????-??-??/manifest.json'))
+    files.extend(p for p in root.glob('orders/*.json')
+                 if re.fullmatch(r'\d{4}-\d\d-\d\d(?:\.receipt)?\.json', p.name))
+    return files
+
+
+def sync_paper(log):
+    if not (paths.DATA / 'backup_enabled').is_file():
+        return {'pushed': False, 'commit': None, 'error': '没开备份'}
+    repo = paths.DATA / 'backup'
+    git = partial(online._git, cwd=repo)
+    commit = None
+    try:
+        if not (repo / '.git').is_dir():
+            repo.mkdir(exist_ok=True)
+            git('init', '-q', '-b', 'main')
+            git('remote', 'add', 'origin', REMOTE)
+        if git('remote', 'get-url', '--push', 'origin').stdout.strip() != REMOTE:
+            raise ValueError('备份仓库的推送地址不符')
+        files = []
+        for src in _paper_files():
+            if src.is_file() and src.resolve() == src.absolute():
+                rel = src.relative_to(paths.DATA)
+                dst = repo / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+                files.append(rel.as_posix())
+        day = max(Path(p).stem for p in files if re.fullmatch(r'paper/orders/[\d-]{10}\.json', p))
+        git('add', '--', *files)
+        if git('diff', '--cached', '--quiet', '--', *files, check=False).returncode:
+            git('commit', '-q', '-m', f'模拟单 {day}', '--', *files)
+        # 推送失败时本地提交还在，之后 auction、midday、close 等命令末尾的 sync 会补推；记下提交号，好去 GitHub 上核对补推时间
+        commit = git('rev-parse', 'HEAD').stdout.strip()
+        online._push(git, repo, True)
+        return {'pushed': True, 'commit': commit, 'error': None}
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        log(f'模拟单备份失败：{exc}')
+        return {'pushed': False, 'commit': commit, 'error': str(exc)}
+
+
+def sync(log, day=None, *, note=False):
+    repo = paths.DATA / 'backup'
+    if not (paths.DATA / 'backup_enabled').is_file():
+        if day is not None:
+            msg = '没开备份（缺 data/backup_enabled）'
+            log(msg)
+            try:
+                run_status.record('backup', 'skip', msg)
+            except OSError as exc:
+                log(f'备份状态记录失败：{exc}')
+        return
+    if day is None and not note and not (repo/'.git').is_dir():
+        return
+    git = partial(online._git, cwd=repo)
+    try:
+        if not (repo/'.git').is_dir():
+            repo.mkdir(exist_ok=True)
+            git('init','-q','-b','main')
+            git('remote','add','origin',REMOTE)
+        if git('remote','get-url','--push','origin').stdout.strip() != REMOTE:
+            raise ValueError('备份仓库的推送地址不符')
+        # git add 前失败时还没有待推的提交，需要记住下次重扫白名单。
+        pending = repo / '.git' / 'ashare-daily-pending'
+        if not note and day is None and pending.is_file():
+            day = date.fromisoformat(pending.read_text(encoding='ascii'))
+        if note:
+            if paths.NOTES.resolve() != paths.NOTES.absolute():
+                raise ValueError('点评文件不是本地普通文件')
+            content = paths.NOTES.read_bytes()
+            note_day = date.fromisoformat(json.loads(content)['day'])
+            rel = Path('notes') / f'{note_day}.json'
+            (repo / rel.parent).mkdir(exist_ok=True)
+            (repo / rel).write_bytes(content)
+            git('add', '--', rel.as_posix())
+            message = f'备份点评 {note_day}'
+        elif day is not None:
+            tmp = pending.with_suffix('.tmp')
+            tmp.write_text(str(day), encoding='ascii')
+            tmp.replace(pending)
+            files = [paths.DATA / name for name in FILES]
+            files += _paper_files()
+            files += [p for p in paths.DAILY.glob('????-??-??/*') if p.name in DAILY]
+            files += [p for p in (paths.DATA/'themes').glob('*.csv') if re.fullmatch(r'\d{4}-\d\d-\d\d(?:_blocks)?\.csv',p.name)]
+            added = []
+            for src in files:
+                if not src.is_file() or src.resolve() != src.absolute():
+                    continue
+                rel = src.relative_to(paths.DATA); dst = repo / rel
+                if not dst.exists() or not filecmp.cmp(src,dst,shallow=False):
+                    dst.parent.mkdir(parents=True,exist_ok=True)
+                    shutil.copyfile(src,dst)
+                added.append(rel.as_posix())
+            for i in range(0,len(added),100):
+                git('add','--',*added[i:i+100])
+            message = f'备份 {day}'
+        if (note or day is not None) and git('diff','--cached','--quiet',check=False).returncode:
+            git('commit', '-q', '-m', message)
+        if day is not None and not note:
+            pending.unlink(missing_ok=True)
+        if git('rev-parse','--verify','--quiet','refs/heads/main',check=False).returncode:
+            return
+        ref = 'refs/remotes/origin/main'
+        if git('rev-parse','--verify','--quiet',ref,check=False).returncode == 0 and not git('rev-list','-1',ref+'..main').stdout.strip():
+            return
+        online._push(git, repo, True)
+        result, msg = 'ok','每日数据已备份'
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        result, msg = 'error',f'每日备份失败：{exc}'
+    log(msg)
+    try:
+        run_status.record('backup',result,msg)
+    except OSError as exc:
+        log(f'备份状态记录失败：{exc}')

@@ -1,4 +1,4 @@
-"""行情来源。全部是东方财富的公开网页接口，返回 pandas 表，列名统一。
+"""行情来源。优先东方财富，备用腾讯行情和新浪个股资金；返回 pandas 表，列名统一。
 
 - snapshot()：主板全部个股的当前报价、成交、主力净额、行业（ulist 按代码段枚举，约 16 次请求）。
   收盘后就是当天日线；11:30 后是上午数据；9:25 后是集合竞价结果。
@@ -8,14 +8,16 @@
 """
 from __future__ import annotations
 
+import math
 import time
 from datetime import date, datetime
 
 import pandas as pd
+import requests
 from requests import HTTPError
 
 from . import board
-from .net import get_json
+from .net import RETRIES, TIMEOUT, get_json
 
 ULIST = 'https://push2.eastmoney.com/api/qt/ulist.np/get'
 POOL = 'https://push2ex.eastmoney.com/'
@@ -59,6 +61,81 @@ def snapshot(secids: list[str] | None = None) -> pd.DataFrame:
 
 
 QQ = 'https://qt.gtimg.cn/q='
+QQ_SOURCE = '腾讯（无主力资金、无行业）'
+SINA_SOURCE = '腾讯行情 + 新浪资金（口径和东财不同）'
+SINA_FLOW = ('https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/'
+             'MoneyFlow.ssl_bkzj_ssggzj')
+
+
+def parse_sina_flow(rows: list[dict]) -> pd.DataFrame:
+    """解析新浪当期资金原始行。netamount 单位元，与东财 f62 口径不同。"""
+    fields = {'symbol': 'code', 'trade': 'flow_close', 'amount': 'flow_amount', 'netamount': 'net_main'}
+    if not isinstance(rows, list) or any(not isinstance(r, dict) or not fields.keys() <= r.keys() for r in rows):
+        raise ValueError('新浪资金应为含 symbol、trade、amount、netamount 的行列表')
+    frame = pd.DataFrame(rows, columns=list(fields)).rename(columns=fields)
+    for col in ('flow_close', 'flow_amount', 'net_main'):
+        frame[col] = pd.to_numeric(frame[col], errors='coerce')
+    return frame.drop_duplicates('code', keep='last').reset_index(drop=True)
+
+
+def sina_flow() -> pd.DataFrame:
+    """按代码顺序取全市场；只用 requests 默认请求头，不沿用东财会话。"""
+    pages = []
+    params = dict(num=1000, sort='symbol', asc=1, bankuai='', shichang='hs_a')
+    with requests.Session() as session:
+        session.trust_env = False
+        for page in range(1, 13):
+            if page > 1:
+                time.sleep(1)
+            for attempt in range(RETRIES):
+                try:
+                    response = session.get(SINA_FLOW, params={**params, 'page': page}, timeout=TIMEOUT)
+                    response.raise_for_status()
+                    rows = response.json() if response.content.strip() else None
+                    if rows is None or rows == '' or rows == []:
+                        rows = []
+                    frame = parse_sina_flow(rows)
+                    break
+                except (requests.RequestException, ValueError):
+                    if attempt + 1 == RETRIES:
+                        raise
+                    time.sleep(1)
+            pages.append(frame)
+            if len(rows) < params['num']:
+                return pd.concat(pages, ignore_index=True).drop_duplicates('code', keep='last').reset_index(drop=True)
+    raise ValueError('新浪资金取满 12 页仍未结束')
+
+
+def index_quotes(day: date) -> list[dict] | None:
+    """只接受同一天三个指数的完整行情，一次请求，不补历史。"""
+    from .net import _session
+
+    names = {'sh000001': '上证', 'sz399001': '深证成指', 'sz399006': '创业板指'}
+    quotes = {}
+    try:
+        response = _session(False).get(QQ + ','.join(names), timeout=TIMEOUT)
+        response.raise_for_status()
+        for line in response.content.decode('gbk').split(';'):
+            key, _, payload = line.strip().partition('="')
+            code = key.removeprefix('v_')
+            if code not in names:
+                continue
+            v = payload.removesuffix('"').split('~')
+            if len(v) <= 32 or v[2] != code[2:] or code in quotes:
+                raise ValueError(f'{code} 行情不完整、代码不符或重复')
+            if len(v[30]) != 14 or not v[30].isdigit() or v[30][:8] != day.strftime('%Y%m%d'):
+                raise ValueError(f'{code} 行情时间与 {day} 不符')
+            close, preclose, change, pct = (float(v[i]) for i in (3, 4, 31, 32))
+            if not all(map(math.isfinite, (close, preclose, change, pct))):
+                raise ValueError(f'{code} 行情数值无效')
+            quotes[code] = dict(code=code, name=names[code], close=close, pct=pct)
+        if missing := names.keys() - quotes.keys():
+            raise ValueError('缺 ' + '、'.join(sorted(missing)))
+    except (requests.RequestException, ValueError) as exc:
+        from .daily import log
+        log(f'{day} 腾讯指数没取到：{exc}')
+        return None
+    return [quotes[code] for code in names]
 
 
 def _qq(codes: list[str]) -> list[dict]:
@@ -70,13 +147,21 @@ def _qq(codes: list[str]) -> list[dict]:
     lines = [line.strip() for line in response.text.split(';') if line.lstrip().startswith('v_') and '="' in line]
     if not lines:
         raise ValueError('腾讯回包没有行情行')
-    rows = []
+    rows, wanted, seen = [], set(codes), set()
     for line in lines:
-        v = line.split('="', 1)[1].split('~')
+        key, payload = line.split('="', 1)
+        code, v = key.strip()[2:], payload.split('~')
         if len(v) < 50 or not v[2]:
+            # 有代码却不到 50 个字段是回包截断，整批重取；没报价（停牌、退市）的照旧跳过
+            if len(v) >= 3 and v[2]:
+                raise ValueError(f'腾讯回包 {code} 一行不完整')
             continue
+        # 没请求的、重复的、代码对不上的行不要；请求了没回的（退市等）不在这里报错，整体覆盖率由 take_snapshot 判断
+        if code not in wanted or code in seen or v[2] != code[2:]:
+            continue
+        seen.add(code)
         amount = v[35].split('/')
-        rows.append({'code': line.split('="')[0].strip()[2:], 'name': v[1], 'close': v[3], 'preclose': v[4],
+        rows.append({'code': code, 'name': v[1], 'close': v[3], 'preclose': v[4],
                      'open': v[5], 'volume': v[6], 'high': v[33], 'low': v[34], 'pct': v[32],
                      'amount': amount[2] if len(amount) == 3 else None, 'turnover': v[38], 'vol_ratio': v[49],
                      'trade_date': v[30][:8]})
@@ -130,7 +215,11 @@ POOL_WAIT = 1.0
 
 
 class PoolError(Exception):
-    """池子的回包和它自报的总数对不上，重取几次都一样。"""
+    """名单不可用；queryable 表示回包仍能证明接口有当天的数据。"""
+
+    def __init__(self, message, *, queryable=False):
+        super().__init__(message)
+        self.queryable = queryable
 
 
 def pool(kind: str, day: date) -> tuple[date | None, pd.DataFrame]:
@@ -146,57 +235,161 @@ def pool(kind: str, day: date) -> tuple[date | None, pd.DataFrame]:
     重取 POOL_TRIES 次都不对就抛 PoolError。
     """
     endpoint, sort, extra = POOLS[kind]
+    queryable = False
     for i in range(POOL_TRIES):
         if i:
             time.sleep(POOL_WAIT)
         j = get_json(POOL + endpoint, {'ut': POOL_UT, 'dpt': 'wz.ztzt', 'Pageindex': 0, 'pagesize': 10000,
                                        'sort': sort, 'date': day.strftime('%Y%m%d')})
-        data = j.get('data') or {}
-        rows = data.get('pool') or []
-        unique = len({(r['c'], r['m']) for r in rows})
-        if data.get('tc') is None or len(rows) == unique == data['tc']:
+        if j.get('rc') != 0 or 'data' not in j:
+            raise PoolError(f'{kind} 池 {day} 未成功，rc={j.get("rc")}')
+        data = j['data']
+        if not isinstance(data, dict) or not isinstance(data.get('tc'), int) or not isinstance(data.get('pool'), list):
+            raise PoolError(f'{kind} 池 {day} 缺少总数或名单')
+        rows = data['pool']
+        latest = datetime.strptime(str(data['qdate']), '%Y%m%d').date() if data.get('qdate') else None
+        unique = len({board.to_code(r['c'], r['m']) for r in rows})
+        if len(rows) == unique == data['tc']:
             break
+        if rows and latest and day <= latest:
+            queryable = True
     else:
         raise PoolError(f"{kind} 池 {day} 回包不完整（自报 {data['tc']} 只，只有 {unique} 只不重复），"
-                        f'重取 {POOL_TRIES} 次都一样')
-    latest = datetime.strptime(str(data['qdate']), '%Y%m%d').date() if data.get('qdate') else None
-    got = latest if latest and day >= latest else (day if rows else None)
+                        f'重取 {POOL_TRIES} 次都一样', queryable=queryable)
+    got = min(day, latest) if latest and rows else None
     fields = POOL_COMMON | extra
     out = pd.DataFrame([{'code': board.to_code(r['c'], r['m']), **{v: r.get(k) for k, v in fields.items()}}
                         for r in rows], columns=['code', *fields.values()])
     if not out.empty:
         out['name'] = out['name'].map(board.clean_name)
+        for col in ('close', 'pct', 'amount', 'float_mv', 'turnover', 'boards', 'breaks', 'seal_fund',
+                    'amplitude', 'days', 'y_boards'):
+            if col in out:
+                out[col] = pd.to_numeric(out[col], errors='coerce')
         out['close'] = out['close'] / 1000
         for col in ('first_seal', 'last_seal', 'y_first_seal'):
             if col in out:
                 out[col] = out[col].map(_hhmm)
         out = out[out['code'].map(board.is_main)].reset_index(drop=True)
+    out.attrs['empty_pool'] = data['tc'] == 0 and latest is not None and day <= latest
     return got, out
 
 
-def trade_days(beg: date, end: date) -> list[date]:
+THS_POOLS = {'zt': 'limit_up_pool', 'zb': 'open_limit_pool', 'dt': 'lower_limit_pool'}
+
+
+def _ths_pool_rows(endpoint, params):
+    from . import themes
+
+    rows, page, total = [], 1, None
+    while True:
+        data = themes._get(endpoint, {**params, 'page': page})
+        if str(data['date']) != params['date']:
+            raise PoolError(f'{endpoint} 回包日期 {data["date"]} 不符')
+        paging, batch = data['page'], data['info']
+        claimed = paging['total']
+        if type(claimed) is not int or not 0 <= claimed <= 10000 or total not in (None, claimed):
+            raise PoolError(f'{endpoint} 总数不合理或翻页时改变：{claimed}')
+        total = claimed
+        count = (total + themes.PAGE - 1) // themes.PAGE
+        if (paging['count'] != count or paging['page'] not in ((0, 1) if not total else (page,))
+                or not isinstance(batch, list) or len(batch) != min(themes.PAGE, total - len(rows))):
+            raise PoolError(f'{endpoint} 第 {page} 页不完整')
+        rows.extend(batch)
+        if page >= count:
+            break
+        page += 1
+        time.sleep(themes.PAUSE)
+    codes = [str(r['code']).zfill(6) for r in rows]
+    if (len(rows) != total or len(set(codes)) != total or
+            any(len(c) != 6 or not c.isdecimal() for c in codes)):
+        raise PoolError(f'{endpoint} 代码重复或缺失，应有 {total} 只')
+    return rows
+
+
+def ths_pool(kind: str, day: date) -> pd.DataFrame:
+    """取日期、分页和唯一码数均已核实的同花顺盘后池子。空表也有明确日期。"""
+    from . import themes
+
+    params = {'date': day.strftime('%Y%m%d'), 'filter': 'HS', 'limit': themes.PAGE, 'field': themes.FIELD}
+    if kind == 'zt':
+        params.update(order_field='330324', order_type='0')
+    endpoint = THS_POOLS[kind]
+    try:
+        rows = _ths_pool_rows(endpoint, params)
+        boards = {}
+        if kind == 'zt':
+            if not rows:
+                raise PoolError('同花顺涨停池总数为 0')
+            ladder = themes._get('continuous_limit_up', {'date': params['date'], 'filter': 'HS'})
+            # 天梯不回显日期，只能按请求日和逐层只数核对；坏回包不能当成全是首板。
+            if not isinstance(ladder, list):
+                raise PoolError('同花顺连板天梯缺失')
+            for level in ladder:
+                stocks = level['code_list']
+                if not isinstance(stocks, list) or len(stocks) != level['number']:
+                    raise PoolError('同花顺连板天梯不完整')
+                for stock in stocks:
+                    code = themes._code(stock['code'], stock['market_id'])
+                    n = int(stock['continue_num'])
+                    if n < 2 or n != level['height'] or code in boards:
+                        raise PoolError('同花顺连板天梯的层数或代码不符')
+                    boards[code] = n
+        items = []
+        for r in rows:
+            code = themes._code(r['code'], r['market_id'])
+            name = board.clean_name(r['name'] or '')
+            if not board.is_main(code) or not board.tradable_name(name):
+                continue
+            item = dict(code=code, name=name, close=r.get('latest'), pct=r.get('change_rate'),
+                        turnover=r.get('turnover_rate'), float_mv=r.get('currency_value'))
+            if kind in ('zt', 'zb'):
+                # 没炸过板的 open_num 是 null：12-04 的 11 只、12-07 的 23 只和东财的 0 次逐只对上。
+                item.update(first_seal=themes._hm(r.get('first_limit_up_time')), breaks=r.get('open_num') or 0)
+            if kind == 'zt':
+                item.update(boards=boards.get(code, 1), last_seal=themes._hm(r.get('last_limit_up_time')),
+                            seal_fund=r.get('order_amount'))
+            # 跌停池的 order_amount 是涨停买方封单（一般是 0），不是跌停卖方封单。
+            items.append(item)
+    except (themes.ThemeError, AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise PoolError(f'同花顺 {endpoint} {day} 回包不可用：{exc}') from exc
+    fields = POOL_COMMON | POOLS[kind][2]
+    df = pd.DataFrame(items, columns=['code', *fields.values()])
+    for col in df.columns.difference(['code', 'name', 'industry', 'first_seal', 'last_seal']):
+        df[col] = pd.to_numeric(df[col], errors='coerce')
+    return df
+
+
+class TradeDays(list):
+    def __init__(self, days, covered_through):
+        super().__init__(sorted(set(days)))
+        self.covered_through = covered_through
+
+
+def trade_days(beg: date, end: date) -> TradeDays:
     """[beg, end] 内已开市的交易日。先用上证指数日线，失败再查 BaoStock 交易日历。"""
+    days = []
     try:
         j = get_json(KLINE, {'secid': '1.000001', 'klt': 101, 'fqt': 0, 'beg': beg.strftime('%Y%m%d'),
                              'end': end.strftime('%Y%m%d'), 'fields1': 'f1', 'fields2': 'f51'})
         days = [date.fromisoformat(k.split(',')[0]) for k in (j.get('data') or {}).get('klines') or []]
-        if days:
-            return days
+        if days and max(days) >= end:
+            return TradeDays(days, max(days))
     except Exception:
         pass
-    import baostock as bs
-
-    bs.login()
+    from .bars import bs_session
+    rows = []
     try:
-        rs = bs.query_trade_dates(start_date=str(beg), end_date=str(end))
-        rows = []
-        while rs.error_code == '0' and rs.next():
-            rows.append(rs.get_row_data())
-    finally:
-        bs.logout()
+        with bs_session() as bs:
+            rs = bs.query_trade_dates(start_date=str(beg), end_date=str(end))
+            while rs.error_code == '0' and rs.next():
+                rows.append(rs.get_row_data())
+    except (OSError, ValueError):
+        pass
     today = date.today()
     # 日历只说明是不是交易日；当天还没开盘时不算
-    return [date.fromisoformat(d) for d, flag in rows if flag == '1' and date.fromisoformat(d) <= today]
+    days.extend(date.fromisoformat(d) for d, flag in rows if flag == '1' and date.fromisoformat(d) <= today)
+    return TradeDays(days, max([*days, *(date.fromisoformat(d) for d, _ in rows)], default=None))
 
 
 def kline(code: str, beg: date, end: date) -> pd.DataFrame:
@@ -204,11 +397,16 @@ def kline(code: str, beg: date, end: date) -> pd.DataFrame:
     j = get_json(KLINE, {'secid': board.secid(code), 'klt': 101, 'fqt': 0,
                          'beg': beg.strftime('%Y%m%d'), 'end': end.strftime('%Y%m%d'),
                          'fields1': 'f1', 'fields2': 'f51,f52,f53,f54,f55,f56,f57,f60'})
-    rows = [k.split(',') for k in (j.get('data') or {}).get('klines') or []]
+    data = j.get('data')
+    if j.get('rc') != 0 or not isinstance(data, dict) or not isinstance(data.get('klines'), list):
+        raise ValueError(f'{code} 东财日线回包缺少有效的 klines')
+    rows = [k.split(',') for k in data['klines']]
     df = pd.DataFrame(rows, columns=['date', 'open', 'close', 'high', 'low', 'volume', 'amount', 'change'])
     if df.empty:
         return df.drop(columns='change').assign(preclose=[])
     df['date'] = pd.to_datetime(df['date']).dt.date
+    if not df.date.between(beg, end).all() or df.date.duplicated().any():
+        raise ValueError(f'{code} 东财日线日期越界或重复')
     for col in ('open', 'close', 'high', 'low', 'volume', 'amount', 'change'):
         df[col] = pd.to_numeric(df[col], errors='coerce')
     df['preclose'] = (df['close'] - df['change']).round(2)

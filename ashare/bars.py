@@ -11,12 +11,16 @@
 from __future__ import annotations
 
 import os
-from datetime import date
+import socket
+from contextlib import contextmanager
+from datetime import date, timedelta
+from time import monotonic
 
 import numpy as np
 import pandas as pd
 
 from . import board, paths
+from .net import repair_deadline
 
 COLS = ['date', 'code', 'open', 'high', 'low', 'close', 'preclose', 'volume', 'amount', 'adj']
 PRICE = ['open', 'high', 'low', 'close']
@@ -50,13 +54,13 @@ def seed(start: str, seed_dir=None) -> pd.DataFrame:
         d = d[d['volume'] > 0].rename(columns={'adj_factor': 'adj'})
         # 交易所昨收 = 前一日收盘按除权比例折算
         d['preclose'] = (d['close'].shift() * d['adj'].shift() / d['adj']).round(2)
-        d = d[d['date'] >= start].dropna(subset=['preclose'])
+        d = d[d['date'] >= start]  # 首个成交日没有参考昨收，仍计入上市交易天数
         if len(d):
             parts.append(d.assign(code=code))
     return pd.concat(parts, ignore_index=True)[COLS] if parts else pd.DataFrame(columns=COLS)
 
 
-def _recompute_adj(g: pd.DataFrame) -> np.ndarray:
+def _recompute_adj(g: pd.DataFrame, gaps=()) -> np.ndarray:
     """从第一个缺 adj 的行起，按「前收盘 / 昨收」链式重算该股票的 adj。"""
     adj = g['adj'].to_numpy(float).copy()
     missing = np.flatnonzero(np.isnan(adj))
@@ -68,12 +72,15 @@ def _recompute_adj(g: pd.DataFrame) -> np.ndarray:
         adj[0] = 1.0
         start = 1
     for i in range(start, len(adj)):
+        if any(g['date'].iat[i-1] < d < g['date'].iat[i] for d in gaps):
+            adj[i] = np.nan
+            continue
         ratio = close[i - 1] / pre[i] if pre[i] > 0 else 1.0
         adj[i] = adj[i - 1] * (ratio if abs(ratio - 1) > 1e-4 else 1.0)
     return adj
 
 
-def upsert(df: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame:
+def upsert(df: pd.DataFrame, new: pd.DataFrame, *, calendar=(), traded=None) -> pd.DataFrame:
     """并入新行（同一 code+date 以新行为准），并从最早的新日期起重算 adj。"""
     new = new[[c for c in COLS if c != 'adj']].copy()
     new['date'] = new['date'].astype(str)
@@ -88,15 +95,25 @@ def upsert(df: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame:
     out.loc[stale, 'adj'] = np.nan
     out = out.reset_index(drop=True)
     adj = out['adj'].to_numpy(float).copy()
+    market_gaps = set(map(str, calendar)) - set(out['date'])
     # 不用 groupby.apply：只有一只股票时 pandas 会把返回的 Series 摊成一行，赋值全变 NaN
     for code, idx in out.groupby('code').indices.items():
         if code in first_new.index:
-            adj[idx] = _recompute_adj(out.iloc[idx])
+            group = out.iloc[idx]
+            start = group.date.searchsorted(first_new[code])
+            # 恢复到插入位置的前一行；更早的未核实因子不能因为换了日历窗口而恢复。
+            anchor = max(0,start-1)
+            if start and pd.isna(adj[idx[anchor]]):
+                continue
+            gaps = market_gaps | ((traded or {}).get(code, set()) - set(group.date))
+            adj[idx[anchor:]] = _recompute_adj(group.iloc[anchor:], gaps)
     out['adj'] = adj
     return out
 
 
 def from_snapshot(snap: pd.DataFrame, day: date) -> pd.DataFrame:
+    if 'trade_date' in snap:
+        snap = snap[snap.trade_date.astype(str) == str(day)]
     return snap.assign(date=str(day))[[c for c in COLS if c != 'adj']]
 
 
@@ -141,48 +158,118 @@ def holes(df: pd.DataFrame, trade_days: list[date]) -> list[tuple[str, date, dat
     return out
 
 
-def fetch_days(codes: list[str], beg: date, end: date, log=print) -> pd.DataFrame:
+def fetch_days(codes: list[str], beg: date, end: date, log=print, *, deadline=float('inf'), completed=None) -> pd.DataFrame:
     """逐只补 [beg, end] 的日线：先东财，连续失败后整批改用 BaoStock。"""
     from . import sources
 
     parts, em_failures = [], 0
     todo = list(codes)
     for i, code in enumerate(list(todo)):
-        if em_failures >= 5:
+        if em_failures >= 5 or monotonic() >= deadline:
             break
+        token = repair_deadline.set(deadline)
         try:
             parts.append(sources.kline(code, beg, end).assign(code=code))
             todo.remove(code)
+            if completed is not None:
+                completed.add(code)
             em_failures = 0
         except Exception:
             em_failures += 1
+        finally:
+            repair_deadline.reset(token)
         if i and i % 500 == 0:
             log(f'  东财日线 {i}/{len(codes)}')
-    if todo:
+    if todo and monotonic() < deadline:
         log(f'  东财日线不可用，改用 BaoStock 补 {len(todo)} 只（每只约 0.7 秒）')
-        parts.append(_baostock_days(todo, beg, end, log))
+        try:
+            parts.append(_baostock_days(todo, beg, end, log, deadline=deadline, completed=completed))
+        except OSError as exc:
+            log(f'BaoStock 补日线暂停：{exc}')
     parts = [p for p in parts if len(p)]
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=COLS[:-1])
 
 
-def _baostock_days(codes, beg: date, end: date, log) -> pd.DataFrame:
+@contextmanager
+def bs_session():
     import baostock as bs
 
-    fields = 'date,open,high,low,close,preclose,volume,amount,tradestatus'
-    rows = []
-    bs.login()
+    timeout = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(10)
     try:
+        login = bs.login()
+        if login.error_code != '0':
+            raise OSError(f'BaoStock 登录失败：{login.error_code}')
+        try:
+            yield bs
+        finally:
+            bs.logout()
+    finally:
+        socket.setdefaulttimeout(timeout)
+
+
+def ipo_date(code):
+    with bs_session() as bs:
+        rs = bs.query_stock_basic(code=f'{code[:2]}.{code[2:]}')
+        if rs.error_code == '0' and rs.next():
+            return date.fromisoformat(rs.get_row_data()[rs.fields.index('ipoDate')])
+
+
+def short_history(b, info, start, deadline, log):
+    parts = []
+    checked = 0
+    lengths = b.groupby('code').date.agg(['min','count'])
+    names = info.set_index('code').name
+    for code, row in lengths[lengths['count'] < 30].iterrows():
+        name = names.get(code)
+        first = date.fromisoformat(row['min'])
+        if not isinstance(name,str) or not board.tradable_name(name) or first <= start:
+            continue
+        if monotonic() >= deadline or checked >= 5:
+            break
+        checked += 1
+        try:
+            ipo = ipo_date(code)
+            if ipo and ipo < first:
+                parts.append(_baostock_days([code],max(start,ipo),first-timedelta(days=1),log,deadline=deadline))
+        except (OSError,ValueError) as exc:
+            log(f'{code} 补首条以前日线失败：{exc}')
+            break
+    return pd.concat(parts,ignore_index=True) if parts else pd.DataFrame(columns=COLS[:-1])
+
+
+def _baostock_days(codes, beg: date, end: date, log, *, deadline=float('inf'), completed=None) -> pd.DataFrame:
+
+    fields = 'code,date,open,high,low,close,preclose,volume,amount,tradestatus'
+    rows = []
+    with bs_session() as bs:
         for i, code in enumerate(codes):
+            if monotonic() >= deadline:
+                break
             rs = bs.query_history_k_data_plus(f'{code[:2]}.{code[2:]}', fields, start_date=str(beg),
                                               end_date=str(end), frequency='d', adjustflag='3')
+            batch = []
+            valid = True
             while rs.error_code == '0' and rs.next():
-                r = rs.get_row_data()
+                raw = rs.get_row_data()
+                if (len(raw) != 10 or raw[0] != f'{code[:2]}.{code[2:]}'
+                        or not str(beg) <= raw[1] <= str(end)):
+                    valid = False
+                    break
+                r = raw[1:]
                 if r[-1] == '1' and r[6] and float(r[6]) > 0:
-                    rows.append([code, *r[:-1]])
+                    batch.append([code, *r[:-1]])
+            if rs.error_code != '0':
+                log(f'BaoStock {code} 取数失败：{rs.error_code}')
+                break
+            if not valid:
+                log(f'BaoStock {code} 行格式、代码或日期错误，下次再补')
+                continue
+            rows.extend(batch)
+            if completed is not None:
+                completed.add(code)
             if i and i % 300 == 0:
                 log(f'  BaoStock {i}/{len(codes)}')
-    finally:
-        bs.logout()
     df = pd.DataFrame(rows, columns=['code', 'date', 'open', 'high', 'low', 'close', 'preclose', 'volume', 'amount'])
     for col in ('open', 'high', 'low', 'close', 'preclose', 'volume', 'amount'):
         df[col] = pd.to_numeric(df[col], errors='coerce')

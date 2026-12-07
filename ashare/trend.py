@@ -21,13 +21,14 @@ def cards(b: pd.DataFrame, codes, day, n: int = 60) -> dict[str, dict]:
         return {}
     hist = b[b['code'].isin(wanted)]
     hist = hist[hist['date'] <= str(day)].sort_values(['code', 'date'])
+    limited = patterns.has_price_limit(hist, b.date.min())
     prices = ['open', 'high', 'low', 'close', 'preclose', 'adj']
     numbers = hist[prices + ['volume']].apply(pd.to_numeric, errors='coerce')
     valid = np.isfinite(numbers).all(axis=1) & numbers[prices].gt(0).all(axis=1) & numbers['volume'].ge(0)
-    hist = hist.assign(**numbers)[valid]
+    hist = hist.assign(**numbers)
+    hist = hist.assign(zt=patterns.closed_at_limit(hist, patterns.upper_limit(hist.preclose)) & limited)[valid]
     # 第一根图上均线也要能用到图外的 19 根收盘。
     hist = bars.adjusted(hist.groupby('code', sort=False).tail(max(60, n + 19)))
-    hist['zt'] = patterns.closed_at_limit(hist, patterns.upper_limit(hist['preclose']))
     hist['pct'] = ((hist['close'] / hist['preclose'] - 1) * 100).round(1)
     result = {}
     for code, g in hist.groupby('code', sort=False):
@@ -37,8 +38,10 @@ def cards(b: pd.DataFrame, codes, day, n: int = 60) -> dict[str, dict]:
         visible = g.tail(n)
         recent = g.tail(60)
         zt = np.flatnonzero(recent['zt'])
-        older_volume = g['volume'].iloc[-25:-5].mean() if len(g) >= 25 else np.nan
-        card = {'d': visible['date'].str[5:].tolist(), 'v': visible['volume'].astype(int).tolist(),
+        comparable = len(g) >= 25 and not patterns.volume_break(g.adj.tail(25).pct_change()).any()
+        older_volume = g['volume'].iloc[-25:-5].mean() if comparable else np.nan
+        card = {'stale': visible['date'].iloc[-1] != str(day),
+                'd': visible['date'].str[5:].tolist(), 'v': visible['volume'].astype(int).tolist(),
                 'pct': visible['pct'].tolist(), 'zt': visible['zt'].tolist()}
         for key in 'ohlc':
             card[key] = (visible[key] / adj).round(2).tolist()

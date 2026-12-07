@@ -60,6 +60,17 @@ def test_cards_drop_invalid_bars_without_affecting_other_codes():
     json.dumps(cards, allow_nan=False)
 
 
+def test_split_blocks_volume_comparison_until_window_is_comparable():
+    bars = make_bars('sz002594', [337.]*35+[117.]*26, volumes=[100.]*35+[232.]*26)
+    bars.loc[35:, 'adj'] = 337/111.01
+    bars.loc[35, ['preclose','open','low','high']] = [111.01,112.,112.,118.]
+    f = patterns.signals(patterns.features(bars))
+    assert pd.isna(f.at[35,'v5']) and not f.at[35,'breakout']
+    assert f.at[40,'v5'] == 232.
+    assert trend.cards(bars,['sz002594'],bars.date.iloc[58])['sz002594']['desc']['vol'] is None
+    assert trend.cards(bars,['sz002594'],bars.date.iloc[59])['sz002594']['desc']['vol'] == 1.
+
+
 def test_study_pairs_by_date_and_order_then_weights_days_equally():
     sample = pd.DataFrame([
         ('first', '多头', '2022-01-04', .1), ('first', '多头', '2022-01-04', -.1),
@@ -88,6 +99,6 @@ def test_trend_study_keeps_weak_mood_for_dips(monkeypatch):
     assert len(study) == 120
     sample = study.query("`list` == 'first' and order == '缠绕' and half == 'late'")
     assert sample.query("entry == 'open'").iloc[0][['own', 'n', 'days']].tolist() == [3, 2, 2]
-    assert sample.query("entry == 'dip' and exit == 'weak' and stop == -.07").iloc[0][['own', 'n', 'days']].tolist() == [2.89, 1, 1]
+    assert sample.query("entry == 'dip' and exit == 'weak' and stop == -.07").iloc[0][['own', 'n', 'days']].tolist() == [2.79, 1, 1]
     text = rules.render_trends(study)
     assert text.count('| 样本不够 |') == 60 and '不是买入信号' in text

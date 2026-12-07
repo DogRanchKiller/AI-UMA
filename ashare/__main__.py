@@ -36,23 +36,42 @@ def main(argv=None) -> int:
     n.add_argument('file', type=Path, help='点评文本，UTF-8')
     sub.add_parser('password')
     sub.add_parser('live')
+    paper_cmd = sub.add_parser('paper').add_subparsers(dest='operation', required=True)
+    paper_cmd.add_parser('pack')
+    paper_cmd.add_parser('settle')
+    paper_cmd.add_parser('order').add_argument('file', type=Path)
     args = p.parse_args(argv)
 
-    from . import checkup, daily, online, paths, run_status
-    if args.cmd == 'password':
+    from . import backup, checkup, daily, online, paths, run_status
+    from . import paper
+    if args.cmd == 'paper':
+        sys.stdout.reconfigure(encoding='utf-8')
+        sys.stderr.reconfigure(encoding='utf-8')
         try:
-            online.set_password()
-        except ValueError as exc:
-            print(exc)
+            if args.operation == 'order':
+                print(paper.order(args.file, print))
+            elif args.operation == 'pack':
+                print(paper.pack())
+            else:
+                paper.settle(print)
+        except daily.Skip as exc:
+            print(f'跳过：{exc}')
+        except Exception as exc:
+            print(f'模拟账户：{exc}', file=sys.stderr)
             return 1
-        daily.log('线上页的密码设好了')
+        return 0
+    explicit_publish = args.cmd in ('password', 'live')
+    backup_day = None
+    source_path = None
+    note_written = False
     result, msg = 'ok', '完成'
     token = daily.pending_refresh.set(False)
     try:
         if args.cmd == 'close':
-            daily.close(force=args.force)
+            backup_day = daily.close(force=args.force)
+            source_path = paths.day_dir(backup_day) / 'source.txt'
         elif args.cmd == 'midday':
-            daily.midday()
+            source_path = paths.day_dir(daily.midday()) / 'midday_source.txt'
         elif args.cmd == 'auction':
             daily.auction()
         elif args.cmd == 'backfill':
@@ -61,9 +80,21 @@ def main(argv=None) -> int:
             checkup.main(daily.log)
             daily.write_doc_pages()
         elif args.cmd == 'note':
-            daily.add_note(args.slot, args.file.read_text(encoding='utf-8-sig'))
-        elif args.cmd in ('password', 'live'):
+            raw = args.file.read_bytes()
+            encoding = 'utf-16' if raw.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
+            try:
+                text = raw.decode(encoding).replace('\r\n', '\n').replace('\r', '\n')
+            except UnicodeDecodeError:
+                raise ValueError('点评文件要存成 UTF-8') from None
+            daily.add_note(args.slot, text)
+            note_written = True
+        elif explicit_publish:
+            if args.cmd == 'password':
+                online.set_password()
+                daily.log('线上页的密码设好了')
             daily.pending_refresh.set(True)
+        if source_path and source_path.is_file():
+            msg = f'完成：{source_path.read_text(encoding="utf-8").strip()}'
     except daily.Skip as exc:
         daily.log(f'{args.cmd}：跳过，{exc}')
         result, msg = 'skip', str(exc)
@@ -76,22 +107,36 @@ def main(argv=None) -> int:
         daily.pending_refresh.reset(token)
 
     def record_result():
-        if args.cmd != 'password':
-            try:
-                run_status.record(args.cmd, result, msg)
-            except Exception as exc:
-                daily.log(f'记录 {args.cmd} 状态失败：{exc}')
+        try:
+            run_status.record(args.cmd, result, msg)
+        except Exception as exc:
+            daily.log(f'记录 {args.cmd} 状态失败：{exc}')
 
     record_result()
+    if args.cmd == 'close' and result in ('ok', 'skip'):
+        try:
+            paper.settle(daily.log)
+        except Exception as exc:
+            daily.log(f'模拟结算失败：{exc}')
+            try:
+                run_status.record('paper', 'error', str(exc))
+            except Exception as status_exc:
+                daily.log(f'记录模拟结算状态失败：{status_exc}')
     if refresh:
         try:
-            if not daily.refresh_live() and args.cmd in ('live', 'password'):
-                result, msg = 'error', '线上页未更新，见线上发布状态'
+            published = daily.refresh_live()
+            if explicit_publish and not published:
+                result, msg = 'error', '线上页没更新，手机上还是旧的'
+                daily.log(msg)
                 record_result()
         except Exception as exc:
             daily.log(f'更新盘中页失败：{exc}')
-            result, msg = 'error', str(exc)
+            result = 'error'
+            msg = f'线上页没更新，手机上还是旧的：{exc}' if explicit_publish else str(exc)
             record_result()
+    else:
+        online.retry_pending(daily.log)
+    backup.sync(daily.log, backup_day, note=note_written)
     try:
         if args.cmd != 'password' and (paths.REPORTS / '历史.html').is_file():
             daily.write_history_page()

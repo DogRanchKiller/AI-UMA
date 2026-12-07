@@ -6,4 +6,7 @@ set PYTHONIOENCODING=utf-8
 if not exist data mkdir data
 echo ==== %date:~0,10% %time% %* >> data\task.log
 python -m ashare %* >> data\task.log 2>&1
-exit /b %errorlevel%
+set rc=%errorlevel%
+rem 出错时在右下角弹一条 Windows 通知（notify.ps1），通知失败不影响退出码
+if not "%rc%"=="0" powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0notify.ps1" %1 >> data\task.log 2>&1
+exit /b %rc%

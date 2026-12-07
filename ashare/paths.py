@@ -6,6 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / 'data'
+PAPER = DATA / 'paper'
 BARS = DATA / 'bars.csv.gz'          # 主板个股不复权日线 + 复权因子，每天收盘追加
 DAILY = DATA / 'daily'               # 每个交易日一个目录：快照、四个池子、名单、摘要
 PICKS = DATA / 'picks.csv'           # 历次名单（每天覆盖当天的行）

@@ -11,9 +11,16 @@ from ashare import daily, paths, recap, report
 
 @pytest.fixture
 def store(tmp_path, monkeypatch):
-    for attr, name in [('DATA', 'data'), ('DAILY', 'data/daily'), ('REPORTS', 'reports'), ('LOG', 'data/run.log')]:
+    for attr, name in [('DATA', 'data'), ('DAILY', 'data/daily'), ('REPORTS', 'reports'), ('LOG', 'data/run.log'),
+                       ('SITE', 'data/site'), ('SITE_KEY', 'data/site_key.json'), ('PAPER', 'data/paper')]:
         monkeypatch.setattr(paths, attr, tmp_path / name)
     monkeypatch.setattr(daily, 'INFO', paths.DATA / 'info.csv')
+
+
+def test_store_isolates_online_paths(store, tmp_path):
+    assert paths.SITE.is_relative_to(tmp_path)
+    assert paths.SITE_KEY.is_relative_to(tmp_path)
+    assert paths.PAPER.is_relative_to(tmp_path)  # close 之后会跑 paper.settle，不能写到真账本
 
 
 def _market():
@@ -45,7 +52,8 @@ def test_fate_priority_missing_prices_and_shared_denominator():
         {'level': 2, 'n': 1, '连板': 0, '炸板': 0, '跌停': 0, '其他': 1, '停牌或缺行情': 0, 'median': -3.0},
         {'level': 3, 'n': 1, '连板': 0, '炸板': 0, '跌停': 0, '其他': 0, '停牌或缺行情': 1, 'median': None}]
     assert len(fate) == sum(row['n'] for row in s['fate']) == s['y_zt'] == 5
-    assert s['y_promote'] == 0.2 and s['y_first_promote'] == 0.333
+    assert s['y_promote_n'] == 4 and s['y_missing'] == 1
+    assert s['y_promote'] == 0.25 and s['y_first_promote'] == 0.333
     text = report.daily(s, [s], r['lists'], None, datetime(2026, 12, 4), fate=fate)
     assert '| 首板 | 3 | 1 | 1 | 1 | 0 | 0 | +2.50% |' in text
 
@@ -93,7 +101,7 @@ def test_history_rows_old_and_incomplete_archives(store):
     a, b = daily.history_rows()
     assert a == {'day': '2026-12-01', 'mood': '一般', 'zt': 2, 'dt': None, 'zb': None, 'zb_rate': None,
                  'y_zt': None, 'y_zt_avg': None, 'y_promote': None, 'top_boards': None, 'net_main': None,
-                 'amount': None, 'source': '', 'source_kind': '', 'snap': '东财', 'page': True,
+                 'amount': None, 'source': '', 'source_kind': '', 'snap': '东财', 'page': True, 'published': True,
                  'lists': {'first': 2, 'ladder': 1, 'pullback': 0, 'breakout': 0}}
     assert (b['day'], b['snap'], b['page'], sum(b['lists'].values())) == ('2026-12-02', '', False, 0)
 
@@ -164,6 +172,7 @@ def test_unknown_industry_values_and_true_zero(store):
     assert (row['first'], row['ladder'], row['top'], row['zb'], row['net']) == (None,) * 5
     assert '| 计算机设备 | 1 | — | — | — | — | — | 0 |' in report._industry_section(ind)
     daily._write_csv(info.iloc[:0], d / 'zb.csv')
+    daily._write_text('已核实',d/'zb.empty')
     daily._write_csv(info.iloc[:2].assign(net_main=[1., float('nan')]), d / 'market.csv')
     ind = daily.industry_days(day)
     assert ind['rows'][0]['net'] is None and ind['rows'][0]['zb'] == 0
@@ -235,7 +244,7 @@ def test_command_state_and_page_version_at_upload(store, monkeypatch, tmp_path):
     run_status.record('online', 'error', '旧推送')
     run_status.record('live', 'error', '旧命令')
     # 固定生成时间的影响，只观察传给渲染器的实际状态和待发页面内容。
-    monkeypatch.setattr(web, 'history_page', lambda rows, state, now: json.dumps(state, ensure_ascii=False))
+    monkeypatch.setattr(web, 'history_page', lambda rows, state, now, *rest: json.dumps(state, ensure_ascii=False))
     captured = []
     def transport(data, log, pages):
         captured.append((data, pages))

@@ -14,7 +14,7 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
-from . import bars, paths, patterns, rules, track
+from . import bars, frozen, paths, patterns, regime, rules, theme_study, track
 from .report import _pctv
 
 KEYS = ['first', 'top', 'ladder', 'pullback', 'breakout', 'all']
@@ -38,13 +38,15 @@ def load(log=print) -> pd.DataFrame:
 
 def run(f: pd.DataFrame, log=print, seed: int = 0) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
+    ok = (f.n >= patterns.MIN_BARS) & regime.known_names_ok(f)
+    masks = regime.setup_masks(f, ok)
     parts = []
     for key in KEYS:
         if key == 'all':
-            pool = np.flatnonzero((f['n'] >= patterns.MIN_BARS).to_numpy())
+            pool = np.flatnonzero(ok)
             rows = np.sort(rng.choice(pool, int(len(pool) * SAMPLE_ALL), replace=False))
         else:
-            rows = np.flatnonzero(f[key].to_numpy())
+            rows = np.flatnonzero(masks[key])
         log(f'  {TITLES[key]}：{len(rows)} 个信号')
         if not len(rows):
             continue
@@ -77,7 +79,8 @@ def render(t: pd.DataFrame, generated: datetime) -> str:
          '买卖规则和每天给名单记账的一样：信号日的下一个市场交易日开盘买入，次日停牌或开盘涨停的不买。'
          '买入后的下一个交易日起，盘中跌到 -7% 止损；收盘涨停继续拿，否则收盘卖，买入后第 10 个交易日到期卖。'
          '收盘卖按收盘集合竞价的收盘价算。当天一字跌停或收盘封在跌停价，收盘卖不出，等以后第一个开盘高于跌停价的交易日按开盘价卖；'
-         '还没等到就留空。第 2、3 天收盘卖两栏也一样。每笔扣 0.2% 成本。', '',
+         '还没等到就留空。第 2、3 天收盘卖两栏也一样。2026-12-06 起每笔成本从 0.2% 改为 0.3%；'
+         '「买入当天收盘」是买入那天收盘时的浮动盈亏，没扣成本。', '',
          '另见规则实验：尾盘买也按收盘集合竞价的收盘价估算；尾盘排涨停板不保证成交，只作事后对照。', '',
          f'买点由日线判断：收盘到涨停价就算涨停，上市不满 {patterns.MIN_BARS} 个交易日的不算。'
          '每天的首板、连板名单取自东财涨停池，和这里差几只：东财把少数收在涨停价的票算作炸板，名单也不看上市天数。', '',
@@ -114,9 +117,7 @@ def render(t: pd.DataFrame, generated: datetime) -> str:
           '（例如 2024-09-30 国庆前一天大量股票放量突破，节后高开后大跌）。', '',
           '## 4. 这份结果的局限', '',
           '- 开盘价买入是理想成交；热门股开盘几秒内价格变化很大，实际成交会差一些。',
-          '- 没有历史 ST 名单，排除不了 ST 股。主板 ST 股从 2026-07 起也按 10% 涨跌（从行情推断），'
-          '之后的 ST 涨停会被算成首板、连板（按现在的 ST 名单数，占全部信号不到 1%）；在那之前按 5%，'
-          '可能混进「放量突破」和「对照」。',
+          '- 有当日名称存档的交易日，名单和随机对照都按当日名称去 ST。没有存档的日子仍可能混入当时的 ST。',
           '- 起步数据只有现在还在交易的股票，已退市的一只都没有，所以结果会偏乐观（幸存者偏差），偏多少没算。',
           '- 每个信号单独算，不是账户收益；同一天信号很多时，实际只能买其中几只。',
           '- 「上午/下午资金」没有历史数据，没法在这里检验，只能从现在起每天积累（见每日复盘最后一节）。']
@@ -124,6 +125,7 @@ def render(t: pd.DataFrame, generated: datetime) -> str:
 
 
 def main(log=print) -> str:
+    regime.cleanup()
     f = load(log)
     t = run(f, log)
     out = paths.DATA / 'checkup_trades.csv.gz'
@@ -137,7 +139,53 @@ def main(log=print) -> str:
     (paths.REPORTS / '体检.md').write_text(text, encoding='utf-8')
     log(f'体检完成：{paths.REPORTS / "体检.md"}')
     log(f'规则实验：{len(rules.ENTRIES)} 种买法 × {len(rules.EXITS)} 种卖法 × {len(rules.STOPS)} 档止损……')
-    result = rules.run(f, log)
+    costs = []
+    result = rules.run(f, log, costs=costs)
     log('按信号日均线走势分组：默认记账和三种偏弱日做法……')
-    rules.save(result, (f['date'].min(), f['date'].max()), log, study=rules.trend_study(f, t))
+    sensitivity = rules.cost_table(costs) + '\n' + top_counts(f, t, result)
+    text += '\n' + sensitivity
+    (paths.REPORTS / '体检.md').write_text(text, encoding='utf-8')
+    rule_text = rules.save(result, (f['date'].min(), f['date'].max()), log, study=rules.trend_study(f, t))
+    (paths.REPORTS / '规则.md').write_text(rule_text + '\n' + sensitivity + '\n' + theme_study.section(f), encoding='utf-8')
+    regime.rebuild(f, log)
+    frozen.write_section(frozen.freeze(result, f.date.max()))
     return text
+
+
+def top_counts(f, ledger, result):
+    lines = ['## 每天只取名单前几只', '', '先按信号日收盘排序，再判断是否成交，未触发不递补。有存档按当天名单顺序；早期缺当日行业热度和首封时间，首板以成交额降序近似，连板和最高板先按板数降序、再按成交额。回调按距涨停天数和回撤，突破按成交额，并列按代码。', '',
+             '| 名单 / 做法 | 前几只 | 结算日 | 结算笔 | 按天平均 | 按笔平均 |', '|---|---:|---:|---:|---:|---:|']
+    saved = []
+    for path in paths.DAILY.glob('????-??-??/picks.csv'):
+        part = pd.read_csv(path,usecols=['list','code']).assign(date=path.parent.name)
+        saved.append(part.assign(pos=part.groupby('list').cumcount()))
+    order = pd.concat(saved).set_index(['date','list','code']).pos if saved else pd.Series(dtype=float)
+    moods = rules.day_moods(f)
+    for setup in rules.SETUPS:
+        trades = ledger[ledger['list'] == setup].copy()
+        x = f.loc[trades.row, ['since_zt','boards','amount','c','cmax6']].set_axis(trades.index)
+        trades = trades.join(x).assign(drawdown=x.c/x.cmax6-1)
+        keys = pd.MultiIndex.from_arrays([trades.date, ['ladder' if setup=='top' else setup]*len(trades), trades.code])
+        trades['saved'] = order.reindex(keys).to_numpy() if len(order) else np.nan
+        sort = {'pullback':['since_zt','drawdown'],'breakout':['amount'],'first':['amount']}.get(setup,['boards','amount'])
+        trades = trades.sort_values(['saved',*sort,'code'], ascending=[True,*[setup=='pullback']*len(sort),True])
+        trades['rank'] = trades.groupby('date').cumcount()+1
+        candidates = result[result.stable & result.setup.eq(setup)].to_dict('records')
+        candidates.insert(0, dict(entry='open',exit='weak',stop=-.07,cond='全部',kind='all',sure=True))
+        for r in candidates:
+            part = trades[trades['rank'] <= 3].copy()
+            if r['kind']=='mood':
+                part = part[part.date.map(moods) == r['cond']]
+            elif r['kind']=='gap':
+                part = part[part.gap_label == r['cond']]
+            elif r['kind']=='boards':
+                part = part[part.boards.clip(upper=4) == int(r['cond'][0])]
+            case = r['entry'],r['exit'],r['stop']
+            if case != rules.CURRENT and len(part):
+                m = rules.forward(f, part.row)
+                b, px = rules.buy(m,case[0]); part['rule'], _ = rules.sell(m,b,px,*case[1:])
+            for n in (1,3):
+                sub = part[(part['rank']<=n) & part.rule.notna()]
+                daily = sub.groupby('date').rule.mean()
+                lines.append(f"| {rules.TITLES[setup]}·{r['cond']}，{rules.name(r)} | {n} | {len(daily)} | {len(sub)} | {rules._p(daily.mean()*100)} | {rules._p(sub.rule.mean()*100)} |")
+    return '\n'.join(lines)+'\n'

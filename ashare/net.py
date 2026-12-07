@@ -6,12 +6,14 @@
 from __future__ import annotations
 
 import time
+from contextvars import ContextVar
 
 import requests
 
 HEADERS = {'User-Agent': 'Mozilla/5.0', 'Referer': 'https://quote.eastmoney.com/'}
 TIMEOUT = 10
 RETRIES = 3
+repair_deadline = ContextVar('repair_deadline', default=float('inf'))
 
 _sessions: dict[bool, requests.Session] = {}
 
@@ -31,8 +33,11 @@ def get_json(url: str, params: dict | None = None, *, retries: int = RETRIES):
     direct = None
     for attempt in range(retries):
         for trust_env in (False, True):
+            remaining = repair_deadline.get() - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('补历史时间预算已用完')
             try:
-                r = _session(trust_env).get(url, params=params, timeout=TIMEOUT)
+                r = _session(trust_env).get(url, params=params, timeout=min(TIMEOUT, remaining))
                 r.raise_for_status()
                 return r.json()
             except (requests.RequestException, ValueError) as exc:

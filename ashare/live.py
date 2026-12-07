@@ -6,6 +6,7 @@
   逐只加总是 -425.1 亿（沪 -179.2、深 -245.9）；复盘里的 -420 亿去掉了 139 只 ST（它们合计 -5.2 亿）。
 - 涨停、炸板、跌停：东财涨停池（push2ex）的三个池子，各 1 个请求，不翻页。
 - 名单股：腾讯行情，1 个请求取全部（11-27 的 318 只一次取到）。腾讯没有个股主力资金。
+9:25:05 集合竞价出结果后，名单股的行情先取一次（只有腾讯这 1 个请求，东财的 5 个照旧 9:30:05 开始）。
 东财会对本机断开个别接口（12-05 下午 ulist.np、clist、fflow 先后被断），所以不加逐只或翻页的请求。
 
 判断只描述盘面正在发生什么，不说买卖。「变化」只和这次打开页面以来记在内存里的数比，关掉就没了。
@@ -17,7 +18,7 @@ from __future__ import annotations
 import json
 from html import escape
 
-from . import board, recap, web
+from . import board, recap, report, viz, web
 
 TURN = 20   # 亿：资金从这一段的最高（最低）点回头超过这么多才算转向
 FLAT = 5    # 亿：30 分钟进出不到这么多算基本没动
@@ -25,12 +26,20 @@ BACK = 10   # 分钟：「变化」和大约这么久以前的那一次比
 
 CFG = {'main': [[p, lo, hi] for p, _, lo, hi in board.RANGES],
        'mood': {'strong': list(recap.MOOD_STRONG), 'weak': list(recap.MOOD_WEAK)},
-       'turn': TURN, 'flat': FLAT, 'back': BACK}
+       'turn': TURN, 'flat': FLAT, 'back': BACK, 'trig_note': report.TRIGGER_NOTE}
+TOC = (('now', '现在的盘面'), ('links', '数据链路'), ('comments', '点评'), ('flow', '主板主力资金'), ('pools', '涨停和炸板'),
+       ('list', '名单股'), ('notes', '说明'))
 
 NOTES = [
     '数据：主力资金来自东方财富的分时资金接口，涨停、炸板、跌停来自东财的涨停池，名单股的价格和买卖盘来自腾讯行情。'
     '打开页面时取一次，之后在交易时间每分钟取一次（一共 6 个请求）；午休、收盘以后、休市和切到别的标签页时不取。'
     '哪一样取不到，最上面会写原因，并把那一样逐步放慢重试，最慢 10 分钟一次。',
+    '9:25 集合竞价出结果以后，名单股的行情先取一次（只有腾讯 1 个请求，东财照旧 9:30 开始）；'
+    '9:25–9:30 名单表里的涨跌是竞价涨幅，另有一列竞价成交占昨日成交。',
+    '「现在的盘面」上面一行是上证、深成、创业板指和两市成交额，和名单股在同一个腾讯请求里取，不多发请求。'
+    '两市成交额是上证指数加深证成指两行的成交额，含 ST 和创业板，不是复盘里的主板成交额，只当大盘背景看。',
+    '涨停和炸板下面的小图是这个页面打开以后每次取到的涨停、炸板、跌停家数，最多留 45 分钟，只在页面里、不存盘；'
+    '切到后台或断网时中间没有数，线会断开，不补。',
     '只看沪深主板、去掉 ST。主力资金是两市的数减去科创板、创业板，这一项含 ST 股，复盘里的主力净额不含，'
     '所以收盘后两边会差几亿（12-04 这里 -425 亿，复盘 -420 亿）。资金图下面的「两市主力」含创业板、科创板，'
     '用来和别处看到的两市数对照。',
@@ -51,6 +60,10 @@ NOTES = [
     '盘中的这些数没有历史数据可以检验，不知道照着它买卖会不会更好。这里只描述盘面，不是买卖信号。',
     '接口都是东财、腾讯网页自己用的，没有公开文档，随时可能改；请求太频繁也可能被暂时拦住。',
 ]
+ONLINE_NOTES = [
+    '名单、点评和其余栏目是电脑推到网站上的：页面平时 5 分钟看一次网站上有没有新的一版，9:25–9:35 每分钟看一次（电脑 9:26 推竞价后的一版）。'
+    '页面顶上写着线上这一版几点更新；交易日 9:40 以后还没有今天的新版，最上面会提示，但这一页看不出电脑那边为什么没推。',
+]
 
 HEADER = ('<header class="top"><div><h1>盘中</h1><p>沪深主板的资金、涨停炸板和昨天的名单，交易时间每分钟更新'
           ' · 只描述盘面，不是买卖信号</p></div><p class="meta">{meta}</p></header>\n')
@@ -64,7 +77,9 @@ GATE = """<form id="gate" class="panel gate" hidden><h2>输入密码</h2>
 BODY = """<div id="status" class="status idle"><span class="dot" aria-hidden="true"></span><span id="status-text">正在取数…</span>
 <span id="status-at" class="at"></span><button type="button" id="refresh" class="btn">现在刷新</button><ul id="status-errs" hidden></ul></div>
 <noscript><p class="warn">这个页面要在浏览器里开着 JavaScript 才能取数。</p></noscript>
-<section id="now"><h2>现在的盘面<small>按固定规则每分钟重算 · 只描述，不是买卖信号</small></h2><dl id="judge" class="panel judge"></dl></section>
+<section id="now"><h2>现在的盘面<small>按固定规则每分钟重算 · 只描述，不是买卖信号</small></h2>
+<div id="idx" class="panel idx" hidden></div><dl id="judge" class="panel judge"></dl></section>
+{links}
 <section id="comments" hidden><h2>点评<small>agent 午休和收盘后各看一次 · 只描述盘面，不是买卖建议</small></h2>
 <div id="comments-body" class="panel pad comments"></div></section>
 <section id="flow"><h2>主板主力资金<small id="flow-note"></small></h2><div class="panel box">
@@ -72,7 +87,7 @@ BODY = """<div id="status" class="status idle"><span class="dot" aria-hidden="tr
 <div class="plot"><p id="tip" class="tip"></p><div id="chart" class="chart"></div></div>
 <ul id="parts" class="parts"></ul></div></section>
 <section id="pools"><h2>涨停和炸板<small id="pool-note"></small></h2><div class="panel box">
-<div id="pool-kpis" class="lv-kpis"></div><div id="pool-lines" class="pool-lines"></div></div></section>
+<div id="pool-kpis" class="lv-kpis"></div><div id="pool-trend" class="pool-trend" hidden></div><div id="pool-lines" class="pool-lines"></div></div></section>
 <section id="list"><h2>名单股<small id="list-note"></small></h2><div id="list-body"></div></section>
 """
 
@@ -85,19 +100,23 @@ VIEW = """<div id="view" class="view" hidden><iframe id="view-f" title="栏目�
 def page(data: dict | None = None, online: bool = False) -> str:
     """data：名单、复盘摘要、点评（见 daily.live_data）。online：线上版，不带 data，打开后输密码解密 data.json；
     其余栏目点开时取 pages.json，同一把密钥解开后放进 iframe。"""
-    notes = ''.join(f'<li>{escape(n)}</li>' for n in NOTES)
+    notes = ''.join(f'<li>{escape(n)}</li>' for n in NOTES + (ONLINE_NOTES if online else []))
     meta = '<span id="made"></span>'
+    links = ('<section id="links"><h2>数据链路<small>这一页从哪里取数，哪一环断了标红</small></h2>'
+             + viz.block('links-3d', viz.live_links(online), '盘中页的数据链路：三路行情和电脑端名单，断了的标红',
+                         live=True) + '</section>')
     # 数据里的 < 全部转义，名称或点评里有 </script> 也不会提前结束脚本
     embed = '' if online else ('<script type="application/json" id="page-data">'
                                + json.dumps(data, ensure_ascii=False).replace('<', '\\u003c') + '</script>\n')
     return ('<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
             '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
             + ('<meta name="robots" content="noindex">\n' if online else '') +
-            f'<title>盘中</title>\n<style>{web.CSS}{CSS}</style>\n</head>\n<body>\n{web.nav("盘中", online)}'
+            f'<title>盘中</title>\n<style>{web.CSS}{viz.CSS}{CSS}</style>\n</head>\n<body>\n{web.nav("盘中", online, TOC)}'
             f'<main class="wrap" id="main">\n'
-            f'{HEADER.format(meta=meta)}{GATE if online else ""}<div id="app"{" hidden" if online else ""}>\n{BODY}'
+            f'{HEADER.format(meta=meta)}{GATE if online else ""}<div id="app"{" hidden" if online else ""}>\n{BODY.replace("{links}", links)}'
             f'<footer id="notes"><h2>说明</h2><ul>{notes}</ul></footer>\n</div>\n</main>\n{VIEW if online else ""}'
-            f'{embed}<script>const CFG = {json.dumps({**CFG, "online": online})};\n{SCRIPT}</script>\n</body>\n</html>\n')
+            f'{embed}<script>{web.NAV_SCRIPT}</script>\n{viz.tag()}'
+            f'<script>const CFG = {json.dumps({**CFG, "online": online})};\n{SCRIPT}</script>\n</body>\n</html>\n')
 
 
 # —— 页面脚本，分四段：取数、判断、显示、解密和启动 ——
@@ -113,6 +132,8 @@ const POOL_UT = '7eea3edcaed734bea9cbfc24409ed989';
 const POOLS = [['zt', 'getTopicZTPool', 'fbt:asc', '涨停池'], ['zb', 'getTopicZBPool', 'fbt:asc', '炸板池'],
                ['dt', 'getTopicDTPool', 'fund:asc', '跌停池']];
 const QQ = 'https://qt.gtimg.cn/q=';
+// 三个指数并进名单股那一个腾讯请求，不多发请求。只当大盘背景，不进名单、情绪和封单的计算
+const INDEX = [['sh000001', '上证'], ['sz399001', '深成'], ['sz399006', '创业板指']];
 const H8 = 8 * 3600e3, DAY = 86400e3, MIN = 60e3;
 const WEEK = '日一二三四五六';
 const SOURCES = {flow: ['资金', '东财'], pools: ['涨停池', '东财'], quotes: ['名单行情', '腾讯']};
@@ -134,16 +155,18 @@ function phase(now) {
   return m < 570 ? 'pre' : m < 691 ? 'am' : m < 780 ? 'lunch' : m < 901 ? 'pm' : 'post';
 }
 
-// 下次自动取数的时刻（毫秒时间戳）。day 是手上数据的日期。页面一直开着也能接着用到下一个交易日
-function nextAt(ms, day) {
+// 下次自动取数的时刻（毫秒时间戳）。day 是手上数据的日期，k 是哪一样。页面一直开着也能接着用到下一个交易日。
+// 名单行情（腾讯 1 个请求）在 9:25:05 先取一次集合竞价的结果，东财的资金和池子照旧 9:30:05 开始
+function nextAt(ms, day, k) {
   const now = bj(ms), p = phase(now), t = (ms + H8) % DAY, open = ms - t + 570 * MIN + 5e3;
+  const early = k === 'quotes' ? 5 * MIN : 0;
   const holiday = day && day < now.day && now.min >= 575;     // 过了 9:35 还是旧数据：今天休市
   if (p === 'closed' || p === 'post' || holiday) {
     let d = 1;
     while ([0, 6].includes(new Date(ms + H8 + d * DAY).getUTCDay())) d += 1;
-    return open + d * DAY;                                     // 下一个周一到周五的 9:30:05
+    return open + d * DAY - early;                             // 下一个周一到周五的 9:30:05（名单行情 9:25:05）
   }
-  if (p === 'pre') return open;
+  if (p === 'pre') return ms < open - early ? open - early : open;
   if (p === 'lunch') return ms - t + 780 * MIN + 5e3;
   return ms - t % MIN + MIN + 5e3;                             // 下一分钟的第 5 秒
 }
@@ -177,6 +200,8 @@ function combine(all, growth) {
   for (const s of all) {
     const p = String(s).split(','), q = sub.get(p[0]);
     if (!q || !/^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(p[0])) continue;
+    // 空字段 Number('') 是 0，会算出假的净流量：有一格空着这一分钟就不要
+    if ([1, 2, 3, 4, 5].some(i => !String(p[i] ?? '').trim() || !String(q[i] ?? '').trim())) continue;
     const v = [1, 2, 3, 4, 5].map(i => (Number(p[i]) - Number(q[i])) / 1e8);
     if (v.some(x => !Number.isFinite(x))) continue;
     out.push({day: p[0].slice(0, 10), hm: p[0].slice(11), main: v[0], small: v[1], mid: v[2], big: v[3], huge: v[4],
@@ -205,15 +230,16 @@ async function loadPools() {
   for (const [k, ep, sort, name] of POOLS) {
     const j = await get(POOL_API + ep + '?ut=' + POOL_UT + '&dpt=wz.ztzt&Pageindex=0&pagesize=10000&sort=' + sort +
                         '&date=' + date + '&_=' + Date.now());
-    const d = (j && j.data) || {}, rows = Array.isArray(d.pool) ? d.pool : [];
-    // 涨停池回包没有 data 就是没取到；炸板、跌停池那天可能真的一只都没有，没有 data 按 0 只算
-    if (k === 'zt' && !(j && j.data)) throw new Error('nodata');
+    // 一只都没有的池子也是 rc=0、有 data（tc=0、pool 是空数组）；出错的回包 rc 不是 0、没有 data，不能当成 0 只
+    if (!j || j.rc !== 0 || !j.data) throw new Error('nodata ' + name);
+    const d = j.data, rows = d.pool;
+    // 缺总数或名单的回包也不能当成 0 只（和程序里 sources.pool 的标准一样）
+    if (!Number.isInteger(d.tc) || !Array.isArray(rows)) throw new Error('broken ' + name);
     // 接口偶尔给出有重复、有漏的回包（行数照样等于自报的 tc），这种不认
-    if (Number.isFinite(d.tc) && !(rows.length === d.tc && new Set(rows.map(r => r.m + '.' + r.c)).size === d.tc)) {
-      throw new Error('dirty ' + name);
-    }
-    // 三个池子要是同一天的，不然涨停是今天的、跌停是昨天的
+    if (!(rows.length === d.tc && new Set(rows.map(r => r.m + '.' + r.c)).size === d.tc)) throw new Error('dirty ' + name);
+    // 三个池子要是同一天的，不然涨停是今天的、跌停是昨天的；有票却说不清是哪天的也不认
     const qd = d.qdate ? isoDay(String(d.qdate)) : '';
+    if (rows.length && !qd) throw new Error('broken ' + name);
     if (qd && day && qd !== day) throw new Error('mixed');
     if (qd) day = qd;
     out[k] = rows.map(r => ({code: (Number(r.m) === 1 ? 'sh' : 'sz') + r.c, name: clean(r.n), boards: Number(r.lbc) || 0,
@@ -233,19 +259,28 @@ function uniqueRows() {
 }
 
 // 腾讯一个请求取全部名单股，GBK 编码。字段：3 现价 4 昨收 5 开盘 6 量（手）9/10 买一价/量 19/20 卖一价/量
-// 30 时间 32 涨幅% 33 最高 47/48 涨停价/跌停价 49 量比
+// 30 时间 32 涨幅% 33/34 最高/最低 47/48 涨停价/跌停价 49 量比
 async function loadQuotes() {
   const codes = [...new Set(allRows().map(r => r.code))];
   if (!codes.length) return {data: null, day: '', gone: new Set()};
-  const text = await get(QQ + codes.join(','), true), q = new Map();
+  const text = await get(QQ + codes.concat(INDEX.map(x => x[0])).join(','), true), q = new Map(), idx = new Map();
   for (const line of text.split(';')) {
     const i = line.indexOf('="');
     if (i < 0) continue;
     // 空字段留成缺值，不当成 0
     const v = line.slice(i + 2).split('~'), n = k => v[k] === '' ? NaN : Number(v[k]);
+    const key = line.slice(0, i).trim().replace(/^v_/, '');
+    // 35 是「价格（点数）/量/成交额（元）」；37 是约整的万元，不用
+    const a = String(v[35] || '').split('/')[2], amount = a && a.trim() ? Number(a) : NaN;
+    if (INDEX.some(x => x[0] === key)) {
+      const price = n(3);
+      if (/^\d{14}$/.test(v[30] || '') && Number.isFinite(price)) idx.set(key, {price, pct: n(32), time: v[30], amount});
+      continue;
+    }
     if (v.length < 50 || !v[2]) continue;
     q.set(line.slice(0, i).trim().replace(/^v_/, ''), {name: clean(v[1]), price: n(3), pre: n(4), open: n(5), vol: n(6),
-      bid: n(9), bidVol: n(10), askVol: n(20), time: v[30], pct: n(32), high: n(33), up: n(47), down: n(48), vr: n(49)});
+      bid: n(9), bidVol: n(10), askVol: n(20), time: v[30], pct: n(32), high: n(33), low: n(34), up: n(47), down: n(48),
+      vr: n(49), amount});
   }
   if (!q.size) throw new Error('empty');
   let day = '';
@@ -256,7 +291,7 @@ async function loadQuotes() {
     if (!String(r.time).startsWith(day)) q.delete(c);
     else if (!tradable(r.name)) { q.delete(c); gone.add(c); }
   }
-  return {data: q, day: isoDay(day), gone};
+  return {data: q, day: isoDay(day), gone, idx};
 }
 
 const LOADERS = {flow: loadFlow, pools: loadPools, quotes: loadQuotes};
@@ -268,13 +303,14 @@ function why(e, k) {
   if (e instanceof SyntaxError) return host + '返回的不是数据，可能改了接口';
   if (e && e.message === 'mismatch') return '两次取到的数对不上，算不出主板';
   if (e && /^dirty /.test(e.message)) return '东财这次给的' + e.message.slice(6) + '不完整（有重复或漏掉的票）';
-  if (e && e.message === 'nodata') return '东财没有返回涨停池';
+  if (e && /^broken /.test(e.message)) return '东财这次给的' + e.message.slice(7) + '缺总数、名单或日期';
+  if (e && /^nodata/.test(e.message)) return '东财没有返回' + (e.message.slice(7) || '涨停池');
   if (e && e.message === 'mixed') return '东财这次给的三个池子不是同一天的';
   if (e && e.message === 'empty') return '腾讯没有返回名单股的行情';
   return '连不上' + host + '（可能断网，或者' + host + '暂时拦了这台设备的请求）';
 }
 
-// 取数中、或者手动刷新后 10 秒内，按钮不能点
+// 取数中、或者手动刷新后 60 秒内，按钮不能点：连点会超出每分钟 6 个请求，东财会拦
 const lockButton = () => { $('refresh').disabled = Object.keys(LOADERS).some(k => S[k].busy) || Date.now() < S.lock; };
 
 async function run(k) {
@@ -286,13 +322,14 @@ async function run(k) {
     const got = await LOADERS[k]();
     if (got.day !== s.day) s.hist = [];
     Object.assign(s, got, {fails: 0, error: '', at: Date.now()});
-    s.next = nextAt(s.at, s.day);
+    // 切回前台补取过一次的，下一次至少隔 50 秒（不然紧接着又到整分钟点，一分钟里发两轮）；之后回到每分钟第 5 秒
+    s.next = Math.max(nextAt(s.at, s.day, k), s.at + 50e3);
     remember(k);
   } catch (e) {
     s.fails += 1;
     s.error = why(e, k);
     // 取不到不等于休市：按手上没有数据排下一次，不然 9:35 以后断一次网就要等到下一个交易日
-    s.next = Math.max(nextAt(Date.now(), ''), Date.now() + Math.min(MIN * 2 ** (s.fails - 1), 10 * MIN));
+    s.next = Math.max(nextAt(Date.now(), '', k), Date.now() + Math.min(MIN * 2 ** (s.fails - 1), 10 * MIN));
   }
   s.busy = false;
   lockButton();
@@ -305,8 +342,25 @@ const refreshAll = () => { for (const k in LOADERS) run(k); };
 function tick() {
   lockButton();
   if (document.hidden || !S.ready) return;
+  const now = Date.now(), clock = bj(now), marketOpen = Object.keys(LOADERS).some(k => S[k].day === clock.day);
+  const minute = Math.floor(now / MIN);
+  if (minute !== S.statusMinute) { S.statusMinute = minute; statusBox(); }
+  if (marketOpen && ['am','pm'].includes(phase(clock))) {
+    for (const k in LOADERS) {
+      const s = S[k];
+      if (s.day && s.day < clock.day && !s.error && s.next > now + 10 * MIN)
+        s.next = Math.max(now, s.at + 10 * MIN);
+    }
+  }
   for (const k in LOADERS) if (!S[k].busy && S[k].next && Date.now() >= S[k].next) run(k);
-  if (CFG.online && S.key && Date.now() - S.dataAt > 5 * MIN) reloadData();
+  if (CFG.online && S.key && Date.now() - S.dataAt > dataEvery(Date.now())) reloadData();
+}
+
+// 线上版多久重取一次 data.json：平时 5 分钟；周一到周五 9:25–9:35（电脑推竞价表）每分钟一次。
+// 取的是 GitHub Pages 上的静态文件，不是行情接口，不占每分钟 6 个请求
+function dataEvery(ms) {
+  const now = bj(ms);
+  return phase(now) !== 'closed' && now.min >= 565 && now.min < 575 ? MIN : 5 * MIN;
 }
 """
 
@@ -323,6 +377,7 @@ const val = v => '<b class="' + tone(v) + '">' + yi(v) + '</b>';
 const md = d => d.slice(5) + ' 周' + WEEK[new Date(d + 'T00:00:00Z').getUTCDay()];
 const hms = ms => new Date(ms + H8).toISOString().slice(11, 19);
 const hm = ms => hms(ms).slice(0, 5);
+const stamp = ms => bj(ms).day.slice(5) + ' ' + hm(ms);        // 「12-07 18:06」，和 data.json 里 made 的写法一样
 // 不是今天的数据时写清是哪一刻的：取数时那天已经收盘就写「收盘」，不然写当时取数的时刻（比如页面在后台放了一夜、今天还没取到）
 const asOf = s => md(s.day) + (bj(s.at).day > s.day || bj(s.at).min >= 900 ? ' 收盘' : ' ' + hm(s.at) + ' 时');
 const abs1 = v => (Math.abs(v) >= 1000 ? Math.abs(v).toFixed(0) : Math.abs(v).toFixed(1)) + ' 亿';
@@ -342,9 +397,11 @@ function mean(xs) {
 const LISTS = [['ladder', '连板'], ['first', '首板'], ['pullback', '涨停后回调'], ['breakout', '放量突破']];
 
 const EPS = 1e-6;
-// 名单股现在的状态：zt 封住涨停（涨停价上没有卖单）、zb 炸开（今天碰过涨停价、现在没封住）、dt 跌停、none 还没成交
+// 名单股现在的状态：zt 封住涨停（涨停价上没有卖单）、zb 炸开（今天碰过涨停价、现在没封住）、dt 跌停、none 还没成交；
+// unk 在涨停价上但腾讯没给卖一量，看不出封没封住
 function state(q) {
   if (!traded(q)) return 'none';
+  if (q.up > 0 && q.price >= q.up - EPS && Number.isNaN(q.askVol)) return 'unk';
   if (q.up > 0 && q.price >= q.up - EPS && !(q.askVol > 0)) return 'zt';
   if (q.down > 0 && q.price <= q.down + EPS) return 'dt';
   if (q.up > 0 && q.high >= q.up - EPS) return 'zb';
@@ -380,6 +437,9 @@ function ref(day) {                                             // 拿来比的�
   for (const s of days()) if (s.day < day && (!r || s.day > r.day)) r = s;
   return r;
 }
+
+// 名单股的行情是不是今天 9:25–9:30 取的：这几分钟给的是集合竞价的结果（开盘价、竞价成交），9:30 以后才连续成交
+const auction = q => !!q.data && q.day === bj(q.at).day && bj(q.at).min >= 565 && bj(q.at).min < 570;
 
 // 名单是不是上一个交易日选的：名单里记的收盘价和腾讯给的昨收，八成以上对得上就算
 function fresh() {
@@ -527,7 +587,7 @@ function moodLines() {
   const done = own(p.day), r = ref(p.day), lines = [];
   if (done) {
     lines.push(pill(done.mood) + md(p.day) + ' 收盘（复盘）：' + (Number.isFinite(done.y_zt_avg) ? '昨天涨停的今天平均 ' +
-               pc(done.y_zt_avg) + '，' : '') + '炸板率 ' + share(done.zb_rate) + '。');
+               pc(done.y_zt_avg) + '，' : '') + (Number.isFinite(done.zb_rate) ? '炸板率 ' + share(done.zb_rate) : '炸板家数没取到') + '。');
   } else {
     const y = yzt(p.day);
     lines.push(pill(moodOf(y ? y.avg : NaN, rate)) + (y ? '昨天涨停的 ' + y.n + ' 只今天平均 ' + pc(y.avg) + '，' : '') +
@@ -549,18 +609,20 @@ function listLines() {
   if (!q.data) return [head + '：' + (q.error ? '行情取不到，' + esc(q.error) : '正在取行情…')];
   if (!(q.day > d.day)) return [head + '是 ' + md(d.day) + ' 收盘选的，下一个交易日开盘后在这里看它们的表现。'];
   const xs = rows.map(r => q.data.get(r.code)).filter(traded), n = st => xs.filter(x => state(x) === st).length;
-  const c = cover(null);
+  const c = cover(null), auc = auction(q);
   const lines = [head + (fresh() ? '' : '，是 ' + md(d.day) + ' 收盘选的，不是上一个交易日的') +
-                 (c.got < c.n ? '，腾讯只给了 ' + c.got + ' 只今天的行情' : '') + '：涨 ' +
-                 xs.filter(x => x.pct > 0).length + '、跌 ' + xs.filter(x => x.pct < 0).length + '，平均 ' +
+                 (c.got < c.n ? '，腾讯只给了 ' + c.got + ' 只今天的行情' : '') + (auc ? '：竞价高开 ' : '：涨 ') +
+                 xs.filter(x => x.pct > 0).length + (auc ? '、低开 ' : '、跌 ') + xs.filter(x => x.pct < 0).length + '，平均 ' +
                  pc(mean(xs.map(x => x.pct))) + '。'];
-  lines.push('封住涨停 ' + n('zt') + ' 只，炸开 ' + n('zb') + ' 只，跌停 ' + n('dt') + ' 只；量比 2 以上 ' +
-             xs.filter(x => x.vr >= 2).length + ' 只。');
+  lines.push(auc ? '竞价涨停 ' + n('zt') + ' 只，竞价跌停 ' + n('dt') + ' 只。'
+                 : '封住涨停 ' + n('zt') + ' 只，炸开 ' + n('zb') + ' 只，跌停 ' + n('dt') + ' 只；量比 2 以上 ' +
+                   xs.filter(x => x.vr >= 2).length + ' 只。');
   const per = LISTS.map(([k, t]) => {
     const part = ofList(k);
     if (!part.length) return '';
     return t + ' ' + part.length + ' 只' + (k === 'ladder' || k === 'first'
-      ? (fresh() ? '继续涨停 ' : '现在封住涨停 ') + part.filter(x => state(x) === 'zt').length + ' 只' : '平均 ' + pc(mean(part.map(x => x.pct))));
+      ? (auc ? '竞价涨停 ' : fresh() ? '继续涨停 ' : '现在封住涨停 ') + part.filter(x => state(x) === 'zt').length + ' 只'
+      : '平均 ' + pc(mean(part.map(x => x.pct))));
   }).filter(Boolean);
   if (per.length) lines.push(per.join('；') + '。');
   return lines;
@@ -583,7 +645,7 @@ function listChanges() {
     const was = b.snap.get(r.code), x = q.get(r.code);
     if (!was || !x) continue;
     const st = state(x);
-    if (st === 'none' || was.st === 'none') continue;     // 没成交或这次缺数，看不出变化
+    if (st === 'none' || was.st === 'none' || st === 'unk' || was.st === 'unk') continue;     // 没成交或这次缺数，看不出变化
     if (st === was.st) {
       const k = st === 'zt' && was.seal > 0 ? seal(x) / was.seal : 1;
       if (k <= 0.5 || k >= 2) ev.push([r.name, '封单 ' + wan(was.seal) + ' → ' + wan(seal(x)), k < 1 ? 'down' : 'up']);
@@ -622,7 +684,7 @@ function statusBox() {
   let text;
   if (!latest) text = keys.some(k => S[k].busy) ? '正在取数…' : '还没取到数据';
   else if (live) text = trading ? '交易中，每分钟更新' : p === 'lunch' ? '午休 · 13:00 以后接着更新' :
-                        p === 'pre' ? '还没开盘 · 9:30 以后每分钟更新' : '已收盘';
+                        p === 'pre' ? (auction(S.quotes) ? '集合竞价已出' : '还没开盘') + ' · 9:30 以后每分钟更新' : '已收盘';
   else if (p === 'pre' || (trading && now.min < 575)) {
     text = (p === 'pre' ? '还没开盘' : '等今天第一分钟的数据') + ' · 先显示 ' + md(latest) + ' 的数据';
   } else if (p === 'closed' || keys.some(k => S[k].day && S[k].at && bj(S[k].at).day === now.day && bj(S[k].at).min >= 575)) {
@@ -635,14 +697,51 @@ function statusBox() {
     return '<li>' + SOURCES[k][0] + '：' + esc(s.error) + again + (got ? '。显示的是 ' + got + ' 取到的数' : '') + '</li>';
   });
   if (CFG.online && S.dataError) errs.push('<li>名单和点评：' + esc(S.dataError) + '</li>');
-  const stale = staleList();
+  const stale = staleList(), late = sentLate();
   if (stale) errs.push('<li>复盘：' + stale + '</li>');
+  if (late) errs.push('<li>线上：' + late + '</li>');
   $('status').className = 'status ' + (errs.length ? 'bad' : live && trading ? 'live' : 'idle');
   $('status-text').textContent = text;
   const at = Math.max(0, ...keys.map(k => S[k].at));
   $('status-at').textContent = at ? '更新于 ' + hms(at) : '';
   $('status-errs').innerHTML = errs.join('');
   $('status-errs').hidden = !errs.length;
+  linksBox(stale, late);
+}
+
+// 线上这一版（Last-Modified）今天还没更新过：只在今天开市（今天的行情或池子已经取到）、过了 9:40 才说。
+// 电脑停机、推送失败、网站没部署，手机上的页面照样能开、股价照样在跳；电脑那边为什么没推，这里看不出来
+function sentLate() {
+  const now = bj(Date.now());
+  if (!CFG.online || !(S.sent > 0) || now.min < 580 || bj(S.sent).day >= now.day) return '';
+  if (!Object.keys(LOADERS).some(k => S[k].day === now.day)) return '';
+  return '这一版是 ' + stamp(S.sent) + ' 更新的，今天竞价后的新版还没到（电脑没开、推送失败或网站没部署都会这样）';
+}
+
+// 数据链路图：每一路取数的结果；名单过期（电脑端盘后没跑出来）或线上 data.json 解不开也算断
+const LINK_RATE = {flow: '每分钟 2 个请求', pools: '每分钟 3 个请求', quotes: '每分钟 1 个请求'};
+function linkState(k) {
+  const s = S[k], now = bj(Date.now());
+  if (k === 'quotes' && !uniqueRows().length) return ['idle', '名单是空的，没有要取的股票'];
+  if (s.error) return ['err', s.error + (s.at ? '；显示的是 ' + (bj(s.at).day === now.day ? '' : md(bj(s.at).day) + ' ') + hm(s.at) + ' 取到的数' : '')];
+  if (!s.at) return ['idle', s.busy ? '正在取数…' : '还没取到'];
+  if (k === 'flow' && !(s.rows && s.rows.length)) return ['idle', '连上了，暂无可用的分时资金（开盘前是正常的）'];
+  return ['ok', LINK_RATE[k] + ' · ' + hm(s.at) + ' 取到' + (s.day ? ' ' + md(s.day) + ' 的数' : '')];
+}
+function linksBox(stale, late) {
+  const box = $('links-3d');
+  if (!box || !window.V3) return;
+  const model = JSON.parse(box.querySelector('script.v3-data').textContent);
+  for (const n of model.nodes) {
+    if (LOADERS[n.id]) [n.state, n.detail] = linkState(n.id);
+    else if (n.id === 'list') {
+      const d = S.data;
+      [n.state, n.detail] = CFG.online && S.dataError ? ['err', S.dataError] : stale ? ['err', stale] : late ? ['err', late] :
+        d && d.day ? ['ok', '名单是 ' + md(d.day) + ' 收盘选的' + (d.made ? '，生成于 ' + d.made : '') +
+                            (CFG.online && S.sent > 0 ? '；线上这一版 ' + stamp(S.sent) + ' 更新' : '')] : ['idle', '还没有名单'];
+    }
+  }
+  window.V3.show(box, model);
 }
 
 function judgeBox() {
@@ -655,14 +754,26 @@ function judgeBox() {
     ls.map((l, i) => '<p' + (i ? ' class="sub"' : '') + '>' + l + '</p>').join('') + '</dd></div>').join('');
 }
 
+// 写收盘点评时看到的复盘数（seen，daily.add_note 记下的）和这天现在的复盘对不上：18:00 重做以后数变了，点评里的还是旧数
+const SEEN = {mood: '情绪', zt: '涨停', zb: '炸板', dt: '跌停', zb_rate: '炸板率', y_zt_avg: '昨天涨停的今天平均'};
+function redone(day, it) {
+  const s = own(day), seen = it.seen;
+  if (!s || !seen || typeof seen !== 'object') return '';
+  const diff = Object.keys(SEEN).filter(k => k in seen && seen[k] !== s[k]);
+  return diff.length ? '写这条点评以后复盘又更新过，' + diff.map(k => SEEN[k]).join('、') + '变了，以页面上的数为准。' : '';
+}
+
 function commentsBox() {
   const n = S.data && S.data.notes, items = n && Array.isArray(n.items) ? n.items : [];
   $('comments').hidden = !items.length;
   if (!items.length) return;
   const when = n.day === today() ? '今天' : md(n.day);
-  $('comments-body').innerHTML = items.map(it => '<article><h3>' + esc(it.slot) + '<small>' + when + ' ' + esc(it.at) +
-    '</small></h3>' + String(it.text).split(/\n+/).filter(s => s.trim()).map(s => '<p>' + esc(s) + '</p>').join('') +
-    '</article>').join('');
+  $('comments-body').innerHTML = items.map(it => {
+    const redo = redone(n.day, it);
+    return '<article><h3>' + esc(it.slot) + '<small>' + when + ' ' + esc(it.at) + '</small></h3>' +
+      (redo ? '<p class="redo">' + redo + '</p>' : '') +
+      String(it.text).split(/\n+/).filter(s => s.trim()).map(s => '<p>' + esc(s) + '</p>').join('') + '</article>';
+  }).join('');
 }
 
 function kpis() {
@@ -784,6 +895,52 @@ function tip(k) {
   dot.setAttribute('visibility', show);
 }
 
+// 大盘背景：三个指数和沪深两市成交额（腾讯指数口径：上证指数 + 深证成指两行相加，不是去 ST 主板）
+function idxBox() {
+  const el = $('idx'), m = S.quotes.idx;
+  if (!m || !m.size) { el.hidden = true; return; }
+  const cells = INDEX.map(([c, name]) => {
+    const x = m.get(c);
+    return '<span class="ix"><span class="k">' + name + '</span>' +
+      (x ? '<b>' + x.price.toFixed(2) + '</b> ' + pc(x.pct) : '<span class="m">暂缺</span>') + '</span>';
+  });
+  const sh = m.get('sh000001'), sz = m.get('sz399001');
+  // 两行同一天才相加；不在同一分钟的写「约」
+  const both = sh && sz && Number.isFinite(sh.amount) && Number.isFinite(sz.amount) && sh.time.slice(0, 8) === sz.time.slice(0, 8);
+  const sum = both ? sh.amount + sz.amount : NaN;
+  cells.push('<span class="ix"><span class="k">两市成交</span>' + (both ? '<b>' + (sh.time.slice(0, 12) === sz.time.slice(0, 12) ? '' : '约 ') +
+    (sum >= 1e12 ? (sum / 1e12).toFixed(2) + ' 万亿' : Math.round(sum / 1e8) + ' 亿') + '</b>' : '<span class="m">暂缺</span>') + '</span>');
+  const x = sh || sz || m.values().next().value, day = isoDay(x.time.slice(0, 8));
+  const when = day === today() ? '腾讯 ' + x.time.slice(8, 10) + ':' + x.time.slice(10, 12) + ':' + x.time.slice(12, 14) : md(day) + ' 的';
+  el.innerHTML = cells.join('') + '<span class="m">' + when + (S.quotes.error ? '（这次没取到，显示的是上次的）' : '') +
+    ' · 腾讯指数口径，不是去 ST 主板</span>';
+  el.hidden = false;
+}
+
+// 涨停、炸板、跌停家数在本页打开以后的走势（内存里最近 45 分钟，不存盘，关掉页面就没了）
+function poolTrend() {
+  const el = $('pool-trend'), p = S.pools, h = p.hist || [];
+  if (!h.length || p.day !== today()) { el.hidden = true; return; }
+  el.hidden = false;
+  const first = hm(h[0].at);
+  if (h.length < 2) { el.innerHTML = '<p class="m">家数走势正在积累：本页 ' + first + ' 起观察，要再取一次才画得出</p>'; return; }
+  const W = 600, H = 80, L = 0, R = 0, T = 6, B = 4, t0 = h[0].at, t1 = h[h.length - 1].at;
+  const ser = [['zt', 'up', '涨停'], ['zb', 'mid', '炸板'], ['dt', 'down', '跌停']];
+  const top = Math.max(5, ...h.map(x => Math.max(x.snap.zt.size, x.snap.zb.size, x.snap.dt.size)));
+  const X = at => L + (W - L - R) * (t1 > t0 ? (at - t0) / (t1 - t0) : 1), Y = v => T + (H - T - B) * (1 - v / top);
+  // 两次取数隔了 3 分钟以上（后台、断网、午休）就断开，不连成一条线冒充中间的数
+  const path = k => h.map((x, i) => (i && x.at - h[i - 1].at <= 3 * MIN ? 'L' : 'M') +
+    X(x.at).toFixed(1) + ' ' + Y(x.snap[k].size).toFixed(1)).join('');
+  const last = h[h.length - 1].snap, line = (y, c) => '<line class="' + c + '" x1="' + L + '" x2="' + (W - R) + '" y1="' + y + '" y2="' + y + '"/>';
+  el.innerHTML = '<p class="m">' + ser.map(([k, c, name]) => name + ' <b class="' + c + '">' + last[k].size + '</b>').join(' · ') +
+    '　本页 ' + first + ' 起观察 · 最近 45 分钟</p>' +
+    '<svg viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="涨停、炸板、跌停家数走势">' +
+    line(Y(top), 'grid') + line(Y(0), 'zero') +
+    ser.map(([k, c]) => '<path class="ln ' + c + '" d="' + path(k) + '"/>').join('') + '</svg>' +
+    // 拉伸的 svg 里放字会变形，刻度写在外面
+    '<div class="ax-row"><span>' + first + '</span><span>虚线是 ' + top + ' 家，底线是 0</span><span>' + hm(t1) + '</span></div>';
+}
+
 function poolBox() {
   const p = S.pools, d = p.data, r = d ? ref(p.day) : null;
   const zt = d ? d.zt.length : null, zb = d ? d.zb.length : null, dt = d ? d.dt.length : null;
@@ -816,20 +973,58 @@ function poolBox() {
 }
 
 const SHOW = 15;
-const STATE_TAG = {zt: ['up', '封住'], zb: ['mid', '炸开'], dt: ['down', '跌停'], none: ['', '没成交']};
-const HEAD = '<thead><tr><th class="name">名称</th><th class="code">代码</th><th>涨跌</th><th class="c">状态</th><th>封单</th>' +
-             '<th>封单变化</th><th>量比</th><th>开盘</th></tr></thead>';
+const STATE_TAG = {zt: ['up', '封住'], zb: ['mid', '炸开'], dt: ['down', '跌停'], none: ['', '没成交'], unk: ['mid', '封板不明']};
+const head = c => '<thead><tr><th class="name">名称</th><th class="code">代码</th><th>现价</th>' +
+  (c.auc ? '<th>竞价涨幅</th><th>占昨日成交</th>' : '<th>涨跌</th>') + '<th class="c">状态</th><th>封单</th><th>封单变化</th><th>量比</th><th>开盘</th>' +
+  (c.trig ? '<th>触发价 / 穿价</th><th class="c">到没到</th>' : '') + (c.why ? '<th class="why">涨停原因</th>' : '') + '</tr></thead>';
+const p2 = v => Number.isFinite(v) ? v.toFixed(2) : '—';
 
-function stockRow(r, x, b) {
+// 今天用的触发价、穿价（单位：分），和冻结账本同一套整数算法；今天的昨收和名单收盘对不上（除权）就按昨收重算
+const cents = v => Math.round(v * 100);
+function trigNow(t, x) {
+  if (!(t.cut > 0)) return null;
+  if (!(t.dip_pct > 0 && t.cut_permille > 0 && x.pre > 0) || cents(x.pre) === cents(t.base)) {
+    return {price: cents(t.price), cut: cents(t.cut), redo: false};
+  }
+  const price = Math.floor((cents(x.pre) * t.dip_pct + 50) / 100);
+  return {price, cut: Math.floor((price * t.cut_permille + 500) / 1000), redo: true};
+}
+
+// 观察对象的触发价到没到，口径和复盘里的说明一样：开盘就低于触发价，或者最低到了穿价。
+// when：now 名单是上一个交易日选的、行情是今天的；later 还没到名单的下一个交易日；stale 名单不是上一个交易日的
+function reach(n, x, when) {
+  if (when === 'later') return '<span class="m">次日看</span>';
+  if (when === 'stale' || !n) return '—';
+  if (x.open > 0 && cents(x.open) < n.price) return '<span class="pill hit" title="开盘 ' + p2(x.open) + '，低于触发价">已到</span>';
+  if (x.low > 0 && cents(x.low) <= n.cut) return '<span class="pill hit" title="最低 ' + p2(x.low) + '，到了穿价">已到</span>';
+  return '<span class="pill" title="最低 ' + p2(x.low) + '，穿价 ' + p2(n.cut / 100) + '">未到</span>';
+}
+
+function stockRow(r, x, b, c) {
   const st = state(x), was = b && b.snap.get(r.code), s = seal(x), live = traded(x), tag = x ? STATE_TAG[st] : null;
   let ch = s && was && was.st === 'zt' && was.seal > 0 ? (s / was.seal - 1) * 100 : NaN;
   if (Math.abs(ch) < 0.5) ch = NaN;                  // 没怎么变就空着
+  const t = r.trigger && r.trigger.price > 0 ? r.trigger : null;
+  const n = t && c.when === 'now' && live ? trigNow(t, x) : null, redo = n && n.redo;
+  const trig = t ? '<td class="trig"' + (redo ? ' title="昨晚按收盘 ' + p2(t.base) + ' 算的是 ' + p2(t.price) + ' / ' + p2(t.cut) +
+    '；今天除权，按昨收 ' + p2(x.pre) + ' 重算"' : '') + '>' + (redo ? p2(n.price / 100) + '<small> / ' + p2(n.cut / 100) + ' · 除权重算'
+    : p2(t.price) + '<small> / ' + p2(t.cut)) + '</small></td><td class="c">' + reach(n, x, c.when) + '</td>' : '<td>—</td><td></td>';
+  // 涨停原因只在加号后换行，不把一个词拆到两行
+  const why = (r.reason ? esc(r.reason).split('+').map((p, i, a) => '<span>' + p + (i < a.length - 1 ? '+' : '') + '</span>').join('<wbr>') : '') +
+    (r.top_concept ? (r.reason ? ' ' : '') + '<span class="tag">' + esc(r.top_concept) + '</span>' : '');
   return '<tr><td class="name">' + esc(r.name) + (r.list === 'ladder' && r.boards ? '<small>' + r.boards + ' 板</small>' : '') +
-    '</td><td class="code">' + esc(r.code.slice(2)) + '</td><td>' + (live ? pc(x.pct) : '—') + '</td>' +
+    '</td><td class="code">' + esc(r.code.slice(2)) + '</td>' +
+    '<td>' + (live ? '<span class="' + (x.pct > 0 ? 'up' : x.pct < 0 ? 'down' : '') + '">' + p2(x.price) + '</span>' : '—') + '</td>' +
+    '<td>' + (live ? pc(x.pct) : '—') + '</td>' +
+    // 9:25–9:30：竞价成交 ÷ 名单那天的成交额（和复盘里竞价表的「占昨日成交」一样）；名单里没有成交额的写 —
+    (c.auc ? '<td' + (live && x.amount > 0 ? ' title="竞价成交 ' + wan(x.amount) + (r.amount > 0 ? '，昨日成交 ' + wan(r.amount) : '') + '"' : '') +
+      '>' + (live && x.amount > 0 && r.amount > 0 ? (x.amount / r.amount * 100).toFixed(1) + '%' : '—') + '</td>' : '') +
     '<td class="c">' + (tag ? '<span class="pill ' + tag[0] + '">' + tag[1] + '</span>' : '') + '</td>' +
     '<td>' + (s ? wan(s) : '') + '</td><td>' + (Number.isFinite(ch) ? pc(ch, 0) : '') + '</td>' +
     '<td>' + (live && x.vr > 0 ? x.vr.toFixed(2) : '—') + '</td>' +
-    '<td>' + (live && x.pre > 0 && x.open > 0 ? pc((x.open / x.pre - 1) * 100) : '—') + '</td></tr>';
+    '<td>' + (live && x.pre > 0 && x.open > 0 ? pc((x.open / x.pre - 1) * 100) : '—') + '</td>' +
+    (c.trig ? trig : '') +
+    (c.why ? '<td class="why">' + why + '</td>' : '') + '</tr>';
 }
 
 function listBox() {
@@ -840,8 +1035,9 @@ function listBox() {
     return;
   }
   const same = q.data && !(q.day > d.day);
-  $('list-note').textContent = md(d.day) + ' 收盘选的' + (q.at ? ' · 腾讯行情 ' + hms(q.at) : '') +
+  $('list-note').textContent = md(d.day) + ' 收盘选的' + (q.at ? ' · 腾讯行情 ' + hms(q.at) + (auction(q) ? '（集合竞价）' : '') : '') +
     (same ? ' · 下面是它们 ' + asOf(q) + '的样子' : '') + (b ? ' · 封单变化和 ' + hm(b.at) + ' 比' : '');
+  const when = !(q.data && q.day > d.day) ? 'later' : fresh() ? 'now' : 'stale';
   body.innerHTML = LISTS.map(([k, t]) => {
     const rows = listRows().filter(r => r.list === k).map(r => ({r, x: q.data ? q.data.get(r.code) : null}));
     if (!rows.length) return '';
@@ -849,15 +1045,22 @@ function listBox() {
     rows.sort((a, c) => key(c) - key(a));
     const open = S.open[k] || rows.length <= SHOW + 3, shown = open ? rows : rows.slice(0, SHOW);
     const note = rows.length + ' 只' + (k === 'ladder' ? ' · 板数是 ' + md(d.day) + ' 收盘时的' : '');
-    return '<div class="list"><h3>' + t + '<small>' + note + '</small></h3><div class="tbl"><table>' + HEAD + '<tbody>' +
-      shown.map(o => stockRow(o.r, o.x, b)).join('') + '</tbody></table></div>' +
-      (open ? '' : '<button type="button" class="more" data-list="' + k + '">显示全部 ' + rows.length + ' 只</button>') + '</div>';
+    const c = {when, auc: auction(q), trig: rows.some(o => o.r.trigger && o.r.trigger.price > 0),
+               why: rows.some(o => o.r.reason || o.r.top_concept)};
+    // 触发价是按哪条算的，再加上和复盘一样的口径说明（里面已经写了观察对象没通过检验，这里不再重复 trigger.note）
+    const how = [...new Set(rows.filter(o => o.r.trigger && o.r.trigger.rule).map(o => '触发价按「' + o.r.trigger.rule + '」算。'))];
+    const foot = c.trig ? '<p class="note">' + esc(how.join('') + CFG.trig_note) + '</p>' : '';
+    return '<div class="list"><h3>' + t + '<small>' + note + '</small></h3><div class="tbl"><table>' + head(c) + '<tbody>' +
+      shown.map(o => stockRow(o.r, o.x, b, c)).join('') + '</tbody></table></div>' +
+      (open ? '' : '<button type="button" class="more" data-list="' + k + '">显示全部 ' + rows.length + ' 只</button>') + foot + '</div>';
   }).join('');
 }
 
 function render() {
   const d = S.data;
-  $('made').textContent = d && d.day ? '名单 ' + md(d.day) + (d.made ? ' · 生成于 ' + d.made : '') : '';
+  // 线上版另写这一版几点更新（GitHub Pages 给的 Last-Modified）：名单、点评是哪天的，和网站最近一次更新分开看
+  $('made').textContent = [d && d.day ? '名单 ' + md(d.day) + (d.made ? ' · 生成于 ' + d.made : '') : '',
+                           CFG.online && S.sent > 0 ? '线上这一版 ' + stamp(S.sent) + ' 更新' : ''].filter(Boolean).join(' · ');
   statusBox();
   judgeBox();
   commentsBox();
@@ -865,6 +1068,8 @@ function render() {
   chart();
   parts();
   poolBox();
+  poolTrend();
+  idxBox();
   listBox();
 }
 
@@ -883,7 +1088,7 @@ box.addEventListener('pointerdown', point);
 // 手指离开屏幕后读数留着，鼠标移出才回到最新一分钟
 box.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') { S.hover = -1; tip(-1); } });
 $('refresh').addEventListener('click', () => {
-  S.lock = Date.now() + 10e3;
+  S.lock = Date.now() + 60e3;
   refreshAll();
   if (CFG.online && S.key) reloadData();
 });
@@ -925,7 +1130,13 @@ async function unseal(box, raw) {
     new DataView(n.buffer).setUint32(0, i);
     return hmac(encK, cat(nonce, n));
   }));
-  return JSON.parse(new TextDecoder().decode(ct.map((b, i) => b ^ blocks[i >> 5][i & 31])));
+  let plain = ct.map((b, i) => b ^ blocks[i >> 5][i & 31]);
+  if (box.z === 'gzip') {     // pages.json 加密前先压缩过（iPhone 要 iOS 16.4 起才有 DecompressionStream）
+    if (typeof DecompressionStream !== 'function') throw new Error('gzip');
+    const s = new Blob([plain]).stream().pipeThrough(new DecompressionStream('gzip'));
+    plain = new Uint8Array(await new Response(s).arrayBuffer());
+  }
+  return JSON.parse(new TextDecoder().decode(plain));
 }
 
 function savedKey() {
@@ -948,8 +1159,9 @@ async function fetchBox(name = 'data.json') {
   if (!r.ok) throw new Error('HTTP ' + r.status);
   const box = await r.json();
   const isB64 = s => typeof s === 'string' && s.length % 4 === 0 && /^[A-Za-z0-9+\/]+={0,2}$/.test(s);
-  if (!box || box.v !== 1 || !(Number.isInteger(box.iter) && box.iter > 0) ||
+  if (!box || box.v !== 1 || !(Number.isInteger(box.iter) && box.iter > 0) || ![undefined, 'gzip'].includes(box.z) ||
       !['salt', 'nonce', 'data', 'tag'].every(k => isB64(box[k]))) throw new Error('format');
+  box.sent = Date.parse(r.headers.get('Last-Modified') || '');     // 网站部署这一版的时间；没有这个头是 NaN
   return box;
 }
 
@@ -963,7 +1175,7 @@ function take(box, data) {
   const codes = d => d && Array.isArray(d.lists) ? d.lists.map(r => r.code).join() : '';
   const changed = S.ready && codes(S.data) !== codes(data);
   const pagesChanged = !S.data || S.data.pages_v !== data.pages_v;   // pages_v：pages.json 内容的摘要
-  Object.assign(S, {box, data, dataError: ''});
+  Object.assign(S, {box, data, dataError: '', sent: box.sent});
   if (pagesChanged) S.pagesStale = true;
   if (changed) run('quotes');        // 换了一批名单（比如收盘后选出新的），马上取它们的行情
   if (pagesChanged && S.ready && S.view) route();   // 正看着别的栏目时换成新版
@@ -986,13 +1198,16 @@ async function loadData() {
   try {
     const box = await fetchBox();
     if (S.keyFor !== box.salt + '/' + box.iter) { gate('密码换过了，请输入新密码。'); return false; }
-    if (S.box && ['data', 'nonce', 'tag'].every(k => box[k] === S.box[k])) { S.dataError = ''; return true; }
+    if (S.box && ['data', 'nonce', 'tag'].every(k => box[k] === S.box[k])) {
+      Object.assign(S, {dataError: '', sent: box.sent});
+      return true;
+    }
     const data = await unseal(box, S.key);
     if (data) take(box, data);
     else if (S.box) S.dataError = '新的 data.json 校验不过，先用之前的';
     else { gate('记住的密码解不开，请重新输入。'); return false; }
   } catch (e) {
-    S.dataError = dataWhy(e) + '，' + hm(Date.now() + 5 * MIN) + ' 自动再试';
+    S.dataError = dataWhy(e) + '，' + hm(Date.now() + dataEvery(Date.now())) + ' 自动再试';
   }
   return true;
 }
@@ -1027,6 +1242,8 @@ function viewName() {
 function pagesWhy(e) {
   if (e && e.message === 'HTTP 404') return '网站上还没有这一页，等下一次更新';
   if (e && e.message === 'tag') return 'pages.json 校验不过';
+  if (e && e.message === 'old') return '栏目还是上一版的，网站正在更新，过一两分钟再试';
+  if (e && e.message === 'gzip') return '这个浏览器太旧，解不开栏目（iPhone 要 iOS 16.4 以上）';
   return dataWhy(e).replace('data.json', 'pages.json');
 }
 
@@ -1037,12 +1254,30 @@ function getPages() {
     pagesLoad = (async () => {
       const box = await fetchBox('pages.json');
       if (box.salt + '/' + box.iter !== S.keyFor) throw new Error('key');
-      const pages = await unseal(box, S.key);
-      if (!pages) throw new Error('tag');
-      return Object.assign(S, {pages, pagesStale: false}).pages;
+      const got = await unseal(box, S.key);
+      if (!got) throw new Error('tag');
+      // 现在的格式是 {v, pages}，v 要和 data.json 的 pages_v 一样：网站更新到一半时，别把旧栏目当新的。
+      // data.json 隔几分钟才重取一次（dataEvery），对不上时先重取它一次（旧的可能是它）
+      const same = () => !got.pages || got.v === (S.data && S.data.pages_v);
+      if (!same() && await loadData()) render();
+      if (!same()) throw new Error('old');
+      return Object.assign(S, {pages: got.pages || got, pagesStale: false}).pages;
     })().finally(() => { pagesLoad = null; });
   }
   return pagesLoad;
+}
+
+// 换版前记下正在读的地方：窗口顶上落在哪一节（带 id 的 section、footer）、往下读了多少；换版后回到同一节的同一处。
+// 只记 scrollY 不够：9:26 复盘顶上多出竞价表，同一个 scrollY 就是别的内容了
+function spot(w) {
+  const secs = [...w.document.querySelectorAll('main section[id], main footer[id]')]
+    .filter(e => e.getClientRects().length && e.getBoundingClientRect().top <= 1);
+  const e = secs.pop();
+  return {y: w.scrollY, id: e ? e.id : '', off: e ? -e.getBoundingClientRect().top : 0};
+}
+function back(w, k) {
+  const e = k.id && w.document.getElementById(k.id);
+  w.scrollTo(0, e ? e.getBoundingClientRect().top + w.scrollY + k.off : k.y);
 }
 
 async function route() {
@@ -1054,28 +1289,42 @@ async function route() {
   $('main').hidden = v !== '盘中';
   view.hidden = v === '盘中';
   if (v === '盘中') { document.title = '盘中'; return; }
-  view.style.top = document.querySelector('.site').getBoundingClientRect().bottom + 'px';
   if (S.view === v && !S.pagesStale && !f.hidden) return;     // iframe 里就是这一页
+  // iframe 里的页面自带栏目，显示时铺满窗口；取数中或取不到时让出外层的栏目，好切到别处
+  const frame = on => { f.hidden = !on; view.classList.toggle('wait', !on); };
   const fail = text => {
     S.view = '';
-    f.hidden = true;
+    frame(false);
     msg.innerHTML = esc(text) + ' <button type="button" class="btn" id="view-retry">再试一次</button>';
   };
   // 有旧内容时先留着，取到新版再换；没有才显示「正在取」
-  if (S.view !== v) { f.hidden = true; msg.textContent = '正在取「' + v + '」…'; }
+  if (S.view !== v) { frame(false); msg.textContent = '正在取「' + v + '」…'; }
   let pages;
   try {
     pages = await getPages();
   } catch (e) {
     if (e.message === 'key') return gate('密码换过了，请输入新密码。');
-    if (viewName() === v) fail(pagesWhy(e) + '。');
-    return;
+    // 网站更新到一半：手上有上一版就接着显示，下次点开栏目再取
+    if (e.message === 'old' && S.pages && S.pages[v]) {
+      S.pagesStale = true;
+      if (S.view === v && !f.hidden) return;
+      pages = S.pages;
+    } else {
+      if (viewName() === v) fail(pagesWhy(e) + '。');
+      return;
+    }
   }
   if (viewName() !== v) return;      // 等的时候又点了别的栏目
   if (!pages[v]) return fail('网站上还没有「' + v + '」这一页，等下一次更新。');
-  // 用 srcdoc：iPhone Safari 不显示 blob 网址的 iframe（白屏）。页内 #锚点 由页面自己的 EMBED 脚本接管
-  f.srcdoc = pages[v];
-  f.hidden = false;
+  // 推送以后正看着的这一栏：内容没变就不重载；变了换成新版，再回到原来读的那一节（不然会跳回顶上）
+  const same = S.view === v && !f.hidden;
+  if (!same || f.srcdoc !== pages[v]) {
+    const keep = same ? spot(f.contentWindow) : null;
+    // 用 srcdoc：iPhone Safari 不显示 blob 网址的 iframe（白屏）。页内 #锚点、栏目链接由页面自己的 EMBED 脚本接管
+    f.srcdoc = pages[v];
+    if (keep) f.addEventListener('load', () => back(f.contentWindow, keep), {once: true});
+  }
+  frame(true);
   msg.textContent = '';
   S.view = v;
   document.title = v;
@@ -1095,7 +1344,9 @@ async function boot() {
     return start();
   }
   if (!(window.isSecureContext && window.crypto && crypto.subtle)) {
-    return gate('这个浏览器解不了密：要用 https 打开，或者换一个新一点的浏览器。');
+    gate('这个浏览器解不了密：要用 https 打开，或者换一个新一点的浏览器。');
+    $('pw').disabled = $('pw-go').disabled = true;      // 不然输了密码，解密那一步出错会报成「连不上网站」
+    return;
   }
   const k = savedKey();
   if (!k) return gate('');
@@ -1135,20 +1386,21 @@ boot().catch(e => {
 SCRIPT = SCRIPT_FETCH + SCRIPT_JUDGE + SCRIPT_VIEW + SCRIPT_BOOT
 
 CSS = """
-[hidden]{display:none!important}
-.view{position:fixed;left:0;right:0;bottom:0;top:44px;background:var(--bg)}
+.view{position:fixed;top:0;right:0;bottom:0;left:0;z-index:6;background:var(--bg)}
+.view.wait{top:45px}
+@media (min-width:1240px){.view.wait{top:0;left:var(--side)}}
 .view iframe{display:block;width:100%;height:100%;border:0}
 .view-msg{position:absolute;top:24px;left:0;right:0;text-align:center;color:var(--text2);font-size:14px}
 .view-msg:empty{display:none}
-.status{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;margin-top:16px;padding:10px 14px;border:1px solid var(--line);
+.status{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;margin-top:16px;padding:10px 14px;border:1px solid transparent;
 border-radius:10px;background:var(--panel);color:var(--text2);font-size:13px}
 .status .dot{width:8px;height:8px;border-radius:50%;background:var(--text3);flex:none}
-.status.live .dot{background:var(--accent);box-shadow:0 0 0 3px rgba(122,167,255,.18)}
-.status.bad{border-color:rgba(232,179,57,.45);background:var(--mid-bg);color:#f1d58f}
+.status.live .dot{background:var(--accent);box-shadow:0 0 0 3px var(--accent-bg)}
+.status.bad{border-color:rgba(255,159,10,.4);background:var(--mid-bg);color:#ffd48a}
 .status.bad .dot{background:var(--mid)}
 .status .at{color:var(--text3);font-size:12px}
 .status ul{flex-basis:100%;margin:0;padding-left:20px;display:grid;gap:2px;font-size:12.5px}
-.btn{margin-left:auto;background:var(--panel2);border:1px solid var(--line2);color:var(--text);border-radius:8px;padding:5px 12px;
+.btn{margin-left:auto;background:var(--fill);border:0;color:var(--accent);border-radius:999px;padding:5px 12px;
 font:inherit;font-size:13px;cursor:pointer}
 .btn:hover{border-color:var(--text3)}
 .btn:disabled{opacity:.5;cursor:default}
@@ -1174,6 +1426,7 @@ padding:8px 12px;font:inherit;font-size:16px}
 .comments h3{margin-bottom:6px}
 .comments p{color:var(--text2);max-width:64em;line-height:1.7}
 .comments p+p{margin-top:6px}
+.comments p.redo{color:var(--mid);font-size:13px}
 .lv-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--line);border-bottom:1px solid var(--line)}
 .plot{padding:12px 16px 10px}
 .tip{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;min-height:24px;color:var(--text2);font-size:13px}
@@ -1182,7 +1435,7 @@ padding:8px 12px;font:inherit;font-size:16px}
 .chart{height:280px;margin-top:4px;touch-action:pan-y}
 .chart svg{display:block;width:100%;height:100%;overflow:visible}
 .chart .grid{stroke:var(--line);stroke-dasharray:2 3}
-.chart .zero{stroke:#4a5260}
+.chart .zero{stroke:var(--line2)}
 .chart .noon{stroke:var(--line2);stroke-dasharray:4 3}
 .chart .ax{fill:var(--text3);font-size:11px;font-family:var(--sans)}
 .chart .ax.mid{text-anchor:middle}.chart .ax.end{text-anchor:end}
@@ -1198,9 +1451,18 @@ border-top:1px solid var(--line);font-size:13px}
 .parts .k{color:var(--text3)}
 .parts .all{margin-left:auto}
 .pool-lines{display:grid;gap:8px;padding:12px 18px 14px;color:var(--text2);font-size:13.5px}
+.idx{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 18px;padding:12px 18px;margin-bottom:12px;font-size:13.5px}
+.idx .ix{display:inline-flex;gap:6px;align-items:baseline;white-space:nowrap}.idx .k{color:var(--text3);font-size:12.5px}.idx b{font-weight:600}
+.pool-trend{padding:10px 18px 4px;border-bottom:1px solid var(--line)}.pool-trend b{font-weight:600}.pool-trend b.mid{color:var(--mid)}
+.pool-trend svg{display:block;width:100%;height:80px;margin-top:6px}
+.pool-trend .grid{stroke:var(--line2);stroke-dasharray:2 3;vector-effect:non-scaling-stroke}.pool-trend .zero{stroke:var(--line2);vector-effect:non-scaling-stroke}
+.pool-trend .ax-row{display:flex;justify-content:space-between;gap:8px;color:var(--text3);font-size:11px;padding:2px 0 6px}
+.pool-trend .ln{fill:none;stroke-width:1.8;vector-effect:non-scaling-stroke;stroke-linejoin:round}
+.pool-trend .ln.up{stroke:var(--up)}.pool-trend .ln.mid{stroke:var(--mid)}.pool-trend .ln.down{stroke:var(--down)}
 .pool-lines b{color:var(--text);font-weight:600;margin-right:8px}
 .lb{display:inline-block;margin:0 6px 0 2px;padding:0 7px;border-radius:6px;background:var(--up-bg);color:var(--up);font-size:12px;font-weight:600}
 td.name small{margin-left:6px;color:var(--up);font-size:11.5px;font-weight:600}
+.pill.hit{background:var(--accent-bg);color:var(--accent)}
 @media (max-width:640px){.lv-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.chart{height:220px}.plot{padding:10px 8px 8px}
 .parts{padding:10px 12px 12px;gap:4px 16px}.parts .all{margin-left:0}.btn{margin-left:0}
 .jrow{grid-template-columns:2.4em minmax(0,1fr);gap:4px 10px;padding:12px 14px}.pool-lines{padding:12px 14px}.gate{padding:16px 14px}}

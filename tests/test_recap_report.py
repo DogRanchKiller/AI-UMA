@@ -55,14 +55,14 @@ def test_bar_fallback_uses_known_names_and_keeps_unknown_codes():
     f.loc[f['date'] == DAYS[-2], 'zt'] = True
     info = INFO.iloc[:4]  # 第五只查不到名称，仍算成交和昨日涨停
     s = recap.build(DAY, f, {}, info=info)['summary']
-    assert (s['zt'], s['dt'], s['up'], s['down'], s['amount']) == (2, 1, 2, 2, 4.0)
+    assert (s['zt'], s['dt'], s['up'], s['down'], s['amount']) == (2, None, 2, 2, 4.0)
     assert (s['y_zt'], s['y_zt_avg'], s['y_promote']) == (4, 4.5, 0.5)
 
     snap = _snap().iloc[:2].assign(name=['*ST甲', '乙'])
     info = info.copy()
     info.loc[1, 'name'] = 'ST乙'   # 当天已摘帽，优先用当天快照
     r = recap.build(DAY, f, {}, snap, info=info)
-    assert (r['summary']['zt'], r['summary']['dt'], r['summary']['y_zt']) == (1, 1, 3)
+    assert (r['summary']['zt'], r['summary']['dt'], r['summary']['y_zt']) == (1, None, 3)
     assert r['lists']['ladder']['name'].tolist() == ['乙']
 
 
@@ -147,10 +147,42 @@ def test_mood_thresholds():
 
 def test_headline_with_and_without_zb_count():
     summary = dict(zt=32, dt=2, zb=25, zb_rate=0.44, mood='一般')
-    prefix = '**今天情绪：一般**。涨停 32 家，跌停 2 家，'
+    prefix = '**今天情绪：一般**。涨停 32 家，'
     rate = '炸板率 44%（摸到涨停又被砸开的比例）。'
-    assert report.headline(summary) == prefix + '炸板 25 家，' + rate
-    assert report.headline({**summary, 'zb': None}) == prefix + rate
+    assert report.headline(summary) == prefix + '跌停 2 家，炸板 25 家，' + rate
+    # None 是池子没取到，和 0 家分开写
+    assert report.headline({**summary, 'zb': None, 'zb_rate': None}) == prefix + '跌停 2 家，炸板家数没取到。'
+    assert report.headline({**summary, 'dt': None}) == prefix + '跌停家数没取到，炸板 25 家，' + rate
+    assert report.headline({**summary, 'dt': 0}) == prefix + '跌停 0 家，炸板 25 家，' + rate
+    y = {**summary, 'y_zt': 62, 'y_zt_avg': 5.53, 'y_promote': 0.4, 'y_missing': 2}
+    assert report.headline(y).endswith('昨天涨停的 62 只今天平均 +5.53%（2 只今天停牌或缺行情，不算），40% 继续涨停。')
+
+
+def test_missing_pools_and_st_on_pages():
+    zt = pd.DataFrame({'code': ['sz000001', 'sz000002'], 'name': ['甲', '乙'], 'boards': [1, 2],
+                       'first_seal': ['09:31', '10:05'], 'breaks': [0, 1], 'seal_fund': [1e7, 2e7],
+                       'pct': [10.0, 10.0], 'close': [11.0, 12.1], 'amount': [1e8, 2e8], 'turnover': [3.0, 4.0],
+                       'industry': ['电力', '电力']})
+    yzt = pd.DataFrame({'code': ['sz000002', 'sz000005'], 'pct': [10.0, -3.0], 'y_boards': [1, 1]})
+    r = recap.build(DAY, _market(), {'zt': zt, 'zb': None, 'dt': None, 'yzt': yzt}, _snap(), None, INFO)
+    s = r['summary']
+    assert (s['dt'], s['zb'], s['mood']) == (None, None, '不明')
+    note = '跌停池没取到，「跌停」是按收盘收在跌停价算的；炸板池没取到，炸过板的算在「其他」里。'
+    md = report.daily(s, [s], r['lists'], None, datetime(2026, 3, 2), fate=r['fate'])
+    page = web.page(s, [s], r['lists'], None, datetime(2026, 3, 2), fate=r['fate'])
+    assert '跌停家数没取到，炸板家数没取到' in md and note in md and f'| {DAY[5:]} | 不明 | 2 | — | — |' in md
+    assert f'<p class="note">{note}</p>' in page and '炸板家数没取到' in page and '<dd>没取到</dd>' in page
+    assert '<span class="down">None</span>' not in page
+
+    rows = pd.DataFrame({'list': ['first'], 'code': ['sz000001'], 'name': ['甲'], 'pct': [3.2], 'amount': [2e7],
+                         'ratio': [0.05], 'label': ['高开']})
+    rows.attrs['excluded_st'] = 2
+    st = '昨晚名单里有 2 只今早名称带 ST，没有列。'
+    assert st in report.auction_section(DAY, rows) and f'<p class="note">{st}</p>' in web.auction_section(DAY, rows)
+    empty = rows.iloc[:0].copy()
+    empty.attrs['excluded_st'] = 1
+    assert '有 1 只今早名称带 ST' in web.auction_section(DAY, empty)
+    assert 'ST' not in '\n'.join(report.auction_section(DAY, pd.DataFrame(columns=rows.columns)))
 
 
 def test_daily_report_renders_all_sections():
@@ -186,7 +218,7 @@ def test_history_line_compares_with_random():
     h = pd.DataFrame({'list': ['top', 'ladder', 'first', 'all'], 'n': [10, 10, 10, 10], 'done': [9, 9, 9, 9],
                       'rule': [0.8, -1.12, -0.3, -0.02], 'win': [42, 37, 42, 46]})
     line = report._history(h)[0]
-    assert '明显好过「随便买一只」的：最高板' in line and '比随便买还差的：连板' in line
+    assert '明显好过「随便买一只」的：最高板' in line and '比随便买还差的：连板、首板。' in line   # 差不到 0.5 也要列
     assert '首板' in line.split('。')[0]
     assert '没有一个名单明显好过' in report._history(h[h['list'] != 'top'])[0]
 
@@ -206,7 +238,7 @@ def test_daily_report_lists_rules_for_todays_mood():
     assert '次日涨停时打板＊' in out and '当天尾盘买' not in out and '＊ = 要按涨停价成交' in out
     assert '- 其余（最高板、连板、放量突破、' in out and '**连板**' not in out
     none = report._rules_today(res, '一般')                              # 都没有：一行带过，不逐张列「没有」
-    assert '各名单（包括明天盘中打板）都没有站得住的做法' in none[0] and len(none) == 3
+    assert '各名单（包括明天盘中打板）都没有待验证的做法' in none[0] and len(none) == 3
     assert '还没算' in report._rules_today(None, '偏强')[0]
 
 
@@ -221,6 +253,20 @@ def test_ladder_table_has_seal_and_flow():
     assert out[0] == '2 板 1 家。'
     row = next(line for line in out if line.startswith('| 2 | 乙 |'))
     assert '0.2亿' in row and '+0.50亿' in row and '+0.10亿 / +0.40亿' in row   # 封单、主力净额、上午/下午
+
+
+def test_first_board_same_heat_orders_by_earliest_seal_not_industry_name():
+    """12-04：只有一只涨停的行业之间按行业名排，09:25 封板的被 13:51 的挤出前 15 只。"""
+    zt = pd.DataFrame({'code': ['sz000001', 'sz000002', 'sz000004', 'sz000005'], 'name': ['甲', '乙', '丁', '戊'],
+                       'boards': [1, 1, 1, 1], 'first_seal': ['13:51', '09:25', '10:30', '09:40'],
+                       'pct': [10.0] * 4, 'close': [11.0] * 4, 'industry': ['', '', '', '']})
+    info = INFO.assign(industry=['一般零售', '黑色家电', '电力', '通用设备', '通用设备'])
+    r = recap.build(DAY, _market(), {'zt': zt}, _snap(), None, info)
+    assert r['lists']['first']['name'].tolist() == ['戊', '丁', '乙', '甲']
+    assert not {'_heat', '_early'} & set(r['lists']['first'].columns)
+    rebuilt = zt.drop(columns='first_seal')                              # 重建的涨停池没有首封时间
+    names = recap.build(DAY, _market(), {'zt': rebuilt}, _snap(), None, info)['lists']['first']['name'].tolist()
+    assert set(names[:2]) == {'丁', '戊'} and names[2:] == ['甲', '乙']    # 没有首封就退回按行业名
 
 
 def test_pool_industry_uses_full_name_from_info():
@@ -246,9 +292,30 @@ def test_web_page_sections_escaped_and_colored():
         assert f'id="{sid}"' in page
     assert page.count(web.AUCTION_SLOT) == 1 and page.index('href="盘中.html"') < page.index(web.AUCTION_SLOT)
     assert '甲&lt;i&gt;' in page and '甲<i>' not in page and '*ST丙' not in page
-    assert '<td class="up" data-v="3e+07">+0.30亿</td>' in page   # 首板主力净额，红；排序用原值
+    # 首板主力净额，红；排序用原值；手机上是右边第二项，标「主力」
+    assert '<td class="up" data-k="net_main" data-m="2" data-l="主力" data-v="3e+07">+0.30亿</td>' in page
     assert '<span class="down">-0.3亿</span>' in page       # 银行主力净流出，绿
-    assert '今天没有。' in page and '还没算' in page          # 空名单、还没跑过 checkup
+    # 空名单；没有通过检验的做法时只有一句话，规则页是链接
+    assert '今天没有。' in page and '没有通过检验的做法' in page and 'data-v="规则">规则页</a>' in page
+    # 侧边栏：栏目和本页小节都在正文前面；名单里一只都没有触发价，就不出触发价这一列
+    assert '<a href="#ladder">连板梯队</a>' in page and page.index('id="side-toc"') < page.index('<main')
+    assert '触发价' not in page and web.NAV_SCRIPT in page
+    # 过期提示先藏着，由页面脚本按北京时间判断复盘有没有过期；在竞价表的位置前面
+    stale = f'<p class="warn" id="stale" data-day="{r["summary"]["day"]}" hidden></p>'
+    assert stale in page and page.index(stale) < page.index(web.AUCTION_SLOT)
+
+
+def test_web_list_columns_reason_and_trigger():
+    r = recap.build(DAY, _market(), {}, _snap(), None, INFO)
+    first = r['lists']['first'].assign(reason='芯片+卫星通信', top_concept='量子科技')
+    out = web._list_table(first, report.FIRST_COLS, 'x')
+    assert ('<td class="why" data-k="reason" data-v="芯片+卫星通信"><span>芯片+</span><wbr><span>卫星通信</span></td>' in out
+            and '<span class="tag">量子科技</span>' in out)
+    assert '触发价' not in out and report.TRIGGER_NOTE not in out
+    pull = pd.concat([first, first], ignore_index=True).assign(trigger_price=[15.67, np.nan], trigger_cut=[15.62, np.nan])
+    out = web._list_table(pull.drop(columns=['reason', 'top_concept']), report.FIRST_COLS, 'y')   # 旧存档没有这两列
+    assert '触发价 / 穿价' in out and '<td class="trig" data-k="trigger_price" data-v="15.67">15.67<small> / 15.62</small></td>' in out
+    assert '<td class="trig" data-k="trigger_price" data-v="">—</td>' in out and out.count(report.TRIGGER_NOTE) == 1
 
 
 def test_web_page_without_flow_data():
@@ -298,6 +365,8 @@ def test_live_page_is_self_contained_and_main_board_only():
     # 线上版的栏目在同一页里切换，其余栏目放进 iframe；本机版的栏目直接链到文件
     assert 'href="#v=复盘"' in site and 'id="view-f"' in site and "fetchBox('pages.json')" in site
     assert 'href="历史.html"' in page and 'aria-current=page>盘中' in page and 'id="view"' not in page
+    # 侧边栏的本页小节；名单表的触发价用腾讯行情里已有的开盘、最低（字段 5、34）判断，不加请求
+    assert '<a href="#flow">主板主力资金</a>' in page and web.NAV_SCRIPT in site and 'low: n(34)' in page
 
 
 def test_doc_page_converts_checkup_markdown():

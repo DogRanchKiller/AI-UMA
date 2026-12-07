@@ -74,5 +74,17 @@ def test_seed_derives_preclose_from_adj(tmp_path):
     raw.to_csv(tmp_path / 'sz300750.csv', index=False, encoding='utf-8-sig')
     out = bars.seed('2026-01-01', tmp_path)
     assert out['code'].unique().tolist() == ['sz000001']
-    assert out['date'].tolist() == ['2026-01-06']          # 第一天没有昨收，停牌日去掉
-    assert out['preclose'].iloc[0] == pytest.approx(round(10.0 / 1.1, 2))
+    assert out['date'].tolist() == ['2026-01-05', '2026-01-06']  # 首个成交日保留，停牌日去掉
+    assert pd.isna(out.preclose.iloc[0]) and out.adj.iloc[0] == 1.0
+    assert out['preclose'].iloc[1] == pytest.approx(round(10.0 / 1.1, 2))
+
+
+def test_seed_counts_sixth_session_for_price_limits(tmp_path):
+    from ashare import patterns
+
+    raw = make_bars('sh600001', [10., 10., 10., 10., 10., 11.]).rename(columns={'adj':'adj_factor'})
+    raw.to_csv(tmp_path/'sh600001.csv',index=False)
+    f = patterns.features(bars.seed('2026-01-01',tmp_path))
+    assert f['n'].tolist() == [1,2,3,4,5,6]
+    assert f.lu.isna().tolist() == [True,True,True,True,True,False]
+    assert pd.isna(f.pct.iat[0]) and f.zt.iat[-1]

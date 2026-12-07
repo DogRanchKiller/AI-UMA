@@ -3,6 +3,8 @@
 /复盘/
 
 # 本地杂项
+/docs/handoff/
+/.StanAgent/agents/paper-trader.md
 .agent-teams/
 .uma/
 .uma-probe-*/

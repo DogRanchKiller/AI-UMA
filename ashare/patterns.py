@@ -23,7 +23,7 @@ from . import board
 
 MIN_BARS = 30          # 上市不满这么多天不判断形态
 STOP = -0.07
-COST = 0.002           # 一买一卖的佣金、印花税和滑点，合计按 0.2% 扣
+COST = 0.003           # 2026-12-06 起每笔合计扣 0.3%
 MAX_HOLD = 10
 PATTERNS = {'first': '首板', 'ladder': '连板', 'pullback': '回调', 'breakout': '突破'}
 
@@ -40,6 +40,19 @@ def closed_at_limit(b: pd.DataFrame, lu: pd.Series) -> pd.Series:
     return (b['close'] >= lu - 1e-3) & (b['high'] <= lu + 1e-3)
 
 
+def has_price_limit(b, history_start, n=None):
+    """窗口开始已在交易的老股不能当新股；新股按自身有成交的日线计数。"""
+    group = b.groupby('code', sort=False)
+    first = group.date.transform('first')
+    debut = first.gt(history_start) | group.preclose.transform(lambda s: pd.isna(s.iloc[0]))
+    age = group.cumcount()+1 if n is None else n
+    return ~debut | (age > np.where(first >= '2023-04-10', 5, 1))
+
+
+def volume_break(change):
+    return change.abs() > .20 + 1e-12
+
+
 def features(b: pd.DataFrame) -> pd.DataFrame:
     """b：bars 表（可含多只）。返回按 code、date 排序并加好特征列的新表。"""
     f = b.sort_values(['code', 'date']).reset_index(drop=True)
@@ -49,14 +62,15 @@ def features(b: pd.DataFrame) -> pd.DataFrame:
     f['market_day'] = pd.factorize(f['date'], sort=True)[0].astype('int32')
     f['n'] = g.cumcount() + 1
     f['pct'] = f['close'] / f['preclose'] - 1
-    f['lu'] = upper_limit(f['preclose'])
-    f['ld'] = _limit(f['preclose'], 0.9)
+    limited = has_price_limit(f, f.date.min(), f.n)
+    f['lu'] = upper_limit(f['preclose']).where(limited)
+    f['ld'] = _limit(f['preclose'], 0.9).where(limited)
     f['zt'] = closed_at_limit(f, f['lu'])
     f['dt'] = f['close'] <= f['ld'] + 1e-3
     f['locked'] = (f['high'] - f['low'] < 1e-3) & (f['low'] <= f['ld'] + 1e-3)
     # 收盘卖单成交不了时，找之后第一个开盘高于跌停价的日线，可超出原持仓上限。
     blocked = f['dt'] | f['locked']
-    open_row = f.index.to_series().where(f['open'] > f['ld'])
+    open_row = f.index.to_series().where(~limited | (f['open'] > f['ld']))
     next_open = open_row.groupby(f['code']).bfill().groupby(f['code']).shift(-1)
     f['close_fill'] = f['c'].where(~blocked, next_open.map(f['o']))
     f['close_wait'] = (next_open - f.index).where(blocked, 0)
@@ -66,8 +80,10 @@ def features(b: pd.DataFrame) -> pd.DataFrame:
     f['boards'] = f['zt'].astype(int).groupby([f['code'], block]).cumsum()
     f['ma10'] = g['c'].transform(lambda s: s.rolling(10).mean())
     f['hh20'] = g['h'].transform(lambda s: s.shift().rolling(20).max())
-    f['v5'] = g['volume'].transform(lambda s: s.shift().rolling(5).mean())
-    f['vmax5'] = g['volume'].transform(lambda s: s.shift().rolling(5).max())
+    split = volume_break(g.adj.pct_change(fill_method=None)).cumsum()
+    volume = f.groupby([f.code, split], sort=False).volume
+    f['v5'] = volume.transform(lambda s: s.shift().rolling(5).mean())
+    f['vmax5'] = volume.transform(lambda s: s.shift().rolling(5).max())
     f['cmax6'] = g['c'].transform(lambda s: s.rolling(6, min_periods=1).max())
     idx = pd.Series(np.where(f['zt'], f.index, np.nan), index=f.index)
     last_zt = idx.groupby(f['code']).transform(lambda s: s.shift().ffill())
@@ -95,7 +111,7 @@ def outcomes(f: pd.DataFrame, rows) -> pd.DataFrame:
 
     列：buy（能否买进）、gap（T+1 开盘相对 T 收盘）、day1（买入当天收盘浮盈）、
     d2 / d3（第 2、3 天收盘卖）、rule（按卖出规则）、hold（规则下持有天数）、exit（卖出原因）。
-    未来行情还不够时对应列为 NaN。收益已扣 0.2% 成本（day1 是浮盈，不扣）。
+    未来行情还不够时对应列为 NaN。收益已扣 0.3% 成本（day1 是浮盈，不扣）。
     """
     code = f['code'].to_numpy()
     o, l, c = (f[k].to_numpy(float) for k in 'olc')

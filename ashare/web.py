@@ -14,28 +14,91 @@ from itertools import groupby
 
 import pandas as pd
 
-from . import report, rules
+from . import frozen, report, rules, viz
 
 AUCTION_SLOT = '<!--今早竞价-->'
 MOOD_CLASS = {'偏强': 'up', '一般': 'mid', '偏弱': 'down'}
 GAP_CLASS = {'低开': 'down', '高开': 'up', '大幅高开': 'up'}   # 平开用灰色
 SIGNED = ('pct', 'net_main')          # 这些列按正负上色
-ALIGN = {'name': 'name', 'code': 'code', 'industry': 'ind', 'first_seal': 'c', 'lists': 'ind'}   # 其余列是数字，右对齐
+# 手机上名单一只一行：名称、代码·名单·行业在左，右边只放两项（见 CSS 的 data-m）
+MOBILE_MAIN = {'l-all': ('pct', 'net_main'), 'l-ladder': ('boards', 'first_seal'), 'l-first': ('first_seal', 'net_main'),
+               'l-pullback': ('pct', 'trigger_price'), 'l-breakout': ('pct', 'vol_x')}
+MOBILE_LABEL = {'net_main': '主力', 'first_seal': '首封', 'trigger_price': '触发', 'vol_x': '量'}
+ALIGN = {'name': 'name', 'code': 'code', 'industry': 'ind', 'first_seal': 'c', 'lists': 'ind',
+         'reason': 'why', 'top_concept': 'ind'}   # 其余列是数字，右对齐
 
 
-PAGES = (('复盘', '最新.html'), ('盘中', '盘中.html'), ('历史', '历史.html'), ('体检', '体检.html'), ('规则', '规则.html'))
-# 线上版把这些页面用 srcdoc 放进 iframe：页面自己认出来，藏起自己的栏目条和只在本机能打开的链接；
-# srcdoc 里的 #锚点 会按外层网址跳（iframe 里又载入一遍外层页），所以改成页内滚动
+PAGES = (('复盘', '最新.html'), ('盘中', '盘中.html'), ('历史', '历史.html'), ('体检', '体检.html'), ('规则', '规则.html'),
+         ('模拟', '模拟.html'))
+LOCAL_PAGES = {'模拟'}   # 只在本机：线上版不放，放进线上 iframe 时也藏起来（.embed .local）
+# 各页侧边栏「本页」里的小节：(锚点, 名字)。页面里没有的那节（比如还没插进来的今早竞价）由 NAV_SCRIPT 藏起来
+RECAP_TOC = (('auction', '今早竞价'), ('mood', '今天情绪'), ('ladder', '连板梯队'), ('fate', '昨天涨停的今天去哪了'),
+             ('hot', '热点和主力资金'), ('lists', '明天可以看的'), ('trend', '近几个交易日'),
+             ('rules', '今天这种情绪下的做法'), ('track', '这些名单以前怎么样'), ('notes', '说明'))
+HISTORY_TOC = (('links', '数据链路'), ('status', '运行状态'), ('days', '每天的情绪'))
+# 线上版把这些页面用 srcdoc 放进铺满窗口的 iframe：页面自己认出来，藏起只在本机能打开的链接；
+# 栏目链接（data-v）改成切换外层的 #v=栏目；srcdoc 里的 #锚点 会按外层网址跳（iframe 里又载入一遍外层页），所以改成页内滚动
 EMBED = """<script>if (window.top !== window) {
   document.documentElement.classList.add('embed');
   document.addEventListener('click', e => {
-    const a = e.target.closest && e.target.closest('a[href^="#"]');
-    if (!a) return;
+    const a = e.target.closest && e.target.closest('a[href]');
+    if (!a || !document.documentElement.classList.contains('embed')) return;
+    if (a.dataset.v) {
+      e.preventDefault();
+      parent.location.hash = '#v=' + encodeURIComponent(a.dataset.v);
+      return;
+    }
+    if (a.getAttribute('href')[0] !== '#') return;
     e.preventDefault();
     const t = document.getElementById(a.getAttribute('href').slice(1));
     if (t) t.scrollIntoView();
   });
 }</script>
+"""
+# 「本页」只列页面里有、而且没藏起来的小节（盘中页的点评、线上版输密码前的整页都可能藏着），滚动时标出看到哪一节
+NAV_SCRIPT = """
+(() => {
+  const nav = document.querySelector('nav.site'), box = nav && nav.querySelector('.side-toc');
+  if (!box) return;
+  const btn = nav.querySelector('.toc-btn');
+  const items = [...box.querySelectorAll('a[href^="#"]')].map(a => ({a, el: document.getElementById(a.getAttribute('href').slice(1))}));
+  let shown = [];
+  function spy() {
+    const root = document.documentElement, line = Math.min(innerHeight * 0.3, 160);
+    let cur = shown[0];
+    for (const it of shown) if (it.el.getBoundingClientRect().top <= line) cur = it;
+    if (shown.length && root.scrollHeight > innerHeight + 4 && innerHeight + scrollY >= root.scrollHeight - 4) cur = shown[shown.length - 1];
+    for (const it of shown) {
+      if (it === cur) it.a.setAttribute('aria-current', 'location'); else it.a.removeAttribute('aria-current');
+    }
+  }
+  // 只在真变了时才改 hidden：改了会再触发下面的 MutationObserver
+  const hide = (el, on) => { if (el.hidden !== on) el.hidden = on; };
+  function sync() {
+    shown = items.filter(it => {
+      const ok = !!it.el && !it.el.closest('[hidden]');
+      hide(it.a, !ok);
+      return ok;
+    });
+    hide(box, !shown.length);
+    hide(btn, !shown.length);
+    spy();
+  }
+  let raf = 0;
+  const later = () => { if (!raf) raf = requestAnimationFrame(() => { raf = 0; spy(); }); };
+  addEventListener('scroll', later, {passive: true});
+  addEventListener('resize', later);
+  new MutationObserver(recs => { if (recs.some(r => !nav.contains(r.target))) sync(); })
+    .observe(document.body, {subtree: true, attributes: true, attributeFilter: ['hidden']});
+  const open = on => { nav.classList.toggle('open', on); btn.setAttribute('aria-expanded', String(on)); };
+  btn.addEventListener('click', () => open(!nav.classList.contains('open')));
+  box.addEventListener('click', e => { if (e.target.closest('a')) open(false); });
+  document.addEventListener('click', e => { if (!nav.contains(e.target)) open(false); });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && nav.classList.contains('open')) { open(false); btn.focus(); }
+  });
+  sync();
+})();
 """
 
 
@@ -43,18 +106,27 @@ def _e(v) -> str:
     return escape(str(v))
 
 
-def nav(current: str, online: bool = False) -> str:
-    """各页最上面的一排栏目。本机直接链到 复盘/ 下的文件；线上版用 #v=栏目 在同一页里切换（见 live.py）。"""
+def nav(current: str, online: bool = False, toc=()) -> str:
+    """栏目和本页小节。宽屏是左边的侧边栏，窄屏收成顶上一条、小节放进「本页」菜单（见 NAV_SCRIPT）。
+    本机直接链到 复盘/ 下的文件；线上版用 #v=栏目 在同一页里切换（见 live.py）。"""
     items = ''.join(f'<a href="{"#v=" + name if online else href}" data-v="{name}"'
-                    f'{" aria-current=page" if name == current else ""}>{name}</a>' for name, href in PAGES)
-    return f'<nav class="site" aria-label="栏目"><div class="site-in">{items}</div></nav>\n'
+                    f'{" class=local" if name in LOCAL_PAGES else ""}'
+                    f'{" aria-current=page" if name == current else ""}>{name}</a>'
+                    for name, href in PAGES if not (online and name in LOCAL_PAGES))
+    side = ''
+    if toc:
+        links = ''.join(f'<a href="#{a}">{_e(t)}</a>' for a, t in toc)
+        side = ('<button type="button" class="toc-btn" aria-expanded="false" aria-controls="side-toc">本页</button>'
+                f'<div class="side-toc" id="side-toc"><p class="side-h">本页</p>{links}</div>')
+    return (f'<nav class="site" aria-label="栏目"><div class="site-in"><p class="brand">沪深主板短线</p>'
+            f'<p class="side-h">栏目</p><div class="views">{items}</div>{side}</div></nav>\n')
 
 
 def _doc(title: str, body: str, script: str = '') -> str:
     return ('<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
             '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
-            f'<title>{_e(title)}</title>\n{EMBED}<style>{CSS}</style>\n</head>\n<body>\n{body}'
-            + (f'<script>{script}</script>\n' if script else '') + '</body>\n</html>\n')
+            f'<title>{_e(title)}</title>\n{EMBED}<style>{CSS}{viz.CSS}</style>\n</head>\n<body>\n{body}'
+            f'<script>{NAV_SCRIPT}</script>\n' + (f'<script>{script}</script>\n' if script else '') + '</body>\n</html>\n')
 
 
 def _num_attr(v) -> str:
@@ -93,19 +165,48 @@ def _head(cols) -> str:
     return ''.join(f'<th scope="col" class="{ALIGN.get(key, "")}">{_e(title)}</th>' for title, key, _ in cols)
 
 
-def _cells(r, cols) -> str:
-    """一行的格子。data-v 是排序用的原值（名单表点表头排序，见 SCRIPT）。"""
+def _cells(r, cols, main=None) -> str:
+    """一行的格子。data-v 是排序用的原值（名单表点表头排序，见 SCRIPT）。旧存档缺的列（涨停原因等）当空。
+    main：名单表手机上一行右边显示的两列（MOBILE_MAIN），给格子写 data-k（列键）、data-m（第几项）、data-l（短标签），
+    只给样式用；不传时不写。"""
     out = []
     for _, key, fn in cols:
+        mark = ''
+        if main is not None:
+            mark = f' data-k="{key or "flow"}"'
+            if key in main:
+                mark += f' data-m="{main.index(key) + 1}"' + (f' data-l="{MOBILE_LABEL[key]}"' if key in MOBILE_LABEL else '')
         if not key:
-            out.append(f'<td data-v="{_num_attr(r.get("net_am"))}">{_flow(r)}</td>')
+            out.append(f'<td{mark} data-v="{_num_attr(r.get("net_am"))}">{_flow(r)}</td>')
             continue
-        v = r[key]
-        raw = _e(v) if key in ALIGN or key == 'lists' else _num_attr(v)
+        v = r.get(key)
+        raw = (_e(v) if isinstance(v, str) else '') if key in ALIGN else _num_attr(v)
         cls = _sign(v) if key in SIGNED else ALIGN.get(key, '')
         attr = f' class="{cls}"' if cls else ''
-        out.append(f'<td{attr} data-v="{raw}">{_e(fn(r))}</td>')
+        if key == 'reason':
+            # 「芯片+卫星通信+国企」只在加号后换行，不把一个词拆到两行
+            parts = re.split(r'(?<=\+)', v) if isinstance(v, str) else []
+            text = '<wbr>'.join(f'<span>{_e(p)}</span>' for p in parts if p)
+        elif key == 'top_concept':
+            text = f'<span class="tag">{_e(v)}</span>' if isinstance(v, str) and v else ''
+        elif key == 'trigger_price':
+            attr = ' class="trig"'
+            text = f'{report._num(v)}<small> / {report._num(r.get("trigger_cut"))}</small>' if pd.notna(v) else '—'
+        else:
+            text = _e(fn(r))
+        out.append(f'<td{attr}{mark} data-v="{raw}">{text}</td>')
     return ''.join(out)
+
+
+def _shown(df: pd.DataFrame, cols) -> list:
+    """一只都没有触发价的表不出触发价这一列（和 md 一样）。"""
+    if report.TRIGGER_COL in cols and ('trigger_price' not in df or not df['trigger_price'].notna().any()):
+        return [c for c in cols if c != report.TRIGGER_COL]
+    return list(cols)
+
+
+def _trigger_note(cols) -> str:
+    return f'<p class="note">{_e(report.TRIGGER_NOTE)}</p>' if report.TRIGGER_COL in cols else ''
 
 
 def _row_attrs(r) -> str:
@@ -134,12 +235,15 @@ def _sort_head(cols) -> str:
 
 def _list_table(df: pd.DataFrame, cols, lid: str) -> str:
     """名单表：一个 tbody，前 report.SHOW 行之外先藏起来；筛选、排序、展开由 SCRIPT 管。"""
-    rows = ''.join(f'<tr{_row_attrs(r)}{" hidden" if i >= report.SHOW else ""}>{_cells(r, cols)}</tr>'
+    cols = _shown(df, cols)
+    main = MOBILE_MAIN.get(lid, ())
+    rows = ''.join(f'<tr{_row_attrs(r)}{" hidden" if i >= report.SHOW else ""}>{_cells(r, cols, main)}</tr>'
                    for i, (_, r) in enumerate(df.iterrows()))
     rest = max(0, len(df) - report.SHOW)
     button = (f'<button type="button" class="more" data-rows="{lid}">展开其余 {rest} 只</button>' if rest else '')
-    return (f'<div class="tbl"><table class="sortable"><thead><tr>{_sort_head(cols)}</tr></thead>'
-            f'<tbody>{rows}</tbody></table></div><p class="empty" data-none hidden>没有符合条件的。</p>{button}')
+    return (f'<div class="tbl tbl-rows"><table class="sortable"><thead><tr>{_sort_head(cols)}</tr></thead>'
+            f'<tbody>{rows}</tbody></table></div><p class="empty" data-none hidden>没有符合条件的。</p>{button}'
+            + _trigger_note(cols))
 
 
 def _section(sid: str, title: str, body: str, note: str = '') -> str:
@@ -165,7 +269,8 @@ def _days(rows: list[dict], today: str) -> str:
         return ''
     items = ''.join(f'<li{" class=now" if r["day"] == today else ""}><span class="d">{_md(r["day"])}</span>'
                     f'<span class="pill {MOOD_CLASS.get(r["mood"], "")}">{_e(r["mood"])}</span>'
-                    f'<span class="n"><span class="up">{r["zt"]}</span> / <span class="down">{r["dt"]}</span></span></li>'
+                    f'<span class="n"><span class="up">{r["zt"]}</span> / '
+                    f'<span class="down">{report._num(r.get("dt"), "{:.0f}")}</span></span></li>'
                     for r in rows)
     return (f'<div class="days"><span class="k">近几个交易日<small>涨停 / 跌停</small></span><ol>{items}</ol>'
             '<a href="#trend">明细</a></div>')
@@ -176,10 +281,19 @@ def _hero(s: dict, ladder: pd.DataFrame, trend: list[dict]) -> str:
     cls = MOOD_CLASS.get(s['mood'], '')
     basis = []
     if s.get('y_zt'):
-        basis.append(f"<dt>昨天涨停的 {s['y_zt']} 只今天平均</dt><dd>{_signed(s.get('y_zt_avg'), report._pctv)}</dd>")
+        miss = report.y_missing_note(s)
+        basis.append(f"<dt>昨天涨停的 {s['y_zt']} 只今天平均{f'<small>{_e(miss)}</small>' if miss else ''}</dt>"
+                     f"<dd>{_signed(s.get('y_zt_avg'), report._pctv)}</dd>")
     if s.get('zb_rate') is not None:
         basis.append(f"<dt>炸板率（摸到涨停又被砸开）</dt><dd>{report._rate(s['zb_rate'])}</dd>")
-    mood = (f'<div class="mood {cls}"><span class="k">今天情绪</span><strong>{_e(s["mood"])}</strong>'
+    elif s.get('zb') is None:
+        basis.append('<dt>炸板率（摸到涨停又被砸开）</dt><dd>没取到</dd>')
+    if s.get('indices'):
+        idx = ''.join(f'<span>{_e(x["name"])}<b class="{_sign(x["pct"])}">{x["pct"]:+.2f}%</b></span>' for x in s['indices'])
+        idx = f'<p class="idx">{idx}</p>'
+    else:
+        idx = f'<p class="idx">{_e(report.indices_text(s))}</p>'
+    mood = (f'<div class="mood {cls}"><span class="k">今天情绪</span>{idx}<strong>{_e(s["mood"])}</strong>'
             f'<dl>{"".join(basis)}</dl><a href="#notes">怎么判断</a></div>')
 
     top = ladder.loc[ladder['boards'] == s['top_boards'], 'name'].tolist() if s['top_boards'] >= 2 else []
@@ -190,11 +304,13 @@ def _hero(s: dict, ladder: pd.DataFrame, trend: list[dict]) -> str:
     elif s.get('net_main') is not None:
         split = '上午 / 下午要 11:35 那次运行成功、取到主力净额才有'
     else:
-        split = '这天没有资金数据'
-    zb = f"炸板 {s['zb']} 家" if s.get('zb') is not None else ''
-    amount = f"成交 {report._num(s.get('amount'), '{:.0f}')} 亿"
+        split = '新浪个股净额不算主板合计' if s.get('flow_source') == '新浪' else '这天没有资金数据'
+    # 家数是 None = 那个池子没取到，和 0 家分开写
+    zb = f"炸板 {s['zb']} 家" if s.get('zb') is not None else '炸板家数没取到'
+    dt = (f'<span class="down">{s["dt"]}</span>', '') if s.get('dt') is not None else ('—', '没取到')
+    amount = report.amount_text(s, trend)
     kpis = [('涨停', f'<span class="up">{s["zt"]}</span>', zb),
-            ('跌停', f'<span class="down">{s["dt"]}</span>', ''),
+            ('跌停', *dt),
             ('晋级率', report._rate(s.get('y_promote')), f"首板晋级 {report._rate(s.get('y_first_promote'))}"),
             ('最高板', f"{s['top_boards']} 板" if s['top_boards'] else '—', '、'.join(top) or '今天没有连板'),
             ('主力净额', net, split),
@@ -212,13 +328,14 @@ def _trend(rows: list[dict]) -> str:
     head = ''.join(f'<th scope="col">{_md(r["day"])}</th>' for r in rows)
     lines = [('情绪', [f'<span class="pill {MOOD_CLASS.get(r["mood"], "")}">{_e(r["mood"])}</span>' for r in rows]),
              ('涨停', [f'<span class="up">{r["zt"]}</span>' for r in rows]),
-             ('跌停', [f'<span class="down">{r["dt"]}</span>' for r in rows]),
+             ('跌停', [f'<span class="down">{report._num(r.get("dt"), "{:.0f}")}</span>' for r in rows]),
              ('炸板率', [report._rate(r.get('zb_rate')) for r in rows]),
              ('昨涨停<wbr>今日', [_signed(r.get('y_zt_avg'), report._pctv) for r in rows]),
              ('晋级率', [report._rate(r.get('y_promote')) for r in rows]),
              ('首板晋级', [report._rate(r.get('y_first_promote')) for r in rows]),
              ('最高板', [str(r['top_boards']) for r in rows]),
-             ('主力净额', [_signed(r.get('net_main'), lambda v: f'{v:+.0f}亿') for r in rows])]
+             ('主力净额', [_signed(r.get('net_main'), lambda v: f'{v:+.0f}亿') for r in rows]),
+             ('主板成交（亿）', [report._num(r.get('amount'), '{:.0f}') for r in rows])]
     body = ''.join(f'<tr><th scope="row">{label}</th>{"".join(f"<td>{c}</td>" for c in cells)}</tr>'
                    for label, cells in lines)
     return (f'<div class="tbl trend"><table><thead><tr><th scope="col"><span class="sr">项目</span></th>{head}</tr></thead>'
@@ -231,7 +348,8 @@ def _ladder(df: pd.DataFrame) -> str:
         return '<p class="empty">今天没有连板股。</p>'
     top = int(df['boards'].max())
     counts = df['boards'].value_counts()
-    rows = [(int(r['boards']), f' data-code="{_e(r["code"])}"', _cells(r, report.FIRST_COLS)) for _, r in df.iterrows()]
+    cols = _shown(df, report.FIRST_COLS)
+    rows = [(int(r['boards']), f' data-code="{_e(r["code"])}"', _cells(r, cols)) for _, r in df.iterrows()]
     shown, rest = rows[:report.SHOW], rows[report.SHOW:]
 
     def tiers(part, continued=False):
@@ -245,9 +363,9 @@ def _ladder(df: pd.DataFrame) -> str:
                 out.append(f'<tr class="first"{code}>{lead}{cells}</tr>' if i == 0 else f'<tr{code}>{cells}</tr>')
             continued = False
         return ''.join(out)
-    head = '<th scope="col" class="tier">几板</th>' + _head(report.FIRST_COLS)
+    head = '<th scope="col" class="tier">几板</th>' + _head(cols)
     cont = bool(rest) and rest[0][0] == shown[-1][0]
-    return _frame(head, tiers(shown), tiers(rest, cont), len(rest), 'ladder-more')
+    return _frame(head, tiers(shown), tiers(rest, cont), len(rest), 'ladder-more') + _trigger_note(cols)
 
 
 def _flows(inflow, outflow) -> str:
@@ -275,9 +393,11 @@ def _hot(s: dict) -> str:
 TAGS = {'ladder': '连板', 'first': '首板', 'pullback': '回调', 'breakout': '突破'}   # 标签上的短名，也是显示顺序
 ALL_COLS = [('名称', 'name', report._s('name')), ('代码', 'code', lambda r: r['code'][2:]),
             ('名单', 'lists', report._s('lists')), ('行业', 'industry', report._s('industry')),
+            ('涨停原因', 'reason', lambda r: r['reason'] if isinstance(r.get('reason'), str) else ''),
             ('涨跌', 'pct', lambda r: report._pctv(r['pct'])), ('成交额', 'amount', lambda r: report._amt(r['amount'])),
             ('换手', 'turnover', lambda r: report._num(r['turnover'], '{:.1f}%')),
-            ('主力净额', 'net_main', lambda r: report._yi(r['net_main'])), ('上午/下午', '', report._flow)]
+            ('主力净额', 'net_main', lambda r: report._yi(r['net_main'])), ('上午/下午', '', report._flow),
+            report.TRIGGER_COL]
 LIST_COLS = {'ladder': report.LADDER_COLS, **{key: cols for key, cols, _, _ in report.LISTS}}
 LIST_HOW = {'all': '四张名单合在一起，一只票只列一次，顺序是连板、首板、回调、突破',
             'ladder': '按几板、首次封板早晚排序', **{key: how for key, _, _, how in report.LISTS}}
@@ -316,8 +436,9 @@ def _lists(lists: dict) -> str:
              f'<div class="filters"><label><span class="sr">行业</span><select data-f="ind">{ind_opts}</select></label>'
              f'<label><span class="sr">资金</span><select data-f="flow">{flow_opts}</select></label>'
              '<label class="q"><span class="sr">名称或代码</span><input type="search" data-f="q" placeholder="名称或代码" '
-             'autocomplete="off"></label><button type="button" class="more" data-f="reset" hidden>清除筛选</button></div>'
-             '<p class="cnt" id="lt-cnt" aria-live="polite"></p></div>')
+             'autocomplete="off"></label><button type="button" class="more" data-f="reset" hidden>清除筛选</button>'
+             '<button type="button" class="more" data-f="copy">复制代码</button></div>'
+             '<p class="cnt" id="lt-cnt" aria-live="polite"></p><p class="cnt" id="lt-copy" aria-live="polite"></p></div>')
     out = [tools]
     for key, name, cols, df in boxes:
         body = _list_table(df, cols, f'l-{key}') if len(df) else '<p class="empty">今天没有。</p>'
@@ -345,12 +466,14 @@ def _fate(s: dict, fate: pd.DataFrame | None) -> str:
         n = g['n'] or 1
         bar = ''.join(f'<i class="{FATE_CLASS[f]}" style="width:{g[f] / n * 100:.1f}%" title="{f} {g[f]}"></i>'
                       for f in FATES if g.get(f))
-        cells = ''.join(f'<td>{g.get(f, 0) or "—"}{f"<small>{g[f] / n:.0%}</small>" if g.get(f) else ""}</td>'
+        cells = ''.join(f'<td>{g[f] if g.get(f) is not None else "—"}{f"<small>{g[f] / n:.0%}</small>" if g.get(f) else ""}</td>'
                         for f in FATES)
         rows.append(f'<tr><th scope="row" class="name">{LEVELS.get(g["level"], "板数不明")}<small>{g["n"]} 只</small></th>'
                     f'<td class="ind"><span class="stack" aria-hidden="true">{bar}</span></td>{cells}'
                     f'<td>{_signed(g.get("median"), report._pctv)}</td></tr>')
     out = [f'<div class="tbl fate"><table><thead><tr>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>']
+    if report.fate_note(s):
+        out.append(f'<p class="note">{_e(report.fate_note(s))}</p>')
     if fate is not None and len(fate):
         grp = []
         lv = fate['y_boards'].clip(upper=3)
@@ -373,8 +496,46 @@ def _fate(s: dict, fate: pd.DataFrame | None) -> str:
     return ''.join(out)
 
 
+def _theme5(t5: dict | None) -> str:
+    """同花顺前 20 的概念，每行是近几日的主板涨停家数、连着几天在前 20、今天的主板涨停股。"""
+    if not t5 or not t5.get('days'):
+        return ''
+    days, ok = t5['days'], t5['ok']
+    span = f'{days[0][5:]} 到 {days[-1][5:]}' if len(days) > 1 else days[-1][5:]
+    head = f'<h3>题材近 {len(days)} 日<small>{_e(report.THEME_HOW)}；柱子是 {span} 每天的家数</small></h3>'
+    if not ok[-1] or not t5['rows']:
+        text = report.THEME_TODAY_MISSING if not ok[-1] else report.THEME_EMPTY
+        return f'<div class="panel pad t5">{head}<p class="empty">{text}</p></div>'
+    peak = max((n for r in t5['rows'] for n in r['zt'] if n), default=1)
+    items = []
+    for r in t5['rows']:
+        bars, label = [], []
+        for i, (d, good, n) in enumerate(zip(days, ok, r['zt'])):
+            # 虚线框 = 那天的题材没取到；扁的一条 + 「—」= 那天没进前 20
+            text = f'{d[5:]} 没取到' if not good else f'{d[5:]} 不在前 20' if n is None else f'{d[5:]} {n} 家'
+            label.append(text)
+            if not good:
+                bars.append(f'<i class="miss" title="{text}"></i>')
+            elif n is None:
+                bars.append(f'<i class="none" title="{text}"><em>—</em></i>')
+            else:
+                bars.append(f'<i{" class=now" if i == len(days) - 1 else ""} style="height:{2 + n / peak * 20:.0f}px" '
+                            f'title="{text}"><em>{n}</em></i>')
+        names = '、'.join(_e(x['name']) + (f'<small>{x["boards"]}板</small>' if (x.get('boards') or 0) >= 2 else '')
+                         for x in r['stocks'])
+        if r['n'] > len(r['stocks']):
+            names += f' 等 {r["n"]} 只'
+        meta = report.theme_run(r) + (f' · 并入 {"、".join(r["also"])}' if r['also'] else '')
+        items.append(f'<li><p class="t">{_e(r["block"])}<span class="n">{r["n"]} 家</span></p><p class="meta">{_e(meta)}</p>'
+                     f'<span class="spark" role="img" aria-label="{_e("，".join(label))}">{"".join(bars)}</span>'
+                     f'<p class="names">{names}</p></li>')
+    gaps = report.theme_gaps(t5)
+    note = (gaps + '（虚线框）。' if gaps else '') + report.THEME_NOTES
+    return f'<div class="panel pad t5">{head}<ol>{"".join(items)}</ol><p class="note">{_e(note)}</p></div>'
+
+
 def _ind5(ind5: dict | None) -> str:
-    """行业近几日的涨停家数并排，旁边是今天的首板、连板、炸板、最高板、主力净额，最后一格跳到名单。"""
+    """行业近几日的涨停家数并排，旁边是今天的首板、连板、炸板、最高板、主力净额，最后一格跳到名单。默认收起。"""
     if not ind5 or not ind5.get('rows'):
         return ''
     days, rows = ind5['days'], ind5['rows']
@@ -396,8 +557,8 @@ def _ind5(ind5: dict | None) -> str:
                    + ''.join(f'<td>{"—" if r.get(k) is None else r[k]}</td>' for k in ('first', 'ladder', 'zb'))
                    + f'<td>{top}</td>'
                    f'<td>{_signed(r.get("net"), lambda v: f"{v:+.1f}亿")}</td><td>{jump}</td></tr>')
-    return (f'<div class="ind5"><h3>行业近 {len(days)} 日<small>按今天涨停家数排；行业用东财快照里的行业分类，不是题材</small></h3>'
-            f'<div class="tbl"><table><thead><tr>{head}</tr></thead><tbody>{"".join(trs)}</tbody></table></div></div>')
+    return (f'<details class="ind5"><summary>行业近 {len(days)} 日<small>按今天涨停家数排；行业用东财快照里的行业分类，不是题材</small></summary>'
+            f'<div class="tbl"><table><thead><tr>{head}</tr></thead><tbody>{"".join(trs)}</tbody></table></div></details>')
 
 
 def _clean(v):
@@ -433,7 +594,7 @@ def _card_data(lists: dict, fate: pd.DataFrame | None, cards: dict | None) -> di
                 if k in ('name', 'code', 'industry', 'boards') or title in seen:
                     continue
                 text = str(fn(r))
-                if text != '—':
+                if text not in ('—', ''):
                     m['facts'].append([title, text, _sign(r[k]) if k in SIGNED else ''])
     if fate is not None:
         for _, r in fate.iterrows():
@@ -452,47 +613,32 @@ def _json(data) -> str:
     return json.dumps(_clean(data), ensure_ascii=False, separators=(',', ':'), allow_nan=False).replace('<', '\\u003c')
 
 
-def _rule(r) -> str:
-    stats = [f"2019–22 {_signed(r['early'], report._pctv)}", f"2023–26 {_signed(r['late'], report._pctv)}",
-             f"随便买一只同样做法 {report._pctv(r['base_early'])} / {report._pctv(r['base_late'])}",
-             f"赚钱 {r['win']:.0f}%", f"平均拿 {r['hold']:.1f} 天"]
-    return f'<li><b>{_e(rules.name(r))}</b><span class="stats">{"".join(f"<span>{x}</span>" for x in stats)}</span></li>'
+def _no_pass() -> str:
+    """frozen.NO_PASS 那句话，「规则.md」换成规则页的链接（线上版由 EMBED 切到规则栏目）。"""
+    return _e(frozen.NO_PASS).replace('规则.md', '<a href="规则.html" data-v="规则">规则页</a>')
 
 
-def _rules(res: pd.DataFrame | None, mood: str) -> str:
-    if res is None or res.empty:
-        return '<p class="empty">还没算：运行一次 <code>python -m ashare checkup</code>。</p>'
-    groups = report.rules_for_mood(res, mood)
-    found = [(title, part) for title, part in groups if len(part)]
-    if not found:
-        return (f'<div class="panel pad"><p>今天情绪「{_e(mood)}」。历史上同样情绪下，各名单（包括明天盘中打板）都没有站得住的做法。</p>'
-                f'<p class="note">{_e(report.RULES_NOTE)}</p></div>')
-    items = ''.join(f'<div class="grp"><h3>{title}</h3><ul>{"".join(_rule(r) for _, r in part.iterrows())}</ul></div>'
-                    for title, part in found)
-    none = [title for title, part in groups if part.empty]
-    rest = f'<p class="muted">其余（{"、".join(none)}）：没有。</p>' if none else ''
-    star = report.STAR_NOTE if not all(part['sure'].all() for _, part in found) else ''
-    return (f'<div class="panel pad rules"><p>今天情绪「{_e(mood)}」。历史上同样情绪下站得住的做法：</p>{items}{rest}'
-            f'<p class="note">{_e(star + report.RULES_NOTE)}</p></div>')
+def _rules(hints: dict | None) -> str:
+    """和 md 一样：有冻结后通过检验、又对得上今天情绪的做法才逐条列，没有就一句话。"""
+    if not hints:
+        return f'<div class="panel pad rules"><p>{_no_pass()}</p></div>'
+    items = ''.join(f'<li><b>{_e(rules.TITLES.get(k, k))}</b>{_e("；".join(v))}</li>' for k, v in hints.items())
+    return f'<div class="panel pad rules"><ul>{items}</ul></div>'
 
 
 def _track(summary, history) -> str:
     out = [f'<p class="lead">{_e(report.TRACK_NOTE)}</p>']
-    if summary is None or summary.empty:
-        out.append('<p class="empty">还没有可统计的名单（名单要等之后 2–3 个交易日的行情出来才有结果）。</p>')
-    else:
-        head = ''.join(f'<th scope="col"{" class=name" if i == 0 else ""}>{t}</th>' for i, t in enumerate(
-            ('名单', '天数', '只数', '买不进', '买入当天收盘', '第2天收盘卖', '按规则卖', '赚钱比例', '止损比例')))
-        order = {k: i for i, k in enumerate(report.LIST_TITLES)}
-        rows = ''.join(f"<tr><td class=\"name\">{_e(report.LIST_TITLES.get(r['list'], r['list']))}</td><td>{r['days']}</td>"
-                       f"<td>{r['n']}</td><td>{r['blocked']}</td><td>{_signed(r['day1'], report._pctv)}</td>"
-                       f"<td>{_signed(r['d2'], report._pctv)}</td><td>{_signed(r['rule'], report._pctv)}</td>"
-                       f"<td>{report._pctv(r['win'], False)}</td><td>{report._pctv(r['stop'], False)}</td></tr>"
-                       for _, r in summary.sort_values('list', key=lambda s: s.map(order)).iterrows())
-        out.append(_frame(head, rows))
-        note = report.sample_note(summary)
-        if note:
-            out.append(f'<p class="note">{_e(note)}</p>')
+    head = ''.join(f'<th scope="col"{" class=name" if i == 0 else ""}>{t}</th>' for i, t in enumerate(
+        ('名单', '天数', '只数', '买不进', '买入当天收盘', '第2天收盘卖', '按规则卖', '赚钱比例', '止损比例')))
+    rows = []
+    for r in report.track_rows(summary):
+        cells = [report._num(r.get(k), '{:.0f}') for k in ('days', 'n', 'blocked')]
+        cells.extend(_signed(r.get(k), report._pctv) for k in ('day1', 'd2', 'rule'))
+        cells.extend(report._pctv(r.get(k), False) for k in ('win', 'stop'))
+        rows.append(f'<tr><td class="name">{_e(report.LIST_TITLES.get(r["list"], r["list"]))}</td>'
+                    + ''.join(f'<td>{cell}</td>' for cell in cells) + '</tr>')
+    out.append(_frame(head, ''.join(rows)))
+    out.append(f'<p class="note">{_e(report.sample_note(summary))}</p>')
     out.append(f'<p class="history">{_inline(report._history(history)[0])}</p>')
     return ''.join(out)
 
@@ -505,8 +651,11 @@ def _footer(generated: datetime) -> str:
 def auction_section(day: str, rows: pd.DataFrame, hints: dict | None = None, total: int | None = None) -> str:
     """rows：昨晚名单在今早竞价的表现（list, name, code, pct, amount, ratio, label）；total：截断前一共几只。"""
     head = f'<h2>今早竞价<small>{_e(report._day(day))} 9:25 · 昨晚的名单今早怎么开</small></h2>'
+    st = report.st_note(rows.attrs.get('excluded_st', 0))
     if rows.empty:
-        return f'<section id="auction" class="auction">{head}<p class="empty">昨晚名单里的股票今早都没有竞价数据。</p></section>'
+        return (f'<section id="auction" class="auction">{head}'
+                f'<p class="empty">{_e(st or "昨晚名单里的股票今早都没有竞价数据。")}</p>'
+                + ('' if hints else f'<p class="note">{_no_pass()}</p>') + '</section>')
     trs = []
     for key, group in groupby(rows.to_dict('records'), key=lambda r: r['list']):
         group = list(group)
@@ -526,35 +675,42 @@ def auction_section(day: str, rows: pd.DataFrame, hints: dict | None = None, tot
     if total and total > len(rows):
         out.append(f'<p class="note">每张名单只列前 {report.SHOW} 只，顺序和昨晚一样；一共 {total} 只，'
                    '全部见 data/daily/当天目录/auction_picks.csv。</p>')
+    if st:
+        out.append(f'<p class="note">{_e(st)}</p>')
     if hints:
-        items = ''.join(f'<li><b>{_e(report.LIST_TITLES.get(k, k))}</b>：{_e("；".join(v))}</li>' for k, v in hints.items())
-        out.append('<div class="hints"><h3>这几种开盘情况下，历史上站得住的做法<small>见 复盘/规则.md；＊ = 要按涨停价成交，'
-                   f'排不排得到没保证</small></h3><ul>{items}</ul></div>')
+        items = ''.join(f'<li><b>{_e(rules.TITLES.get(k, k))}</b>：{_e("；".join(v))}</li>' for k, v in hints.items())
+        out.append(f'<div class="hints"><h3>符合昨晚名单与情绪的已通过做法</h3><ul>{items}</ul></div>')
+    else:
+        out.append(f'<p class="note">{_no_pass()}</p>')
     return f'<section id="auction" class="auction">{"".join(out)}</section>'
 
 
 def page(s: dict, trend: list[dict], lists: dict, track_summary, generated: datetime,
-         history: pd.DataFrame | None = None, rule_res: pd.DataFrame | None = None,
-         fate: pd.DataFrame | None = None, ind5: dict | None = None, cards: dict | None = None) -> str:
+         history: pd.DataFrame | None = None, fate: pd.DataFrame | None = None,
+         ind5: dict | None = None, cards: dict | None = None, theme5: dict | None = None) -> str:
     title = f"{report._day(s['day'])} 主板复盘"
+    flow_note = f'<p class="note">{report.SINA_NOTE}</p>' if s.get('flow_source') == '新浪' else ''
     ladder = lists['ladder']
     tiers = '、'.join(f'{int(b)} 板 {n} 家' for b, n in ladder['boards'].value_counts().sort_index(ascending=False).items())
     y_note = f"昨天涨停的 {s['y_zt']} 只（不含上一交易日停牌的），按昨天几板分组" if s.get('y_zt') else ''
     body = [_header(title, generated),
+            f'<p class="warn" id="stale" data-day="{s["day"]}" hidden></p>',
             AUCTION_SLOT,
             f'<p class="warn">注意：{_e(s["source"])}。</p>' if s.get('source') else '',
             _hero(s, ladder, trend),
             _section('ladder', '连板梯队', _ladder(ladder), tiers),
             _section('fate', '昨天涨停的今天去哪了', _fate(s, fate), y_note),
-            _section('hot', '热点和主力资金', _hot(s) + _ind5(ind5)),
-            _section('lists', '明天可以看的', _lists(lists), '名单只是把几千只缩到几十只，不是买入理由；点一行看走势'),
-            _section('trend', '近几个交易日', _trend(trend), '情绪在升温还是退潮'),
-            _section('rules', '今天这种情绪下，历史上站得住的做法', _rules(rule_res, s['mood'])),
+            _section('hot', '热点和主力资金', _hot(s) + _theme5(theme5) + _ind5(ind5)),
+            _section('lists', '明天可以看的', flow_note + _lists(lists), '名单只是把几千只缩到几十只，不是买入理由；点一行看走势'),
+            _section('trend', '近几个交易日',
+                     viz.block('trend-3d', viz.bars(trend), '近几个交易日的涨停、炸板、跌停家数，立体柱子') + _trend(trend),
+                     '情绪在升温还是退潮'),
+            _section('rules', '今天这种情绪下的做法', _rules(s.get('passed_hints'))),
             _section('track', '这些名单以前怎么样', _track(track_summary, history)),
             _footer(generated)]
     data = f'<script type="application/json" id="cards">{_json(_card_data(lists, fate, cards))}</script>\n'
-    return _doc(title, nav('复盘') + '<main class="wrap">\n' + '\n'.join(b for b in body if b) + '\n</main>\n'
-                + CARD + data, SCRIPT + CARD_SCRIPT)
+    return _doc(title, nav('复盘', toc=RECAP_TOC) + '<main class="wrap">\n' + '\n'.join(b for b in body if b)
+                + '\n</main>\n' + CARD + data + (viz.tag() if trend else ''), SCRIPT + CARD_SCRIPT)
 
 
 CARD = """<dialog id="card" class="card" aria-labelledby="card-name"><div class="card-in">
@@ -571,7 +727,8 @@ CARD = """<dialog id="card" class="card" aria-labelledby="card-name"><div class=
 
 STATUS_TASKS = (('auction', '竞价对照', '交易日 9:26'), ('midday', '午间资金', '11:35'),
                 ('close', '盘后复盘', '15:40，18:00 补跑'), ('note', '点评', '11:35、15:50'),
-                ('online', '线上页推送', '每次更新后'), ('checkup', '体检和规则实验', '手动'),
+                ('online', '线上页推送', '每次更新后'), ('backup', '数据备份', '盘后复盘之后'),
+                ('checkup', '体检和规则实验', '手动'),
                 ('live', '重出盘中页', '手动'), ('backfill', '补历史复盘', '手动'))
 STATUS_TEXT = {'ok': ('完成', 'ok'), 'skip': ('跳过', 'skip'), 'error': ('出错', 'err')}
 
@@ -583,7 +740,10 @@ def _status(status: dict) -> str:
         if not st and key in ('live', 'backfill'):
             continue
         text, cls = STATUS_TEXT.get(st.get('result'), ('不明', '')) if st else ('还没记录', 'none')
-        at = st['at'][5:] if st and st.get('at') else '—'
+        try:
+            at = datetime.strptime((st or {}).get('at', ''), '%Y-%m-%d %H:%M').strftime('%m-%d %H:%M')
+        except (ValueError, TypeError):
+            at = '—'
         msg = (st.get('msg', '') + (f'（{st["note"]}）' if st.get('note') else '')) if st else ''
         rows.append(f'<tr><td class="name">{name}<small>{when}</small></td><td class="code">{_e(at)}</td>'
                     f'<td class="c"><span class="st {cls}">{text}</span></td><td class="ind msg">{_e(msg)}</td></tr>')
@@ -607,7 +767,8 @@ def _hist_chart(rows: list[dict]) -> str:
         zt, dt = r.get('zt') or 0, r.get('dt') or 0
         hz, hd = zt / peak * (top - 16), dt / peak * (bottom - 6)
         mood = MOOD_CLASS.get(r.get('mood'), 'gray')
-        g.append(f'<g><title>{_e(r["day"])} {_e(r.get("mood") or "")}：涨停 {zt}，跌停 {dt}</title>'
+        g.append(f'<g><title>{_e(r["day"])} {_e(r.get("mood") or "")}：涨停 {zt}，'
+                 f'跌停 {report._num(r.get("dt"), "{:.0f}", "没取到")}</title>'
                  f'<rect class="up" x="{x}" y="{top - hz:.1f}" width="{w - 6}" height="{hz:.1f}" rx="2"/>'
                  f'<rect class="down" x="{x}" y="{top + 1}" width="{w - 6}" height="{hd:.1f}" rx="2"/>'
                  f'<text x="{x + (w - 6) / 2}" y="{top - hz - 3:.1f}">{zt}</text>'
@@ -621,7 +782,7 @@ def _hist_chart(rows: list[dict]) -> str:
             '<i class="m"></i>情绪（红偏强、黄一般、绿偏弱）</p></div>')
 
 
-SOURCE_KIND = {'rebuilt': '池子重建', 'bars': '日线推算'}
+SOURCE_KIND = {'rebuilt': '池子重建', 'bars': '日线推算', 'ths': '同花顺池子', 'incomplete': '池子不全'}
 
 
 def _hist_table(rows: list[dict]) -> str:
@@ -633,8 +794,8 @@ def _hist_table(rows: list[dict]) -> str:
         lists = r.get('lists') or {}
         n = '/'.join(str(lists.get(k, 0)) for k in TAGS)
         snap = r.get('snap') or ''
-        kind = SOURCE_KIND.get(r.get('source_kind'), '池子不全') if r.get('source') else ''
-        data = ((_e(snap[:2]) if snap else '—')
+        kind = SOURCE_KIND.get(r.get('source_kind'), '数据提示') if r.get('source') else ''
+        data = (('腾讯＋新浪' if '新浪' in snap else _e(snap[:2]) if snap else '—')
                 + (f' <span class="pill mid" title="{_e(r["source"])}">{kind}</span>' if kind else ''))
         link = f'<a class="local" href="{r["day"]}.html">打开</a>' if r.get('page') else '—'
         trs.append(f'<tr><td class="name">{_md(r["day"])}</td>'
@@ -647,20 +808,27 @@ def _hist_table(rows: list[dict]) -> str:
                    f'<td class="ind">{data}</td><td class="c">{link}</td></tr>')
     return (f'<div class="tbl hist"><table><thead><tr>{head}</tr></thead><tbody>{"".join(trs)}</tbody></table></div>'
             '<p class="note">名单一栏是连板 / 首板 / 回调 / 突破的只数。「快照」是收盘那次全市场行情从哪来的，'
-            '主力净额要有东财快照才有。「池子重建」= 东财涨停池那天不完整，按下一个交易日的昨日涨停名单补的，没有首封时间和炸板次数；'
-            '「日线推算」= 涨停池没取到，涨停、炸板按日线算（鼠标停上去看原话）。'
+            '表里的主板主力净额只用东财汇总；「腾讯＋新浪」只在名单里显示新浪个股净额。「池子重建」= 东财涨停池那天不完整，按下一个交易日的昨日涨停名单补的，没有首封时间和炸板次数；'
+            '「日线推算」= 涨停池没取到，涨停、炸板按日线算；「同花顺池子」= 东财的池子没取到，用的同花顺的同名池子'
+            '（同花顺的跌停池没有封单、末封时间和连续跌停天数）。鼠标停上去看原话。'
             '「复盘」只有生成过网页的日子才能打开（线上版只放最新一天）。</p>')
 
 
-def history_page(rows: list[dict], status: dict, generated: datetime) -> str:
-    """复盘/历史.html：运行状态、每天的情绪和涨停跌停、能打开的历史复盘。"""
+def history_page(rows: list[dict], status: dict, generated: datetime, themes_ok: bool | None = None) -> str:
+    """复盘/历史.html：数据链路、运行状态、每天的情绪和涨停跌停、能打开的历史复盘。
+    themes_ok：最近一次复盘那天的题材文件在不在（None = 不知道）。"""
     span = f'{rows[0]["day"]} 到 {rows[-1]["day"]}，{len(rows)} 个交易日' if rows else '还没有'
+    links = viz.pipeline(status or {}, rows[-1] if rows else None, themes_ok)
     body = [f'<header class="top"><div><h1>历史和运行状态</h1><p>每天收盘复盘的摘要；只描述，不预测</p></div>'
             f'<p class="meta">生成于 {generated:%m-%d %H:%M}</p></header>',
+            _section('links', '数据链路', viz.block('links-3d', links, '电脑端的数据链路：数据源、计划任务和结果，断了的标红'),
+                     '数据源 → 计划任务 → 结果；红 = 断了，黄 = 用了备用或到点没跑，灰 = 没用上'),
             _section('status', '运行状态', _status(status or {})),
-            _section('days', '每天的情绪', _hist_chart(rows) + _hist_table(rows) if rows else
+            _section('days', '每天的情绪', viz.block('days-3d', viz.bars(rows), '每天涨停、炸板、跌停家数，立体柱子')
+                     + _hist_chart(rows) + _hist_table(rows) if rows else
                      '<p class="empty">还没有整理过的交易日。</p>', span)]
-    return _doc('历史和运行状态', nav('历史') + '<main class="wrap">\n' + '\n'.join(body) + '\n</main>\n')
+    return _doc('历史和运行状态', nav('历史', toc=HISTORY_TOC) + '<main class="wrap">\n' + '\n'.join(body) + '\n</main>\n'
+                + viz.tag())
 
 
 SIGNED_PCT = re.compile(r'([+-])(\d+(?:\.\d+)?%)')
@@ -740,19 +908,229 @@ def md_html(md: str) -> tuple[str, str, list[tuple[str, str]]]:
 
 
 DOC_NOTE = {'体检': '四种买点 2019 年以来按固定规则买卖的历史表现。历史统计，不是买入信号。',
-            '规则': '各种买法、卖法、止损按情况分开的历史检验。「站得住」只说明历史上没被推翻，不是买入信号。'}
+            '规则': '各种买法、卖法、止损按情况分开的历史检验，按保守口径算（每笔成本 0.3%，低吸要穿价）。'
+                    '「待验证」「观察对象」都只是历史筛选的结果，不是买入信号。'}
 
 
 def doc_page(kind: str, md: str, generated: datetime) -> str:
-    """复盘/体检.html、复盘/规则.html：checkup 写的 Markdown 换成网页，内容一字不改。"""
+    """复盘/体检.html、复盘/规则.html：checkup 写的 Markdown 换成网页，内容一字不改；二级标题进侧边栏的「本页」。"""
     title, html, toc = md_html(md)
     title = title or kind
-    jump = ''.join(f'<a href="#{a}">{_e(t)}</a>' for a, t in toc)
     body = (f'<header class="top"><div><h1>{_e(title)}</h1><p>{_e(DOC_NOTE.get(kind, ""))}</p></div>'
             f'<p class="meta">网页生成于 {generated:%m-%d %H:%M}</p></header>'
-            + (f'<nav class="jump toc" aria-label="本页">{jump}</nav>' if len(toc) > 2 else '')
-            + f'<article class="doc">{html}</article>')
-    return _doc(title, nav(kind) + f'<main class="wrap">\n{body}\n</main>\n')
+            f'<article class="doc">{html}</article>')
+    return _doc(title, nav(kind, toc=toc) + f'<main class="wrap">\n{body}\n</main>\n')
+
+
+PAPER_TOC = (('p-now', '账户'), ('p-curve', '资金曲线'), ('p-pos', '当前持仓'), ('p-trades', '每一笔'),
+             ('p-orders', '下单记录'), ('p-rules', '规矩和判定'))
+PAPER_NOTE = ('模拟账户，没有真钱，没有通过检验，不是买卖建议。只用日线结算：盘中先后看不出来时按不利的一边算，'
+              '没有盘口排队和滑点，真实成交可能更差，也可能更好。')
+
+
+def _yuan(v, sign=False) -> str:
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return '—'
+    return f'{v:+,.0f}' if sign else f'{v:,.0f}'
+
+
+def _px(v) -> str:
+    return '—' if v is None else f'{v:.2f}'
+
+
+def _last(xs):
+    xs = [x for x in (xs or []) if x is not None]
+    return xs[-1] if xs else None
+
+
+def _paper_curve(L: dict) -> str:
+    """agent、副对照、沪深 300 三条线，随机替身画 5%–95% 的带和中位数；横轴是交易日。"""
+    days = L.get('days') or []
+    if not days:
+        return '<p class="empty">还没有结算过的交易日。第一张单的目标日收盘以后才有曲线。</p>'
+    cap = (L.get('account') or {}).get('capital', 20000)
+    sh = L.get('shadow') or {}
+    series = {'agent': (L.get('agent') or {}).get('equity'), 'mirror': (L.get('mirror') or {}).get('equity'),
+              'hs300': L.get('hs300'), 'p50': sh.get('p50')}
+    vals = [cap] + [v for s in (*series.values(), sh.get('p5'), sh.get('p95')) for v in (s or []) if v is not None]
+    lo, hi = min(vals), max(vals)
+    pad = max((hi - lo) * .08, cap * .005)
+    lo, hi = lo - pad, hi + pad
+    # 线和带画在拉伸的 SVG 里（线宽不随拉伸变），刻度用 HTML 字，窄屏上也看得清
+    W, H = 1000, 300
+    n = len(days)
+
+    def x(i):
+        return W * (i / (n - 1) if n > 1 else .5)
+
+    def y(v):
+        return H * (hi - v) / (hi - lo)
+
+    def pts(s):
+        p = [(x(i), y(v)) for i, v in enumerate(s or []) if v is not None]
+        if len(p) == 1:
+            p = [(p[0][0] - 40, p[0][1]), (p[0][0] + 40, p[0][1])]
+        return ' '.join(f'{a:.1f},{b:.1f}' for a, b in p)
+    g = [f'<line class="base" x1="0" x2="{W}" y1="{y(cap):.1f}" y2="{y(cap):.1f}"/>']
+    p5, p95 = sh.get('p5') or [], sh.get('p95') or []
+    if p5 and p95 and n > 1:
+        band = [f'{x(i):.1f},{y(v):.1f}' for i, v in enumerate(p95)] + [f'{x(i):.1f},{y(v):.1f}' for i, v in reversed(list(enumerate(p5)))]
+        g.append(f'<polygon class="band" points="{" ".join(band)}"/>')
+    for key in ('p50', 'hs300', 'mirror', 'agent'):
+        if series[key]:
+            g.append(f'<polyline class="{key}" points="{pts(series[key])}"/>')
+    ticks = ''.join(f'<span class="ya {c}" style="top:{y(v) / H * 100:.1f}%">{_yuan(v)}</span>'
+                    for v, c in ((hi, 't'), (cap, ''), (lo, 'b')) if v == cap or abs(y(v) - y(cap)) > H * .12)
+    xs = f'<span>{days[0][5:]}</span>' + (f'<span>{days[-1][5:]}</span>' if n > 1 else '')
+    legend = ('<i class="agent"></i>agent 账户<i class="mirror"></i>同样的票、机械卖法<i class="p50"></i>随机替身中位数'
+              '<i class="band"></i>随机替身 5%–95%' + ('<i class="hs300"></i>沪深 300（价格指数，背景）' if series['hs300'] else ''))
+    return (f'<div class="panel pad pchart"><div class="pplot"><svg viewBox="0 0 {W} {H}" preserveAspectRatio="none" '
+            f'role="img" aria-label="模拟账户资金曲线">{"".join(g)}</svg>{ticks}</div>'
+            f'<p class="xa{" one" if n == 1 else ""}">{xs}</p><p class="legend">{legend}</p></div>'
+            '<p class="note">5%–95% 的带是 200 个随机替身的分布，不是未来收益的范围。'
+            + ('沪深 300 这次没取到。' if not series['hs300'] else '') + '</p>')
+
+
+def _paper_kpis(L: dict) -> str:
+    cap = (L.get('account') or {}).get('capital', 20000)
+    ag = L.get('agent') or {}
+    eq, cash = _last(ag.get('equity')), _last(ag.get('cash'))
+    v = L.get('verdict') or {}
+    mirror, hs = _last((L.get('mirror') or {}).get('equity')), _last(L.get('hs300'))
+    k, total = v.get('k'), len((L.get('shadow') or {}).get('final') or [])
+
+    def kpi(label, big, small, cls=''):
+        return f'<div class="kpi"><span class="k">{label}</span><b class="{cls}">{big}</b><small>{small}</small></div>'
+    ret = None if eq is None else eq - cap
+    items = [
+        kpi('总资产', _yuan(eq if eq is not None else cap), f'本金 {_yuan(cap)}，' + (f'盈亏 {_yuan(ret, True)}' if ret is not None else '还没结算'),
+            _sign(ret)),
+        kpi('随机替身里不低于它的', '—' if k is None else f'{k}<small class="of"> / {total}</small>',
+            '—' if v.get('p') is None else f'p = {v["p"]:.3f}，≤ 9 个才算领先'),
+        kpi('进度', f'{v.get("n", 0)}<small class="of"> / {v.get("end_n", 120)} 天</small>',
+            f'完整买卖 {v.get("round_trips", 0)} 笔，要 40 笔'),
+        kpi('现金', _yuan(cash if cash is not None else cap), f'持仓 {len(ag.get("positions") or [])} 只，最多 2 只'),
+        kpi('同样的票、机械卖法', _yuan(mirror), '盈亏 ' + (_yuan(mirror - cap, True) if mirror is not None else '—'),
+            _sign(None if mirror is None else mirror - cap)),
+        kpi('沪深 300 同期', _yuan(hs), '折成 2 万本金，只作背景' if hs is not None else '没取到或还没开始',
+            _sign(None if hs is None else hs - cap)),
+    ]
+    text = v.get('text') or '还没开始。'
+    return f'<div class="panel hero"><p class="verdict">{_e(text)}</p><div class="kpis">{"".join(items)}</div></div>'
+
+
+def _paper_positions(ps: list) -> str:
+    if not ps:
+        return '<p class="empty">现在空仓。</p>'
+    rows = ''.join(
+        f'<tr><td class="name">{_e(p.get("name") or "")}</td><td class="code">{_e(p.get("code", ""))}</td>'
+        f'<td>{_yuan(p.get("shares"))}</td><td>{_px(p.get("buy_price"))}</td><td>{_e(p.get("buy_day") or "—")}</td>'
+        f'<td>{_px(p.get("stop"))}</td><td>{p.get("held_days", 0)} / {p.get("max_days", "—")}</td>'
+        f'<td class="ind">{"待卖（跌停没卖掉）" if p.get("pending_sell") else ""}{_e("；".join(p.get("flags") or []))}</td></tr>'
+        for p in ps)
+    return ('<div class="tbl"><table><thead><tr><th class="name">名称</th><th class="code">代码</th><th>股数</th><th>买价</th>'
+            '<th>买入日</th><th>止损</th><th>已拿 / 最多</th><th class="ind">备注</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table></div>')
+
+
+def _paper_trades(ts: list) -> str:
+    if not ts:
+        return '<p class="empty">还没有交易。</p>'
+    rows = []
+    for t in reversed(ts):
+        bought = t.get('buy_price') is not None
+        pnl = t.get('pnl')
+        sell = (f'{_e((t.get("sell_day") or "")[5:])} {_px(t.get("sell_price"))}<small>{_e(t.get("sell_reason") or "")}</small>'
+                if t.get('sell_day') else ('拿着' if bought else '—'))
+        head, _, why = (t.get('status') or '').partition('：')
+        rows.append(
+            f'<tr><td class="name">{_e(t.get("name") or "")}<small>{_e(t.get("code", ""))}</small></td>'
+            f'<td class="code">{_e((t.get("signal_day") or "")[5:])} → {_e((t.get("target_day") or "")[5:])}</td>'
+            f'<td class="ind">{_e(head)}{f"<small>{_e(why)}</small>" if why else ""}</td>'
+            f'<td>{(_px(t.get("buy_price")) + " × " + _yuan(t.get("shares"))) if bought else "—"}</td>'
+            f'<td class="sell">{sell}</td><td>{_signed(pnl, lambda v: f"{v:+,.0f}") if pnl is not None else "—"}</td>'
+            f'<td>{_yuan(t.get("planned_risk"))}</td>'
+            f'<td class="why">{_e(t.get("reason") or "")}'
+            + (f'<small>{_e("；".join(t.get("flags") or []))}</small>' if t.get('flags') else '') + '</td></tr>')
+    return ('<div class="tbl ptrades"><table><thead><tr><th class="name">票</th><th class="code">下单 → 执行</th>'
+            '<th class="ind">结果</th><th>买入</th><th>卖出</th><th>盈亏（扣费）</th><th>计划风险</th><th class="why">理由</th></tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table></div>'
+            '<p class="note">计划风险 = (最坏买价 − 止损) × 股数 + 预计双边费用，不能超过下单时总资产的 2%。'
+            '跳空低开、跌停卖不掉时，实际亏损会超过计划风险。</p>')
+
+
+def _paper_orders(L: dict) -> str:
+    os_ = L.get('orders') or []
+    missed = L.get('missed') or []
+    rows = [(o.get('signal_day', ''),
+             f'<tr><td class="name">{_md(o["signal_day"]) if o.get("signal_day") else "—"}</td>'
+             f'<td class="c">{"不操作" if o.get("action") == "none" else "下单"}</td>'
+             f'<td>{o.get("n_buys", 0)} / {o.get("n_sells", 0)}</td>'
+             f'<td class="code">{_e((o.get("received_at") or "")[11:16])}</td>'
+             f'<td class="c"><span class="st {"ok" if o.get("pushed") else "err"}">{"已推送" if o.get("pushed") else "没推上"}</span></td>'
+             f'<td class="code">{_e((o.get("commit") or "")[:7]) or "—"}</td><td class="ind msg">{_e(o.get("note") or "")}</td></tr>')
+            for o in os_]
+    rows += [(d, f'<tr><td class="name">{_md(d)}</td><td class="c"><span class="st err">没交单</span></td>'
+                 '<td>—</td><td>—</td><td>—</td><td>—</td><td class="ind msg">19:00 前没收到单子，这天不操作，已有持仓照规矩走</td></tr>')
+             for d in missed]
+    if not rows:
+        return '<p class="empty">还没有单子。每个交易日 18:20 叫 agent 下单，19:00 截止。</p>'
+    body = ''.join(r for _, r in sorted(rows, key=lambda t: t[0], reverse=True))
+    return ('<div class="tbl status-t"><table><thead><tr><th class="name">信号日</th><th class="c">类型</th><th>买 / 卖</th>'
+            '<th class="code">收单</th><th class="c">私库</th><th class="code">提交</th><th class="ind">说明</th></tr></thead>'
+            f'<tbody>{body}</tbody></table></div>'
+            '<p class="note">收单时间是本机时间。能证明单子在开盘前写好的，是 GitHub 私库 ashare-data 的 Activity 页记下的推送时间，'
+            '对着上面的提交号去核对。</p>')
+
+
+def _paper_rules(acc: dict) -> str:
+    cap = acc.get('capital', 20000)
+    items = (f'本金 {_yuan(cap)} 元，不追加、不取出；只从当晚封存的复盘名单里选；同时最多 2 只；100 股一手，不透支，T+1。',
+             '每笔都带止损；按最坏买价到止损的价差加双边费用，不超过下单时总资产的 2%。开盘买必须写最高买价。',
+             '每个交易日 18:20 叫 agent 下单，当晚 19:00 截止，交了不能改；第二天早上不能补单。',
+             '开盘涨停买不到；限价买要穿价 0.3%；一字跌停卖不掉、收盘封跌停的到期单转成待卖。',
+             '佣金万 2.5、每笔最低 5 元，卖出印花税 0.05%，过户费十万分之一，按分四舍五入。',
+             '随机替身：每张收下的买单（不管成交没有）都让 200 个替身从同一份名单里随机挑一只，按同样的价格幅度、止损幅度、'
+             '资金比例和天数去做，只用机械卖法。',
+             '固定在第 120 个交易日收盘算账，不提前、不延长。完整买卖不到 40 笔写「样本不足」；'
+             '200 个替身里总资产不低于 agent 的不超过 9 个（p ≤ 0.05）才写「本期在登记的比较里领先随机」。',
+             '中途改规矩只能另开新账户，旧账户照样跑完、原样展示。')
+    return '<ul class="prules">' + ''.join(f'<li>{_e(t)}</li>' for t in items) + '</ul>'
+
+
+def paper_page(L: dict | None, generated: datetime) -> str:
+    """复盘/模拟.html：agent 操盘的模拟账户（data/paper/ledger.json，见 paper.py）。只在本机导航里出现。"""
+    L = L or {}
+    acc = L.get('account') or {}
+    warns = []
+    if L.get('code_changed'):
+        warns.append('第一张单以后结算代码改过，结果按现在的代码重算。')
+    if L.get('corrections'):
+        warns.append(f'有 {L["corrections"]} 个交易日后来重算的结果和第一次不同（行情修订），原数在 data/paper/corrections.csv。')
+    eq = _last((L.get('agent') or {}).get('equity'))
+    if eq is not None and eq < acc.get('capital', 20000) * .7:
+        warns.append('总资产已经跌到本金的 70% 以下，照规矩继续跑到终点。')
+    for f in L.get('flags') or []:
+        warns.append(f)
+    if L.get('pending'):
+        warns.append('还没结算的单子：' + '、'.join(L['pending']) + '（等目标日收盘以后的日线）。')
+    last = L.get('last_settled')
+    sub = f'账户 {acc.get("id", "A1")}，最后结算到 {last}' if last else '还没开始结算'
+    body = [f'<header class="top"><div><h1>模拟账户</h1><p>agent 每晚下单，程序按日线结算，和随机挑的比</p></div>'
+            f'<p class="meta">{_e(sub)}<br>生成于 {generated:%m-%d %H:%M}</p></header>',
+            f'<p class="warn">{_e(PAPER_NOTE)}</p>',
+            ('<ul class="warn plist">' + ''.join(f'<li>{_e(w)}</li>' for w in warns) + '</ul>') if warns else '',
+            _section('p-now', '账户', _paper_kpis(L)),
+            _section('p-curve', '资金曲线', _paper_curve(L)),
+            _section('p-pos', '当前持仓', _paper_positions((L.get('agent') or {}).get('positions') or [])),
+            _section('p-trades', '每一笔', _paper_trades((L.get('agent') or {}).get('trades') or [])),
+            _section('p-orders', '下单记录', _paper_orders(L)),
+            _section('p-rules', '规矩和判定', _paper_rules(acc), '12-07 登记，之后不改')]
+    # 窄屏栏目条横向滚动，「模拟」排在最后会被挤出去，把它滚进来
+    script = ("const a=document.querySelector('.views a[aria-current]'),v=a&&a.parentNode;"
+              "if(v)v.scrollLeft+=a.getBoundingClientRect().right-v.getBoundingClientRect().right+4;")
+    return _doc('模拟账户', nav('模拟', toc=PAPER_TOC) + '<main class="wrap">\n' + '\n'.join(b for b in body if b)
+                + '\n</main>\n', script)
 
 SCRIPT = """
 document.addEventListener('click', e => {
@@ -791,6 +1169,7 @@ function applyLists() {
   if (!LT) return;
   const on = !!(F.ind || F.flow || F.q.trim());
   let shown = 0, total = 0;
+  document.getElementById('lt-copy').textContent = '';
   document.querySelectorAll('.list[data-list]').forEach(box => {
     const key = box.dataset.list, rows = [...box.querySelectorAll('tbody tr')];
     let n = 0;
@@ -815,6 +1194,24 @@ function applyLists() {
   document.getElementById('lt-cnt').textContent = on ? '符合条件的 ' + shown + ' 只，这张名单一共 ' + total + ' 只' : '';
 }
 
+// 复制当前标签下符合筛选的全部代码（含收起的行），6 位、一行一个，可以直接粘进看盘软件的自选股
+async function copyCodes() {
+  const box = document.getElementById('l-' + F.tab), msg = document.getElementById('lt-copy');
+  const codes = box ? [...box.querySelectorAll('tbody tr')].filter(hit).map(tr => tr.dataset.code.slice(2)) : [];
+  if (!codes.length) { msg.textContent = '这张名单没有符合条件的，没复制'; return; }
+  const text = codes.join('\\n');
+  let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch (err) {
+    // 线上版在 iframe 里、或者浏览器不给剪贴板权限时，退回老办法
+    const t = document.createElement('textarea');
+    t.value = text; t.readOnly = true; t.className = 'sr';
+    document.body.appendChild(t); t.select();
+    try { ok = document.execCommand('copy'); } catch (err2) { ok = false; }
+    t.remove();
+  }
+  msg.textContent = ok ? '已复制 ' + codes.length + ' 只的代码，一行一个' : '浏览器不让复制，请手动选：' + codes.join(' ');
+}
+
 function setFilter(k, v) {
   F[k] = v;
   const el = LT.querySelector('[data-f=' + k + ']');
@@ -827,6 +1224,7 @@ if (LT) {
     const t = e.target.closest('[data-tab]');
     if (t) { F.tab = t.dataset.tab; applyLists(); }
     if (e.target.closest('[data-f=reset]')) { setFilter('ind', ''); setFilter('flow', ''); setFilter('q', ''); }
+    if (e.target.closest('[data-f=copy]')) copyCodes();
   });
   LT.addEventListener('keydown', e => {
     const t = e.target.closest('[role=tab]');
@@ -867,6 +1265,25 @@ document.addEventListener('click', e => {
   rows.forEach(tr => body.appendChild(tr));
   applyLists();
 });
+
+// —— 最新.html 过期提示：复盘日之后又有工作日过了 16:30（北京时间），复盘还没换。存档页（日期.html）不提示 ——
+(() => {
+  const el = document.getElementById('stale');
+  if (!el || /\\d{4}-\\d{2}-\\d{2}\\.html$/.test(decodeURIComponent(location.pathname))) return;
+  const DAY = 86400e3, now = new Date(Date.now() + 8 * 3600e3), today = now.toISOString().slice(0, 10);
+  const late = now.getUTCHours() * 60 + now.getUTCMinutes() >= 990;
+  const wk = d => d.slice(5) + ' 周' + '日一二三四五六'[new Date(d + 'T00:00:00Z').getUTCDay()];
+  let n = 0;
+  for (let t = Date.parse(el.dataset.day + 'T00:00:00Z') + DAY; ; t += DAY) {
+    const d = new Date(t), iso = d.toISOString().slice(0, 10);
+    if (iso > today || (iso === today && !late)) break;
+    if (![0, 6].includes(d.getUTCDay())) n += 1;
+  }
+  if (!n) return;
+  el.innerHTML = '这是 ' + wk(el.dataset.day) + ' 收盘的复盘，之后又过了 ' + n + ' 个工作日的收盘。不是放假的话，'
+    + '就是复盘没更新，去<a href="历史.html" data-v="历史">历史页</a>看运行状态。';
+  el.hidden = false;
+})();
 """ % {'show': report.SHOW}
 
 CARD_SCRIPT = r"""
@@ -917,6 +1334,7 @@ function tip(k, i) {
 
 function descs(k) {
   const d = k.desc || {}, out = [];
+  if (k.stale) return `<li>本日无有效日线，图表截至 ${esc(k.d[k.d.length - 1])}</li>`;
   const order = {多头: '均线多头排列（5 日 > 10 日 > 20 日）', 空头: '均线空头排列（5 日 < 10 日 < 20 日）', 缠绕: '均线缠绕'};
   if (d.order) out.push([order[d.order] || d.order, d.order === '多头' ? 'up' : d.order === '空头' ? 'down' : '']);
   if (d.r20 != null) out.push([`近 20 个交易日 ${pc(d.r20)}`, cls(d.r20)]);
@@ -993,216 +1411,273 @@ if (DLG) {
 """
 
 CSS = """
-:root{color-scheme:dark;--bg:#0b0d11;--panel:#13161c;--panel2:#191d24;--line:#232831;--line2:#323a46;
---text:#e8eaef;--text2:#a7afbc;--text3:#818a98;--up:#f6465d;--up-bg:rgba(246,70,93,.12);--down:#0ecb81;
---down-bg:rgba(14,203,129,.10);--mid:#e8b339;--mid-bg:rgba(232,179,57,.11);--accent:#7aa7ff;
---sans:"Segoe UI Variable Text","Segoe UI","PingFang SC","Microsoft YaHei UI","Microsoft YaHei","Noto Sans SC",system-ui,sans-serif;
---mono:"Cascadia Mono",Consolas,"SF Mono",ui-monospace,monospace}
+:root{color-scheme:dark;--bg:#000;--panel:#1c1c1e;--panel2:#2c2c2e;--panel3:#3a3a3c;
+--line:rgba(84,84,88,.6);--line2:rgba(142,142,147,.5);
+--text:#f5f5f7;--text2:rgba(235,235,245,.68);--text3:rgba(235,235,245,.55);
+--fill:rgba(118,118,128,.24);--fill2:rgba(118,118,128,.16);--sel:#636366;
+--up:#ff453a;--up-bg:rgba(255,69,58,.15);--down:#30d158;--down-bg:rgba(48,209,88,.13);
+--mid:#ff9f0a;--mid-bg:rgba(255,159,10,.14);--accent:#0a84ff;--accent-bg:rgba(10,132,255,.18);
+--side:232px;--r:12px;--r2:10px;--nav:52px;
+--sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei","Noto Sans SC",system-ui,sans-serif;
+--mono:ui-monospace,"SF Mono","Cascadia Mono",Consolas,monospace}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 html{background:var(--bg)}
-body{margin:0;color:var(--text);font:14px/1.55 var(--sans);font-variant-numeric:tabular-nums;-webkit-text-size-adjust:100%}
+@media (prefers-reduced-motion:no-preference){html{scroll-behavior:smooth}}
+body{margin:0;color:var(--text);font:15px/1.5 var(--sans);font-variant-numeric:tabular-nums;-webkit-text-size-adjust:100%;-webkit-font-smoothing:antialiased}
 a{color:var(--accent);text-decoration:none}
 a:hover{text-decoration:underline}
-:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+:focus-visible{outline:3px solid rgba(10,132,255,.7);outline-offset:2px;border-radius:6px}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
-.wrap{display:block;max-width:1280px;margin:0 auto;padding:24px 28px 64px}
-.top{display:flex;justify-content:space-between;align-items:flex-end;gap:8px 24px;flex-wrap:wrap;padding-bottom:16px;border-bottom:1px solid var(--line)}
-h1{margin:0;font-size:22px;font-weight:650;letter-spacing:.01em}
-.top p{margin:4px 0 0;color:var(--text3);font-size:12.5px}
+.wrap{display:block;max-width:1200px;margin:0 auto;padding:28px 32px 72px}
+.top{display:flex;justify-content:space-between;align-items:flex-end;gap:6px 24px;flex-wrap:wrap}
+h1{margin:0;font-size:34px;line-height:1.15;font-weight:700;word-break:keep-all}
+.top p{margin:6px 0 0;color:var(--text2);font-size:15px}
+.top .meta{color:var(--text3);font-size:13px}
 .top .meta a{display:inline-block;padding:4px 0}
-section{margin-top:28px}
-h2{margin:0 0 12px;font-size:16px;font-weight:600;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px}
-h3{margin:0 0 10px;font-size:14px;font-weight:600;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px}
-h2 small,h3 small{font-size:12.5px;font-weight:400;color:var(--text3)}
+section{margin-top:40px}
+h2{margin:0 0 12px;font-size:22px;line-height:1.25;font-weight:700;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px}
+h3{margin:0 0 10px;font-size:17px;line-height:1.3;font-weight:600;display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px}
+h2 small,h3 small{font-size:14px;font-weight:400;color:var(--text2)}
+h2 small{flex-basis:100%;margin-top:2px}
 p{margin:0}
-.panel{background:var(--panel);border:1px solid var(--line);border-radius:12px}
-.pad{padding:16px 18px}
+.panel{background:var(--panel);border-radius:var(--r)}
+.pad{padding:18px 20px}
 .up{color:var(--up)}.down{color:var(--down)}.mid{color:var(--mid)}
-.muted,.note,.empty{color:var(--text3);font-size:12.5px}
+.muted,.note,.empty{color:var(--text3);font-size:13px}
 .note,.muted{margin-top:10px}
 .empty{padding:14px 0}
-.lead{color:var(--text2);font-size:13px;margin-bottom:12px;max-width:80em}
-.history{color:var(--text2);font-size:13px;margin-top:14px;max-width:80em}
-.warn{margin-top:16px;padding:10px 14px;border:1px solid rgba(232,179,57,.35);background:var(--mid-bg);border-radius:10px;color:#f1d58f}
-code{font-family:var(--mono);font-size:12.5px;background:var(--panel2);padding:1px 6px;border-radius:5px}
-.hero{display:grid;grid-template-columns:minmax(240px,300px) minmax(0,1fr);margin-top:20px;overflow:hidden}
-.mood{padding:18px 22px;display:flex;flex-direction:column;gap:2px}
-.mood.up{background:var(--up-bg)}.mood.down{background:var(--down-bg)}.mood.mid{background:var(--mid-bg)}
-.mood .k{color:var(--text2);font-size:13px}
-.mood strong{font-size:46px;font-weight:700;line-height:1.15;letter-spacing:.08em;margin:2px 0 6px}
+.lead{color:var(--text2);font-size:14px;margin-bottom:12px;max-width:56em}
+.history{color:var(--text2);font-size:14px;margin-top:14px;max-width:56em}
+.warn{margin-top:16px;padding:12px 16px;background:var(--mid-bg);border-radius:var(--r);color:#ffd48a}
+code{font-family:var(--mono);font-size:13px;background:var(--fill2);padding:1px 6px;border-radius:6px}
+.hero{display:grid;grid-template-columns:minmax(0,1fr);margin-top:24px;overflow:hidden}
+.mood{display:grid;grid-template-columns:auto minmax(0,1fr) auto;grid-template-areas:"k i a" "w d d";align-items:end;gap:2px 36px;padding:20px 22px 20px;border-bottom:1px solid var(--line)}
+.mood.up{background:linear-gradient(90deg,var(--up-bg),transparent 75%)}
+.mood.down{background:linear-gradient(90deg,var(--down-bg),transparent 75%)}
+.mood.mid{background:linear-gradient(90deg,var(--mid-bg),transparent 75%)}
+.mood .k{grid-area:k;color:var(--text2);font-size:15px;font-weight:500}
+.mood strong{grid-area:w;font-size:48px;font-weight:700;line-height:1.05;letter-spacing:.04em}
 .mood.up strong{color:var(--up)}.mood.down strong{color:var(--down)}.mood.mid strong{color:var(--mid)}
-.mood dl{margin:0;max-width:26em;display:grid;grid-template-columns:1fr auto;gap:4px 12px;font-size:12.5px}
-.mood dt{color:var(--text2)}.mood dd{margin:0;text-align:right;font-weight:600}
-.mood a{align-self:flex-start;font-size:12px;margin-top:4px;padding:4px 0}
-.kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;background:var(--line);border-left:1px solid var(--line)}
-.kpi{background:var(--panel);padding:14px 18px;min-width:0}
-.kpi .k{display:block;color:var(--text3);font-size:12.5px}
-.kpi b{display:block;font-size:24px;font-weight:600;line-height:1.3;margin-top:2px;white-space:nowrap}
-.kpi small{display:block;color:var(--text3);font-size:12px;margin-top:2px}
-.tbl{overflow-x:auto;background:var(--panel);border:1px solid var(--line);border-radius:12px}
-table{width:100%;border-collapse:collapse;font-size:13.5px}
-th,td{padding:8px 12px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--line)}
-thead th{color:var(--text3);font-weight:500;font-size:12.5px;background:var(--panel2)}
+.mood dl{grid-area:d;margin:0;display:grid;grid-auto-flow:column;grid-template-rows:auto auto;grid-auto-columns:max-content;gap:2px 36px}
+.mood dt{color:var(--text2);font-size:13px;align-self:end}
+.mood dt small{display:block;color:var(--text3);font-size:12px}
+.mood dd{margin:0;font-size:28px;font-weight:600;line-height:1.15}
+.mood a{grid-area:a;justify-self:end;align-self:start;font-size:14px;padding:4px 0}
+.mood .idx{grid-area:i;display:flex;flex-wrap:wrap;gap:0 14px;color:var(--text2);font-size:13px}
+.idx span{white-space:nowrap}
+.idx b{margin-left:4px;font-weight:600}
+.kpis{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;background:var(--line)}
+.kpi{background:var(--panel);padding:14px 18px 16px;min-width:0}
+.kpi .k{display:block;color:var(--text2);font-size:13px}
+.kpi b{display:block;font-size:26px;font-weight:600;line-height:1.25;margin-top:2px;white-space:nowrap}
+.kpi small{display:block;color:var(--text3);font-size:12.5px;margin-top:2px}
+.tbl{overflow-x:auto;background:var(--panel);border-radius:var(--r)}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{padding:10px 14px;text-align:right;white-space:nowrap;border-bottom:1px solid var(--line)}
+thead th{color:var(--text3);font-weight:500;font-size:12.5px;padding-top:12px;padding-bottom:8px}
 tbody tr:last-child>*{border-bottom:0}
 tbody+tbody tr:first-child>*{border-top:1px solid var(--line)}
-tbody tr:hover>td{background:rgba(255,255,255,.03)}
+tbody tr:hover>td{background:rgba(255,255,255,.035)}
 th.name,td.name,th.code,td.code,th.ind,td.ind{text-align:left}
 th.c,td.c{text-align:center}
 td.name{font-weight:600}
-td.code{font-family:var(--mono);font-size:12.5px;color:var(--text3)}
+td.code{font-family:var(--mono);font-size:13px;color:var(--text3)}
 td.ind{color:var(--text2)}
-th.tier{text-align:center;vertical-align:top;min-width:64px;background:var(--panel2);border-right:1px solid var(--line);color:var(--text2);font-weight:500}
-tbody th.tier b{display:block;font-size:22px;line-height:1.15;font-weight:700;color:var(--up)}
-tbody th.tier small{display:block;color:var(--text3);font-size:11.5px;font-weight:400}
-tbody th.tier.peak b{color:#fff;background:var(--up);border-radius:8px;padding:2px 8px;margin:0 auto 2px;width:max-content}
+th.tier{text-align:center;vertical-align:top;min-width:68px;border-right:1px solid var(--line);color:var(--text2);font-weight:500;padding-top:14px}
+tbody th.tier b{display:block;font-size:24px;line-height:1.1;font-weight:700;color:var(--up)}
+tbody th.tier small{display:block;color:var(--text3);font-size:12px;font-weight:400}
+tbody th.tier.peak b{color:#fff;background:var(--up);border-radius:999px;padding:2px 10px;margin:0 auto 4px;width:max-content}
 tr.first>*{border-top:1px solid var(--line2)}
 tbody tr.first:first-child>*{border-top:0}
-.more{margin-top:8px;background:var(--panel);border:1px solid var(--line);color:var(--text2);border-radius:8px;padding:6px 14px;font:inherit;font-size:13px;cursor:pointer}
-.more:hover{border-color:var(--line2);color:var(--text)}
-.pill{display:inline-block;white-space:nowrap;padding:1px 9px;border-radius:999px;font-size:12px;font-weight:600;background:var(--panel2);color:var(--text2)}
+.more{margin-top:10px;background:var(--fill);border:0;color:var(--accent);border-radius:999px;padding:8px 16px;font:inherit;font-size:14px;font-weight:500;cursor:pointer}
+.more:hover{background:rgba(118,118,128,.32)}
+.pill{display:inline-block;white-space:nowrap;padding:2px 10px;border-radius:999px;font-size:12.5px;font-weight:600;background:var(--fill2);color:var(--text2)}
 .pill.up{background:var(--up-bg);color:var(--up)}.pill.down{background:var(--down-bg);color:var(--down)}.pill.mid{background:var(--mid-bg);color:var(--mid)}
-.days{grid-column:1/-1;display:flex;align-items:center;gap:10px 18px;padding:10px 18px;border-top:1px solid var(--line)}
-.days .k{color:var(--text3);font-size:12.5px;white-space:nowrap}
-.days .k small{display:block;font-size:11.5px}
-.days ol{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;flex:1;margin:0;padding:0;list-style:none}
-.days li{display:flex;align-items:center;justify-content:space-between;gap:4px 8px;padding:6px 10px;border-radius:8px;background:var(--panel2);font-size:13px;min-width:0}
-.days li.now{box-shadow:inset 0 0 0 1px var(--line2)}
-.days .d{color:var(--text3);white-space:nowrap}
-.days .d small{margin-left:4px}
+.days{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:10px 18px;padding:12px 20px;border-top:1px solid var(--line)}
+.days .k{color:var(--text2);font-size:13px;white-space:nowrap}
+.days .k small{display:inline;margin-left:6px;font-size:12px;color:var(--text3)}
+.days ol{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;flex-basis:100%;order:1;margin:0;padding:0;list-style:none}
+.days li{display:flex;flex-direction:column;align-items:center;justify-content:space-between;gap:4px 8px;padding:7px 12px;border-radius:var(--r2);background:var(--fill2);font-size:14px;min-width:0}
+.days li.now{background:var(--fill);box-shadow:inset 0 0 0 1px var(--line2)}
+.days .d{color:var(--text2);white-space:nowrap}
+.days .d small{margin-left:4px;color:var(--text3)}
 .days .n{font-weight:600;white-space:nowrap}
-.days a{font-size:12.5px;white-space:nowrap;padding:4px 2px}
-.trend th,.trend td{text-align:center;padding:7px 12px}
-.trend tbody th{text-align:left;color:var(--text3);font-weight:400;font-size:12.5px;width:92px}
-.trend thead th small{display:block;font-size:11.5px;color:var(--text3);font-weight:400}
-.trend thead th:last-child,.trend td:last-child{background:rgba(255,255,255,.035)}
-.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:20px 28px}
+.days a{margin-left:auto;font-size:14px;white-space:nowrap;padding:4px 2px}
+.trend th,.trend td{text-align:center;padding:9px 12px}
+.trend tbody th{text-align:left;color:var(--text2);font-weight:400;font-size:13px;width:96px}
+.trend thead th small{display:block;font-size:12px;color:var(--text3);font-weight:400}
+.trend thead th:last-child,.trend td:last-child{background:rgba(255,255,255,.04)}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:20px 32px}
 .hot{list-style:none;margin:0;padding:0;display:grid;gap:8px}
-.hot li{display:grid;grid-template-columns:auto auto 1fr;gap:4px 10px;align-items:baseline;padding:9px 12px;background:var(--panel2);border-radius:8px}
+.hot li{display:grid;grid-template-columns:auto auto 1fr;gap:4px 10px;align-items:baseline;padding:10px 14px;background:var(--fill2);border-radius:var(--r2)}
 .hot .n{color:var(--up);font-weight:600}
-.hot .names{color:var(--text2);font-size:13px}
+.hot .names{color:var(--text2);font-size:14px}
+.t5{margin-top:16px}
+.t5 ol{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.t5 li{display:grid;grid-template-columns:minmax(9em,15em) auto minmax(0,1fr);grid-template-areas:"t s w" "m s w";align-items:center;gap:2px 20px;padding:10px 14px;background:var(--fill2);border-radius:var(--r2)}
+.t5 .t{grid-area:t;font-weight:600}
+.t5 .t .n{margin-left:8px;color:var(--up);white-space:nowrap}
+.t5 .meta{grid-area:m;align-self:start;color:var(--text3);font-size:12.5px}
+.t5 .spark{grid-area:s}
+.t5 .names{grid-area:w;color:var(--text2);font-size:14px}
+.t5 .names small{margin-left:2px;color:var(--up);font-size:12.5px}
 .flows{display:grid;grid-template-columns:1fr 1fr;gap:20px}
-.flow{list-style:none;margin:0;padding:0;display:grid;gap:7px}
-.flow li{display:grid;grid-template-columns:5.5em minmax(0,1fr) 4.8em;gap:10px;align-items:center;font-size:13px}
+.flow{list-style:none;margin:0;padding:0;display:grid;gap:9px}
+.flow li{display:grid;grid-template-columns:6em minmax(0,1fr) 4.8em;gap:10px;align-items:center;font-size:14px}
 .flow li>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text2)}
 .flow li>:last-child{text-align:right;font-weight:600}
-.bar{height:8px;background:var(--panel2);border-radius:4px;overflow:hidden}
-.bar i{display:block;height:100%;border-radius:4px;background:var(--text3)}
+.bar{height:6px;background:var(--fill2);border-radius:3px;overflow:hidden}
+.bar i{display:block;height:100%;border-radius:3px;background:var(--text3)}
 .bar i.up{background:var(--up)}.bar i.down{background:var(--down)}
-.jump{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px}
-.jump a{padding:6px 14px;border:1px solid var(--line);border-radius:999px;background:var(--panel);color:var(--text2)}
-.jump a:hover{border-color:var(--line2);color:var(--text);text-decoration:none}
-.jump b{color:var(--text);margin-left:6px}
 .list+.list{margin-top:24px}
 .rules>p:first-child{color:var(--text2)}
-.rules .grp{margin-top:14px}
 .rules ul,.hints ul{margin:0;padding:0;list-style:none;display:grid;gap:8px}
-.rules li{padding:10px 14px;background:var(--panel2);border-radius:8px}
+.rules li{padding:12px 16px;background:var(--fill2);border-radius:var(--r2)}
 .rules li b{display:block;font-weight:600}
-.stats{display:flex;flex-wrap:wrap;gap:2px 18px;margin-top:4px;color:var(--text2);font-size:12.5px}
-.stats span span{font-weight:600}
-.auction .tbl{border-color:rgba(232,179,57,.45)}
+th.why,td.why{text-align:left;white-space:normal;min-width:9em;max-width:15em}
+td.why{color:var(--text2);font-size:13px;line-height:1.45}
+td.why span{white-space:nowrap}
+.tag{display:inline-block;padding:2px 8px;border-radius:6px;background:var(--fill);color:var(--text);font-size:12.5px;white-space:nowrap}
+td.trig small{color:var(--text3);font-size:12.5px}
+.auction .tbl{box-shadow:inset 0 0 0 1px rgba(255,159,10,.45)}
 .auction h2::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--mid);align-self:center}
 .hints{margin-top:14px}
-.hints li{color:var(--text2);font-size:13px}
+.hints li{color:var(--text2);font-size:14px}
 .hints li b{color:var(--text)}
-footer{margin-top:40px;padding-top:16px;border-top:1px solid var(--line);color:var(--text3);font-size:12.5px}
-footer h2{font-size:14px;color:var(--text2)}
-footer ul{margin:0;padding-left:18px;display:grid;gap:4px}
-.site{position:sticky;top:0;z-index:5;background:rgba(11,13,17,.92);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
-.site-in{max-width:1280px;margin:0 auto;padding:0 28px;display:flex;gap:4px;overflow-x:auto;scrollbar-width:none}
-.site a{flex:none;padding:11px 14px 10px;color:var(--text2);font-size:14px;border-bottom:2px solid transparent}
-.site a:hover{color:var(--text);text-decoration:none}
-.site a[aria-current=page]{color:var(--text);font-weight:600;border-bottom-color:var(--accent)}
-.embed .site,.embed .local{display:none}
+footer{margin-top:48px;padding-top:18px;border-top:1px solid var(--line);color:var(--text3);font-size:13px}
+footer h2{font-size:15px;color:var(--text2)}
+footer ul{margin:0;padding-left:18px;display:grid;gap:6px}
+.site{position:sticky;top:0;z-index:5;background:rgba(22,22,23,.78);-webkit-backdrop-filter:saturate(180%) blur(20px);backdrop-filter:saturate(180%) blur(20px);border-bottom:1px solid var(--line)}
+.site-in{position:relative;max-width:1200px;height:var(--nav);margin:0 auto;padding:0 32px;display:flex;align-items:center;gap:14px}
+.brand{flex:none;margin:0;font-size:15px;font-weight:600;white-space:nowrap}
+.side-h{display:none}
+.views{display:flex;min-width:0;overflow-x:auto;scrollbar-width:none;background:var(--fill);border-radius:9px;padding:2px;gap:2px}
+.views a{flex:none;display:flex;align-items:center;padding:5px 14px;border-radius:7px;color:var(--text);font-size:13.5px;font-weight:500}
+.views a:hover{text-decoration:none;background:rgba(255,255,255,.06)}
+.views a[aria-current=page]{background:var(--sel);font-weight:600;box-shadow:0 1px 3px rgba(0,0,0,.35)}
+.toc-btn{flex:none;margin-left:auto;font:inherit;font-size:14px;color:var(--accent);background:none;border:0;border-radius:8px;padding:8px 4px;cursor:pointer}
+.toc-btn::after{content:"";display:inline-block;width:6px;height:6px;margin-left:8px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-3px) rotate(45deg)}
+.open .toc-btn::after{transform:translateY(1px) rotate(225deg)}
+.side-toc{display:none;position:absolute;top:calc(100% + 8px);right:16px;width:min(300px,calc(100vw - 24px));max-height:calc(100dvh - 72px);overflow-y:auto;padding:6px;background:rgba(44,44,46,.94);-webkit-backdrop-filter:blur(20px);backdrop-filter:blur(20px);border-radius:14px;box-shadow:0 16px 48px rgba(0,0,0,.55)}
+.open .side-toc{display:block}
+.side-toc a{display:block;padding:9px 12px;border-radius:9px;color:var(--text);font-size:15px;line-height:1.35}
+.side-toc a:hover{background:var(--fill2);text-decoration:none}
+.side-toc a[aria-current=location]{background:var(--fill);font-weight:600}
+main [id]{scroll-margin-top:64px}
+@media (min-width:1240px){
+body{padding-left:var(--side)}
+.site{position:fixed;top:0;bottom:0;left:0;width:var(--side);overflow-y:auto;scrollbar-width:thin;background:#111113;border:0;border-right:1px solid var(--line);-webkit-backdrop-filter:none;backdrop-filter:none}
+.site-in{display:block;height:auto;max-width:none;padding:24px 12px 28px}
+.brand{margin:0 10px 20px;font-size:15px}
+.side-h{display:block;margin:0 10px 6px;color:var(--text3);font-size:12px;font-weight:600}
+.views{display:grid;gap:2px;overflow:visible;background:none;padding:0;border-radius:0}
+.views a{padding:7px 10px;border-radius:8px;font-size:14px;color:var(--text2)}
+.views a[aria-current=page]{background:var(--fill);color:var(--text);box-shadow:none}
+.toc-btn{display:none}
+.side-toc{display:block;position:static;width:auto;max-height:none;overflow:visible;margin-top:24px;padding:0;background:none;border-radius:0;box-shadow:none;-webkit-backdrop-filter:none;backdrop-filter:none}
+.side-toc a{padding:6px 10px;border-radius:8px;color:var(--text3);font-size:13.5px}
+.side-toc a[aria-current=location]{background:var(--fill2);color:var(--text);font-weight:600}
+main [id]{scroll-margin-top:24px}}
+.embed .local{display:none}
 .gray{color:var(--text2)}
-.lt{display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;margin-bottom:14px}
-.tabs{display:flex;flex-wrap:wrap;gap:6px}
-.tabs button,.filters select,.filters input{font:inherit;font-size:13px;color:var(--text2);background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:6px 14px}
-.tabs button{cursor:pointer}
-.tabs button b{color:var(--text);margin-left:6px;font-weight:600}
-.tabs button[aria-selected=true]{background:var(--panel2);border-color:var(--accent);color:var(--text)}
+.lt{display:flex;flex-wrap:wrap;align-items:center;gap:12px 16px;margin-bottom:16px}
+.tabs{display:inline-flex;gap:2px;padding:2px;background:var(--fill);border-radius:10px;max-width:100%;overflow-x:auto;scrollbar-width:none}
+.tabs button{flex:none;font:inherit;font-size:14px;font-weight:500;color:var(--text);background:none;border:0;border-radius:8px;padding:6px 14px;cursor:pointer}
+.tabs button b{color:var(--text2);margin-left:6px;font-weight:500}
+.tabs button[aria-selected=true]{background:var(--sel);box-shadow:0 1px 3px rgba(0,0,0,.35)}
+.tabs button[aria-selected=true] b{color:var(--text)}
 .filters{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
-.filters select{padding-right:10px;max-width:14em}
-.filters input{width:11em;border-radius:8px}
+.filters select,.filters input{font:inherit;font-size:14px;color:var(--text);background:var(--fill);border:0;border-radius:10px;padding:8px 12px}
+.filters select{max-width:14em}
+.filters input{width:12em}
 .filters input::placeholder{color:var(--text3)}
 .filters .more{margin:0}
-.cnt{color:var(--text3);font-size:12.5px;flex-basis:100%}
+.cnt{color:var(--text3);font-size:13px;flex-basis:100%}
 .cnt:empty{display:none}
 table.sortable thead th{padding:0}
-table.sortable thead button{all:unset;box-sizing:border-box;display:block;width:100%;padding:8px 12px;cursor:pointer;text-align:inherit}
-table.sortable thead button:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+table.sortable thead button{all:unset;box-sizing:border-box;display:block;width:100%;padding:12px 14px 8px;cursor:pointer;text-align:inherit}
+table.sortable thead button:focus-visible{outline:3px solid rgba(10,132,255,.7);outline-offset:-3px}
 table.sortable th[aria-sort=descending] button::after{content:" ↓";color:var(--accent)}
 table.sortable th[aria-sort=ascending] button::after{content:" ↑";color:var(--accent)}
 tr.pick{cursor:pointer}
-tr.pick:hover>td,tr.pick:hover>th:not(.tier){background:rgba(122,167,255,.07)}
+tr.pick:hover>td,tr.pick:hover>th:not(.tier){background:rgba(10,132,255,.08)}
 .fate table{min-width:640px}
 .fate tbody th.name{text-align:left;font-weight:600;color:var(--text)}
-.fate tbody th small,.fate td small,.ind5 th small{display:block;color:var(--text3);font-size:11.5px;font-weight:400}
-.fate td.ind{width:28%;min-width:140px}
-.stack{display:flex;height:10px;border-radius:5px;overflow:hidden;background:var(--panel2)}
+.fate tbody th small,.fate td small,.ind5 th small{display:block;color:var(--text3);font-size:12px;font-weight:400}
+.fate td.ind{width:28%;min-width:150px}
+.stack{display:flex;height:8px;border-radius:4px;overflow:hidden;background:var(--fill2)}
 .stack i{display:block;height:100%}
 .stack i.up{background:var(--up)}.stack i.mid{background:var(--mid)}.stack i.down{background:var(--down)}
-.stack i.gray{background:#4a5260}.stack i.na{background:#2a3039}
+.stack i.gray{background:#636366}.stack i.na{background:#3a3a3c}
 .pill.gray{color:var(--text2)}.pill.na{color:var(--text3)}
-.fate-det{margin-top:10px}
-.fate-det summary{cursor:pointer;color:var(--accent);font-size:13px;padding:4px 0;width:max-content}
-.fgrp{margin-top:12px}
-.fgrp h4{margin:0 0 6px;font-size:13px;font-weight:600;color:var(--text2)}
+.fate-det{margin-top:12px}
+.fate-det summary{cursor:pointer;color:var(--accent);font-size:14px;padding:6px 0;width:max-content}
+.fgrp{margin-top:14px}
+.fgrp h4{margin:0 0 8px;font-size:14px;font-weight:600;color:var(--text2)}
 .fgrp p{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:0 0 8px}
 .fgrp .pill{min-width:5.5em;text-align:center}
-.chip{font:inherit;font-size:12.5px;color:var(--text);background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:3px 9px;cursor:pointer;display:inline-flex;gap:6px;align-items:baseline}
-.chip:hover{border-color:var(--line2)}
+.chip{font:inherit;font-size:13.5px;color:var(--text);background:var(--fill2);border:0;border-radius:8px;padding:5px 10px;cursor:pointer;display:inline-flex;gap:6px;align-items:baseline}
+.chip:hover{background:var(--fill)}
 .chip small{color:var(--text3)}
-.ind5{margin-top:20px}
+.ind5{margin-top:24px}
+.ind5>summary{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;padding:4px 0;font-size:17px;line-height:1.3;font-weight:600;cursor:pointer;list-style:none}
+.ind5>summary::-webkit-details-marker{display:none}
+.ind5>summary::before{content:"";align-self:center;width:7px;height:7px;margin:0 2px;border-right:2px solid var(--accent);border-bottom:2px solid var(--accent);transform:rotate(-45deg)}
+.ind5[open]>summary{margin-bottom:10px}
+.ind5[open]>summary::before{transform:rotate(45deg)}
+.ind5>summary small{font-size:14px;font-weight:400;color:var(--text2)}
 .ind5 td.ind{min-width:170px}
 .spark{display:inline-flex;align-items:flex-end;gap:4px;height:38px;vertical-align:middle}
-.spark i{position:relative;display:block;width:22px;background:#5a3640;border-radius:3px 3px 0 0}
+.spark i{position:relative;display:block;width:22px;background:rgba(255,69,58,.32);border-radius:4px 4px 1px 1px}
 .spark i.now{background:var(--up)}
+.spark i.none{height:2px;background:var(--fill)}
+.spark i.miss{height:22px;background:none;outline:1px dashed var(--text3);outline-offset:-1px}
 .spark em{position:absolute;bottom:100%;left:0;right:0;text-align:center;font-style:normal;font-size:11px;color:var(--text3);line-height:1.2}
 .spark i.now em{color:var(--text);font-weight:600}
-dialog.card{padding:0;border:1px solid var(--line2);border-radius:14px;background:var(--panel);color:var(--text);width:min(720px,calc(100vw - 24px));max-height:calc(100dvh - 24px)}
-dialog.card::backdrop{background:rgba(0,0,0,.6)}
-.card-in{padding:16px 18px 14px}
+dialog.card{padding:0;border:0;border-radius:16px;background:#1c1c1e;color:var(--text);width:min(760px,calc(100vw - 32px));max-height:calc(100dvh - 32px);box-shadow:0 0 0 1px rgba(255,255,255,.08),0 24px 80px rgba(0,0,0,.7)}
+dialog.card::backdrop{background:rgba(0,0,0,.55);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}
+.card-in{padding:18px 20px 16px}
 .card-top{display:flex;justify-content:space-between;gap:12px;align-items:flex-start}
-.card-top h2{margin:0;font-size:18px}
-.card-top h2 small{font-size:12.5px;color:var(--text3);font-weight:400;font-family:var(--mono)}
-.card-tags{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
-.x{font:inherit;font-size:22px;line-height:1;background:none;border:0;color:var(--text2);cursor:pointer;padding:2px 6px;border-radius:6px}
-.x:hover{color:var(--text);background:var(--panel2)}
-.card-chart{margin-top:10px}
+.card-top h2{margin:0;font-size:22px}
+.card-top h2 small{flex-basis:auto;margin:0;font-size:13px;color:var(--text3);font-weight:400;font-family:var(--mono)}
+.card-tags{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.x{font:inherit;font-size:17px;line-height:1;width:30px;height:30px;display:grid;place-items:center;flex:none;background:var(--fill);border:0;color:var(--text2);cursor:pointer;border-radius:50%}
+.x:hover{color:var(--text);background:rgba(118,118,128,.36)}
+.card-chart{margin-top:12px}
 .card-chart svg{display:block;width:100%;height:auto;touch-action:pan-y}
 .card-chart line.up,.card-chart rect.up{stroke:var(--up);fill:var(--up)}
 .card-chart line.down,.card-chart rect.down{stroke:var(--down);fill:var(--down)}
 .card-chart line.flat,.card-chart rect.flat{stroke:var(--text3);fill:var(--text3)}
-.card-chart rect.hollow{fill:var(--panel)}
+.card-chart rect.hollow{fill:#1c1c1e}
 .card-chart rect.vol{opacity:.5;stroke:none}
 .card-chart rect.vol.hollow{fill:var(--up)}
 .card-chart polyline{fill:none;stroke-width:1.3}
-.l5{stroke:#e8eaef;background:#e8eaef}.l10{stroke:#e8b339;background:#e8b339}.l20{stroke:#7aa7ff;background:#7aa7ff}
-.card-chart circle.zt{fill:var(--up);stroke:var(--panel);stroke-width:1}
+.l5{stroke:#f5f5f7;background:#f5f5f7}.l10{stroke:#ffd60a;background:#ffd60a}.l20{stroke:#64d2ff;background:#64d2ff}
+.card-chart circle.zt{fill:var(--up);stroke:#1c1c1e;stroke-width:1}
 .card-chart .ax{fill:var(--text3);font-size:11px}
 .card-chart .ax.d{text-anchor:middle}
-.card-chart .grid{stroke:var(--line)}
+.card-chart .grid{stroke:rgba(84,84,88,.45)}
 .card-chart .cross{stroke:var(--text3);stroke-dasharray:3 3}
-.card-tip{min-height:1.6em;margin-top:4px;color:var(--text2);font-size:12.5px}
-.legend{color:var(--text3);font-size:12px;margin-top:2px}
+.card-tip{min-height:1.6em;margin-top:6px;color:var(--text2);font-size:13px}
+.legend{color:var(--text3);font-size:12.5px;margin-top:2px}
 .legend i{display:inline-block;width:12px;height:3px;border-radius:2px;vertical-align:middle;margin:0 4px 0 10px}
 .legend i:first-child{margin-left:0}
 .legend i.up{background:var(--up);height:8px}.legend i.down{background:var(--down);height:8px}.legend i.m{background:var(--mid);height:6px}
-.chips{list-style:none;margin:10px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:6px}
-.chips li{background:var(--panel2);border-radius:999px;padding:2px 10px;font-size:12.5px;color:var(--text2)}
+.chips{list-style:none;margin:12px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:6px}
+.chips li{background:var(--fill2);border-radius:999px;padding:3px 10px;font-size:13px;color:var(--text2)}
 .chips li.up{color:var(--up)}.chips li.down{color:var(--down)}
-.facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px;margin:12px 0 0}
-.facts div{background:var(--panel2);border-radius:8px;padding:6px 10px}
-.facts dt{color:var(--text3);font-size:11.5px}
-.facts dd{margin:0;font-weight:600;font-size:13.5px}
-.card-nav{display:flex;justify-content:space-between;align-items:center;margin-top:12px;color:var(--text3);font-size:12.5px}
+.facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(128px,1fr));gap:8px;margin:14px 0 0}
+.facts div{background:var(--fill2);border-radius:10px;padding:8px 12px}
+.facts dt{color:var(--text3);font-size:12px}
+.facts dd{margin:0;font-weight:600;font-size:14.5px}
+.card-nav{display:flex;justify-content:space-between;align-items:center;margin-top:14px;color:var(--text3);font-size:13px}
 .card-nav .more{margin:0}
-.st{display:inline-block;padding:1px 9px;border-radius:999px;font-size:12px;font-weight:600;background:var(--panel2)}
-.st.ok{color:var(--accent);background:rgba(122,167,255,.12)}.st.skip{color:var(--text2)}
-.st.err{color:#ffb454;background:rgba(255,180,84,.12)}.st.none{color:var(--text3);font-weight:400}
-.status-t td.name small{display:block;color:var(--text3);font-size:11.5px;font-weight:400}
-.status-t td.msg{white-space:normal;min-width:16em;font-size:12.5px}
+.st{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12.5px;font-weight:600;background:var(--fill2)}
+.st.ok{color:var(--down);background:var(--down-bg)}.st.skip{color:var(--text2)}
+.st.err{color:var(--mid);background:var(--mid-bg)}.st.none{color:var(--text3);font-weight:400}
+.status-t td.name small{display:block;color:var(--text3);font-size:12px;font-weight:400}
+.status-t td.msg{white-space:normal;min-width:16em;font-size:13px}
 .hchart{overflow-x:auto}
 .hchart svg{display:block;width:100%;height:auto}
 .hchart line{stroke:var(--line2)}
@@ -1210,25 +1685,98 @@ dialog.card::backdrop{background:rgba(0,0,0,.6)}
 .hchart rect.m{fill:var(--text3)}.hchart rect.m.up{fill:var(--up)}.hchart rect.m.down{fill:var(--down)}.hchart rect.m.mid{fill:var(--mid)}
 .hchart text{fill:var(--text3);font-size:8px;text-anchor:middle}
 .hist{margin-top:14px}
+.warn+.warn{margin-top:8px}
+.warn.plist{list-style:none;font-size:14px}.plist li+li{margin-top:4px}
+.verdict{padding:16px 20px;border-bottom:1px solid var(--line);color:var(--text);font-size:15px;font-weight:500}
+.kpi b small.of{display:inline;font-size:15px;font-weight:500;color:var(--text3);margin:0}
+.pplot{position:relative;height:260px}
+.pplot svg{display:block;width:100%;height:100%;overflow:visible}
+.pplot svg *{vector-effect:non-scaling-stroke}
+.pchart .base{stroke:var(--line2);stroke-dasharray:4 4}
+.pplot .ya{position:absolute;left:0;transform:translateY(-50%);padding:0 6px;border-radius:6px;background:rgba(28,28,30,.85);color:var(--text3);font-size:12px}
+.pplot .ya.t{transform:none}.pplot .ya.b{transform:translateY(-100%)}
+.pchart .xa{display:flex;justify-content:space-between;color:var(--text3);font-size:12px;margin:6px 0 4px}
+.pchart .xa.one{justify-content:center}
+.pchart polyline{fill:none;stroke-width:2;stroke-linejoin:round}
+.pchart .band{fill:rgba(142,142,147,.2)}
+.pchart polyline.agent{stroke:var(--accent);stroke-width:2.5}
+.pchart polyline.mirror{stroke:#bf5af2;stroke-dasharray:6 4}
+.pchart polyline.p50{stroke:var(--text3);stroke-dasharray:2 3}
+.pchart polyline.hs300{stroke:#ffd60a;stroke-width:1.5}
+.legend i.agent{background:var(--accent)}.legend i.mirror{background:#bf5af2}.legend i.p50{background:var(--text3)}
+.legend i.band{background:rgba(142,142,147,.35);height:8px}.legend i.hs300{background:#ffd60a}
+.ptrades td.name small,.ptrades td.sell small,.ptrades td.ind small{display:block;color:var(--text3);font-size:12px;font-weight:400}
+.ptrades td.why{text-align:left;white-space:normal;min-width:14em;max-width:26em;color:var(--text2);font-size:13px}
+.ptrades td.why small{display:block;color:var(--mid);margin-top:2px}
+.ptrades th.why{text-align:left}
+.prules{margin:0;padding:14px 20px 14px 36px;background:var(--panel);border-radius:var(--r);color:var(--text2);font-size:14px;line-height:1.6}
+.prules li+li{margin-top:6px}
 .hist td.name small{margin-left:4px;color:var(--text3)}
-.toc{margin-top:16px}
 .doc{max-width:100%}
-.doc h2{margin-top:30px;scroll-margin-top:56px}
-.doc h3{margin-top:18px}
-.doc>p,.doc>ul{color:var(--text2);font-size:13.5px;max-width:80em;margin:10px 0}
+.doc h2{margin-top:32px}
+.doc h3{margin-top:20px}
+.doc>p,.doc>ul{color:var(--text2);font-size:15px;max-width:44em;margin:10px 0;line-height:1.6}
 .doc ul{padding-left:20px}
 .doc li+li{margin-top:4px}
 .doc .tbl{margin:12px 0}
 .doc td.name,.doc th.name{white-space:normal;min-width:7em;max-width:22em}
-section{scroll-margin-top:52px}
-@media (max-width:1240px){.days{flex-wrap:wrap}.days .k small{display:inline;margin-left:6px}.days a{margin-left:auto}
-.days ol{flex-basis:100%;order:1}.days li{flex-direction:column}}
-@media (max-width:1000px){.hero{grid-template-columns:1fr}.kpis{border-left:0;border-top:1px solid var(--line)}.two{grid-template-columns:1fr}}
-@media (max-width:640px){.site-in{padding:0 6px}.site a{padding:10px 10px 9px}.filters{width:100%}.filters label{flex:1 1 40%}
-.filters select,.filters input{width:100%;max-width:none}.card-in{padding:14px 12px 12px}.card-chart .ax{font-size:17px}
-.wrap{padding:16px 12px 48px}h1{font-size:19px}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
-.kpi{padding:12px 14px}.kpi b{font-size:21px}.mood strong{font-size:40px}.flows{grid-template-columns:1fr}
-.days{padding:12px 10px}.days ol{gap:4px}.days li{padding:6px 2px;font-size:12.5px}.days .d small{display:none}
-.trend th,.trend td{padding:6px 3px;font-size:12.5px}.trend tbody th{white-space:normal;word-break:keep-all;width:4em;padding-left:10px}
-th,td{padding:7px 9px}td.name,th.name{position:sticky;left:0;z-index:1;background:var(--panel)}thead th.name{background:var(--panel2)}}
+@media (max-width:759px){.brand{display:none}}
+@media (max-width:1000px){.two{grid-template-columns:1fr}}
+@media (max-width:640px){
+body{font-size:16px}
+.site-in{padding:0 12px;gap:8px;--nav:50px}
+.views a{padding:5px 10px;font-size:13px}
+.side-toc{right:8px}
+.wrap{padding:20px 16px 56px}
+.pplot{height:200px}
+h1{font-size:28px}
+.top p{font-size:14px}
+section{margin-top:32px}
+h2{font-size:20px}
+.mood{grid-template-columns:auto minmax(0,1fr);grid-template-areas:"k a" "i i" "w w" "d d";padding:16px 16px 16px;gap:2px 12px}
+.mood .idx{margin-top:2px}
+.mood strong{font-size:44px;margin:2px 0 10px}
+.mood dl{grid-auto-flow:row;grid-template-rows:none;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:10px 16px}
+.mood dt{align-self:baseline;font-size:14px}
+.mood dd{font-size:24px;text-align:right}
+.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+.kpi{padding:12px 16px}
+.kpi b{font-size:22px}
+.flows{grid-template-columns:1fr}
+.t5 li{grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"t s" "m m" "w w";gap:4px 12px;padding:10px 12px}
+.days{padding:12px 12px}.days ol{gap:4px}.days li{padding:6px 2px;font-size:13px}.days .d small{display:none}
+.trend th,.trend td{padding:7px 4px;font-size:13px}.trend tbody th{white-space:normal;word-break:keep-all;width:4em;padding-left:12px}
+th,td{padding:9px 10px}
+td.name,th.name{position:sticky;left:0;z-index:1;background:var(--panel)}
+.filters{width:100%}.filters label{flex:1 1 40%}
+.filters select,.filters input{width:100%;max-width:none;font-size:16px}
+.card-in{padding:12px 16px 14px}.card-chart .ax{font-size:17px}
+dialog.card{width:100%;max-width:none;margin:auto 0 0;border-radius:16px 16px 0 0;max-height:92dvh}
+.card-in::before{content:"";display:block;width:36px;height:5px;border-radius:3px;background:rgba(235,235,245,.3);margin:0 auto 10px}
+.list .tbl-rows{overflow:visible;background:none;border-radius:0}
+.list table.sortable{display:block}
+.list table.sortable thead{display:block}
+.list table.sortable thead tr{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;margin:0 -16px;padding:0 16px 10px}
+.list table.sortable thead th{display:block;flex:none;border:0;padding:0;position:static;background:none}
+.list table.sortable thead button{width:auto;padding:6px 12px;border-radius:999px;background:var(--fill2);color:var(--text2);font-size:13px}
+.list table.sortable th[aria-sort=descending] button,.list table.sortable th[aria-sort=ascending] button{background:var(--accent-bg);color:var(--accent)}
+.list table.sortable tbody{display:block;background:var(--panel);border-radius:var(--r);overflow:hidden}
+.list table.sortable tbody tr{display:grid;grid-template-columns:auto auto auto minmax(0,1fr) auto;grid-template-areas:"n n n n m1" "c l i . m2";align-items:baseline;row-gap:1px;padding:11px 16px;border-bottom:1px solid var(--line)}
+.list table.sortable tbody tr:last-child{border-bottom:0}
+.list table.sortable tbody tr:active{background:var(--fill2)}
+.list table.sortable td{display:none;padding:0;border:0;background:none!important;position:static;white-space:nowrap}
+.list table.sortable td[data-k=name]{display:block;grid-area:n;font-size:17px;font-weight:600;overflow:hidden;text-overflow:ellipsis}
+.list table.sortable td[data-k=code]{display:block;grid-area:c;font-size:13px}
+.list table.sortable td[data-k=lists]{display:block;grid-area:l;font-size:13px;color:var(--text2)}
+.list table.sortable td[data-k=industry]{display:block;grid-area:i;font-size:13px;color:var(--text3);overflow:hidden;text-overflow:ellipsis;max-width:7.5em}
+.list table.sortable td[data-k=lists]::before,.list table.sortable td[data-k=industry]::before{content:"·";margin:0 6px;color:var(--text3)}
+.list table.sortable td[data-m="1"]{display:block;grid-area:m1;justify-self:end;font-size:17px;font-weight:600;text-align:right;padding-left:12px}
+.list table.sortable td[data-m="2"]{display:block;grid-area:m2;justify-self:end;font-size:13px;text-align:right;padding-left:12px}
+.list table.sortable td[data-m="2"]:not(.up):not(.down){color:var(--text2)}
+.list table.sortable td[data-m][data-l]::before{content:attr(data-l) " ";font-size:12px;font-weight:400;color:var(--text3)}
+.list table.sortable td[data-k=boards]::after{content:" 板"}
+.list table.sortable td[data-m] small{font-size:12px;color:var(--text3)}
+.tabs button{padding:6px 9px}
+.tabs button b{margin-left:4px}
+}
 """

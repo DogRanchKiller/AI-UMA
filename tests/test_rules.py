@@ -91,14 +91,14 @@ def test_run_end_to_end_and_judge():
     f = patterns.signals(patterns.features(pd.concat(frames, ignore_index=True)))
     res = rules.run(f, log=lambda *_: None)
     assert set(res['entry']) == set(rules.ENTRIES) and set(res['exit']) == set(rules.EXITS)
-    assert not res['stable'].any()                                  # 天数太少，都不算站得住
+    assert not res['stable'].any()                                  # 天数太少，都不算待验证
     assert set(res[res['kind'] == 'gap']['entry']) == {'open', 'board', 'dip'}
     hit = res[res['entry'] == 'hit']
     assert set(hit['setup']) == {*rules.HIT_SETUPS, 'all'} and not hit['sure'].any()
     assert set(res[res['kind'] == 'sealed']['cond']) <= {'封住', '炸板'}
     assert not res[res['setup'].isin(rules.HIT_SETUPS)]['entry'].ne('hit').any()
     text = rules.render(res, ('2026-01-01', '2026-03-01'), pd.Timestamp('2026-03-02'))
-    assert '没有站得住的做法' in text and '主力净流出' in text and '封住和炸板分开看' in text
+    assert '没有待验证的做法' in text and '主力净流出' in text and '封住和炸板分开看' in text
     ledger = checkup.run(f)
     text2 = checkup.render(ledger, pd.Timestamp('2026-03-02'))
     for report in (text, text2):
@@ -140,7 +140,7 @@ def test_expired_close_orders_wait_beyond_forward_window(exit):
     f.loc[1:59, 'zt'] = True
     M = rules.forward(f, [0])
     ret, hold = rules.sell(M, 0, np.array([11.]), exit, -0.07)
-    assert hold[0] == 62 and ret[0] == pytest.approx(-0.092909090909)
+    assert hold[0] == 62 and ret[0] == pytest.approx(10 / 11 - 1 - COST)
     M = rules.forward(rules.prepare(patterns.features(prices.iloc[:61])), [0])
     M['zt'][0, 1:60] = True
     ret, hold = rules.sell(M, 0, np.array([11.]), exit, -0.07)
@@ -150,10 +150,10 @@ def test_expired_close_orders_wait_beyond_forward_window(exit):
 def test_weak_close_at_limit_overridden_only_by_intraday_stop():
     tail = [(11, 12.1, 11, 12.1), (11.8, 12, 10.89, 10.89), (10.4, 11, 10.4, 10.9)]
     _, ret, hold = _trade(tail, stop=-0.10)
-    assert ret == pytest.approx(-0.056545454545) and hold == 2
+    assert ret == pytest.approx(10.4 / 11 - 1 - COST) and hold == 2
     tail[1] = (11.8, 12, 10.2, 10.89)
     _, ret, hold = _trade(tail)
-    assert ret == pytest.approx(-0.072) and hold == 1
+    assert ret == pytest.approx(-0.07 - COST) and hold == 1
 
 
 def test_market_yesterday_and_display_rounding_in_mood():
@@ -176,14 +176,15 @@ def test_aggregate_compares_only_same_dates():
     assert r['early'] == -.24 and r['paired_early_days'] == 1
 
 
-def test_judge_uses_raw_values_and_excludes_only_tail_queues():
-    r = dict(setup='pullback', entry='close', exit='weak', stop=-0.07, kind='mood', cond='偏强', early=.010011,
+def test_judge_uses_raw_values_and_excludes_close_confirmed_setups():
+    r = dict(setup='pullback', entry='dip', exit='weak', stop=-0.07, kind='mood', cond='偏强', early=.010011,
              late=.011, paired_early=.010011, paired_late=.011, base_early=.010010, base_late=.01, base_mean=.01,
              paired_early_days=40, paired_late_days=40, mean=.01, t=2, trade_mean=.01, early_trim=.000001,
              late_trim=.01, win=.5, hold=1, trig=1, n=80, days=80, early_days=40, late_days=40, signals=80)
-    res = rules._judge(pd.DataFrame([r, dict(r, t=1.996), *[dict(r, setup=s) for s in rules.LIMIT_SETUPS],
-                                     dict(r, paired_late_days=0, base_late=np.nan)]))
-    assert res.stable.tolist() == [True, False, False, False, False, False]
+    res = rules._judge(pd.DataFrame([r, dict(r, t=1.996), *[dict(r, setup=s, entry='close') for s in rules.LIMIT_SETUPS],
+                                     dict(r, paired_late_days=0, base_late=np.nan),
+                                     dict(r, entry='close'),dict(r, entry='close',setup='breakout')]))
+    assert res.stable.tolist() == [True] + [False]*7
     assert res['why'].iloc[2:5].tolist() == ['尾盘排板，成交没保证，只作对照'] * 3
     assert res.at[1, 't'] == 2 and res.at[0, 'early_trim'] == 0
 
@@ -195,9 +196,33 @@ def test_current_uses_ledger_ten_day_exit(monkeypatch):
     monkeypatch.setattr(rules, 'ENTRIES', {'open': '开盘'})
     monkeypatch.setattr(rules, 'EXITS', {'weak': '不涨停卖'})
     monkeypatch.setattr(rules, 'STOPS', (-.07,))
-    r = rules.run(f).query("setup == 'first' and kind == 'all'").iloc[0]
-    assert r['hold'] == 10 and r['late'] == 159.07
-    assert patterns.outcomes(f, [35]).iloc[0]['rule'] == pytest.approx(1.5907272727)
+    monkeypatch.setattr(rules, 'SAMPLE_ALL', 1)
+    costs = []
+    r = rules.run(f, costs=costs).query("setup == 'first' and kind == 'all'").iloc[0]
+    sensitivity = pd.concat(costs).query("setup == 'first' and kind == 'all'")
+    assert sensitivity['mean'].tolist() == pytest.approx([158.97, 158.77, 158.27])
+    assert sensitivity.excess.nunique() == 1
+    assert r['hold'] == 10 and r['late'] == 158.97
+    assert patterns.outcomes(f, [35]).iloc[0]['rule'] == pytest.approx(1.5897272727)
+
+
+def test_archive_names_exclude_st_from_checkup_rules_and_random(tmp_path, monkeypatch):
+    from ashare import paths
+    monkeypatch.setattr(paths,'DAILY',tmp_path)
+    frames = [make_bars(code, [10.]*35+[11.,11.,11.]) for code in ('sz000001','sz000002')]
+    f = patterns.signals(patterns.features(pd.concat(frames)))
+    day = frames[0].date.iloc[35]; d = tmp_path/day; d.mkdir()
+    pd.DataFrame({'code':['sz000001','sz000002'],'name':['*ST甲','乙']}).to_csv(d/'market.csv',index=False)
+    for mod in (rules,checkup):
+        monkeypatch.setattr(mod,'SAMPLE_ALL',1.)
+    monkeypatch.setattr(rules,'ENTRIES',{'open':'开盘'})
+    monkeypatch.setattr(rules,'EXITS',{'weak':'收盘卖'})
+    monkeypatch.setattr(rules,'STOPS',(-.07,))
+    ledger = checkup.run(f)
+    assert set(ledger[ledger.date == day].code) == {'sz000002'}
+    assert set(ledger[ledger.date == frames[0].date.iloc[34]].code) == {'sz000001','sz000002'}
+    results = rules.run(f).query("kind == 'all'").set_index('setup')
+    assert results.loc['first','signals'] == 1 and results.loc['all','signals'] == 17
 
 
 def test_random_hit_uses_previous_mood_and_actual_hit_price(monkeypatch):
@@ -212,5 +237,5 @@ def test_random_hit_uses_previous_mood_and_actual_hit_price(monkeypatch):
     monkeypatch.setattr(rules, 'STOPS', (-.10,))
     monkeypatch.setattr(rules, 'SAMPLE_ALL', 1)
     rows = rules.run(f).query("kind == 'mood' and cond == '偏弱'").set_index('setup')
-    assert rows.at['all', 'n'] == 1 and rows.at['all', 'late'] == -2.02
-    assert rows.at['hit_first', 'base_late'] == -2.02 and rows.at['hit_first', 'paired_late_days'] == 1
+    assert rows.at['all', 'n'] == 1 and rows.at['all', 'late'] == -2.12
+    assert rows.at['hit_first', 'base_late'] == -2.12 and rows.at['hit_first', 'paired_late_days'] == 1
