@@ -237,6 +237,13 @@ def test_cli_status_cleanup_cannot_change_success(store, monkeypatch, failure):
     assert 'locked' in paths.LOG.read_text(encoding='utf-8')
 
 
+def test_live_package_includes_paper_page(store):
+    # 线上版的栏目包带上模拟页；还没生成时不放，线上点开时提示「网站上还没有」
+    assert '模拟' not in daily._pages()
+    daily._write_text('模拟页', paths.REPORTS / '模拟.html')
+    assert daily._pages()['模拟'] == '模拟页'
+
+
 def test_command_state_and_page_version_at_upload(store, monkeypatch, tmp_path):
     from ashare import online, run_status, web
     monkeypatch.setattr(paths, 'NOTES', tmp_path / 'notes.json')

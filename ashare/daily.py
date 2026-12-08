@@ -648,7 +648,7 @@ def _request_refresh():
 
 def _pages():
     pages = {}
-    for kind, name in (('复盘', '最新'), ('历史', '历史'), ('体检', '体检'), ('规则', '规则')):
+    for kind, name in (('复盘', '最新'), ('历史', '历史'), ('体检', '体检'), ('规则', '规则'), ('模拟', '模拟')):
         path = paths.REPORTS / f'{name}.html'
         if path.is_file():
             pages[kind] = path.read_text(encoding='utf-8')

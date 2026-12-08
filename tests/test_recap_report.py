@@ -373,6 +373,8 @@ def test_live_page_is_self_contained_and_main_board_only():
     assert 'id="gate"' in site and 'id="page-data"' not in site and '最新.html' not in site and 'noindex' in site
     # 线上版的栏目在同一页里切换，其余栏目放进 iframe；本机版的栏目直接链到文件
     assert 'href="#v=复盘"' in site and 'id="view-f"' in site and "fetchBox('pages.json')" in site
+    # 12-08 起模拟页也放进线上版，和其他栏目一样从 pages.json 取
+    assert 'href="#v=模拟"' in site and '模拟.html' not in site
     assert 'href="历史.html"' in page and 'aria-current=page>盘中' in page and 'id="view"' not in page
     # 侧边栏的本页小节；名单表的触发价用腾讯行情里已有的开盘、最低（字段 5、34）判断，不加请求
     assert '<a href="#flow">主板主力资金</a>' in page and web.NAV_SCRIPT in site and 'low: n(34)' in page

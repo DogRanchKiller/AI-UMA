@@ -10,7 +10,7 @@
 - 例外：`复盘/盘中.html`（`ashare/live.py`）由浏览器在交易时间自己取数，只描述、不说买卖；每分钟 6 个请求（东财资金 2、池子 3、腾讯 1），另外每个交易日 2 个腾讯分时。东财会拦这台电脑：别加逐只或翻页的请求，不换域名、不伪装绕拦截。
 - 线上版：程序自动推公开仓库 DogRanchKiller/ashare-live（用户同意），只推这个仓库、不强推；网页密码 agent 看不到。AI-UMA 每次 commit / push 都要用户明确授权。
 - 点评：只描述盘面，不说买卖、不预测，用 `note` 写。
-- 模拟账户 A1（`ashare/paper.py`）是「只描述、不说买卖」的写明例外，只限模拟页：结果只放 `复盘/模拟.html`，模拟页只在本机；复盘、竞价、点评、盘中页不提模拟买了什么，名单排序不受影响。`data/paper` 里的 account.json、inputs/、orders/、rejects/ 不要手改；`paper._fingerprint` 列的函数和常量改了要先问用户；三份规格（列在 `docs/模块.md` 的 paper.py 节）不挪不改。
+- 模拟账户 A1（`ashare/paper.py`）是「只描述、不说买卖」的写明例外，只限模拟页：结果只放 `复盘/模拟.html`（12-08 用户定线上版也放，和其他栏目一样加密；方案第 7 节「线上版不放」那句不再适用，规格文档不改）；复盘、竞价、点评、盘中页不提模拟买了什么，名单排序不受影响。`data/paper` 里的 account.json、inputs/、orders/、rejects/ 不要手改；`paper._fingerprint` 列的函数和常量改了要先问用户；三份规格（列在 `docs/模块.md` 的 paper.py 节）不挪不改。
 - 题材：涨停原因、概念只描述，不进排序。
 - 规则实验：`data/frozen_rules.json`、`data/frozen_track.csv`、`data/frozen_impl.json` 不要手改；相似日、个股条件、题材分组只上规则页，不进排序和页面提示。
 - 冻结指纹：`frozen._fingerprint` 按源码（含注释、文档串）给列出的 20 个函数和几个常量算哈希，改其中一个字，规则页就一直写「冻结后这些计算改过」。改说明文字、加功能时别碰这些函数；要改计算先问用户。

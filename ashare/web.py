@@ -38,7 +38,7 @@ ALIGN = {'name': 'name', 'code': 'code', 'industry': 'ind', 'first_seal': 'c', '
 
 PAGES = (('复盘', '最新.html'), ('盘中', '盘中.html'), ('历史', '历史.html'), ('体检', '体检.html'), ('规则', '规则.html'),
          ('模拟', '模拟.html'))
-LOCAL_PAGES = {'模拟'}   # 只在本机：线上版不放，放进线上 iframe 时也藏起来（.embed .local）
+LOCAL_PAGES = set()   # 只在本机的栏目：线上版不放，放进线上 iframe 时也藏起来（.embed .local）。12-08 起模拟页也上线，现在没有
 # viewport-fit=cover：iPhone 上页面铺到刘海和底部横条下面，靠 CSS 的 env(safe-area-inset-*) 让开
 VIEWPORT = '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">'
 # 各页侧边栏「本页」里的小节：(锚点, 名字)。页面里没有的那节（比如还没插进来的今早竞价）由 NAV_SCRIPT 藏起来

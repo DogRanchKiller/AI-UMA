@@ -1,4 +1,4 @@
-"""根据结算账本生成仅供本机查看的模拟账户页。"""
+"""根据结算账本生成模拟账户页（本机和线上都有，线上和其他栏目一样加密）。"""
 from __future__ import annotations
 
 import math
@@ -272,7 +272,7 @@ def _paper_rules(acc: dict) -> str:
 
 
 def paper_page(L: dict | None, generated: datetime) -> str:
-    """复盘/模拟.html：agent 操盘的模拟账户（data/paper/ledger.json，见 paper.py）。只在本机导航里出现。"""
+    """复盘/模拟.html：agent 操盘的模拟账户（data/paper/ledger.json，见 paper.py）。"""
     from .web import _doc, _e, _section, nav
 
     L = L or {}
