@@ -80,6 +80,13 @@ def test_trend_exit_holds_until_below_ma10():
     assert ext == rules.DEFAULT_DAYS
 
 
+def test_registered_trend_exit_parameters_and_third_day_price():
+    assert (rules.DEFAULT_DAYS, rules.SHADOW, rules.MAX_HOLD) == (3, .03, 60)
+    tail = [(11.2, 11.3, 11.1, 11.2)] * 3 + [(11.2, 11.2, 11.0, 11.1), (11.1, 11.8, 11.1, 11.8)]
+    px, ret, hold = _trade(tail, exit='ext5')
+    assert hold == 3 and px == 11.2 and ret == pytest.approx(11.1/11.2 - 1 - COST)
+
+
 def test_run_end_to_end_and_judge():
     frames = []
     rng = np.random.default_rng(1)
@@ -101,6 +108,7 @@ def test_run_end_to_end_and_judge():
     assert '没有待验证的做法' in text and '主力净流出' in text and '封住和炸板分开看' in text
     ledger = checkup.run(f)
     text2 = checkup.render(ledger, pd.Timestamp('2026-03-02'))
+    assert '各按成交笔数平均' in text2 and '均值差不能归因于买点' in text2
     for report in (text, text2):
         assert all(term in report for term in ['次日停牌', '收盘集合竞价', '开盘高于跌停价', '尾盘排', '只作'])
 

@@ -71,6 +71,79 @@ def test_index_amount_missing_is_not_zero(tmp_path):
     assert '12-04 周五 的' in x                                            # 不是今天的写日期
 
 
+def _day(date, points):
+    return {'date': date, 'prec': '3600.00', 'data': [f'{hm} 3600.00 1000 {amount:.2f}' for hm, amount in points]}
+
+
+def _bases(sh, sz):
+    """腾讯五日分时的回包（code=0、data.<代码>.data 是一天一项），按请求里的代码取。"""
+    return json.dumps({code: {'code': 0, 'msg': '', 'data': {code: {'data': days}}}
+                       for code, days in (('sh000001', sh), ('sz399001', sz))})
+
+
+QUOTES = (_qq('sh600001', '甲', '600001', 10.5, '20261207103105')
+          + _qq('sh000001', '上证指数', '000001', 3618.69, '20261207103105', 934160268200)
+          + _qq('sz399001', '深证成指', '399001', 11520.3, '20261207103103', 1089100414192, pct=-3.03))
+STUB = '''
+      const urls = [];
+      get = async (u, gbk) => { urls.push(u); return gbk ? TEXT : BASES[u.split('code=')[1]]; };
+      const idx = (sh, sz) => new Map([['sh000001', {price: 1, pct: 0, time: sh, amount: 934160268200}],
+                                       ['sz399001', {price: 1, pct: 0, time: sz || sh, amount: 1089100414192}]]);'''
+
+
+def test_turnover_compared_with_same_minute_of_adjacent_day(tmp_path):
+    today = _day('20261207', [('0930', 1e10), ('1031', 8e11)])
+    sh = [today, _day('20261204', [('1031', 9e11), ('1130', 1e12), ('1500', 1.2e12)]), _day('20261203', [('1031', 5e11)])]
+    sz = [today, _day('20261204', [('1031', 1e12), ('1130', 1.1e12), ('1500', 1.3e12)]), _day('20261203', [('1031', 6e11)])]
+    x = _run(tmp_path, 'const BASES = ' + _bases(sh, sz) + ';' + STUB + '''
+      const r = await loadQuotes();
+      S.quotes.idx = r.idx;
+      await wantBase();
+      const first = els.idx.innerHTML, again = wantBase();
+      S.quotes.idx = idx('20261207113002'); idxBox(); const lunch = els.idx.innerHTML;
+      S.quotes.idx = idx('20261207161427'); idxBox(); const close = els.idx.innerHTML;
+      S.quotes.idx = idx('20261207103105', '20261207103003'); idxBox(); const apart = els.idx.innerHTML;
+      return {urls, first, again: again === undefined, prev: S.base.prev, lunch, close, apart};''', QUOTES)
+    assert x['urls'][1:] == ['https://web.ifzq.gtimg.cn/appstock/app/day/query?code=sh000001',
+                             'https://web.ifzq.gtimg.cn/appstock/app/day/query?code=sz399001']
+    assert x['again'] and len(x['urls']) == 3 and x['prev'] == '20261204'   # 这一天取到了就不再取
+    # 2.02 万亿 ÷（9000 亿 + 1 万亿）：比 12-04 的 10:31 多 6.5%，不拿 12-03、也不拿今天自己的分时
+    assert '<b>2.02 万亿</b><small class="m">比 12-04 同一时刻多 6.5%</small>' in x['first']
+    assert '比 12-04 同一时刻少 3.7%' in x['lunch']                          # 午休按 11:30
+    assert '比 12-04 全天少 19.1%' in x['close']                             # 收盘以后按 15:00
+    assert '约 2.02 万亿</b></span>' in x['apart']                           # 两市不在同一分钟不比
+
+
+def test_turnover_not_compared_without_adjacent_day(tmp_path):
+    old = [_day('20261204', [('1031', 9e11)]), _day('20261203', [('1031', 5e11)])]
+    x = _run(tmp_path, 'const BASES = ' + _bases(old, old) + ';' + STUB + '''
+      const t0 = Date.now(), out = [];
+      S.quotes.idx = idx('20261207092505');
+      out.push(wantBase() === undefined && urls.length === 0);              // 集合竞价时不取
+      S.quotes.idx = idx('20261207103105');
+      for (const wait of [0, 60e3, 5 * 60e3, 10 * 60e3, 15 * 60e3]) {
+        Date.now = () => t0 + wait;
+        await wantBase();
+        out.push([urls.length, S.base.tries, els.idx.innerHTML]);
+      }
+      return out;''')
+    assert x[0] is True
+    assert [(n, tries) for n, tries, _ in x[1:]] == [(1, 1), (1, 1), (2, 2), (3, 3), (3, 3)]   # 隔 5 分钟再试，一天最多 3 次
+    assert '比 ' not in x[1][2] and '没取到' not in x[1][2]                   # 没有今天的分时，核实不了相邻
+    assert '上一交易日同一时刻没取到（腾讯还没有今天的分时）' in x[-1][2]
+
+
+def test_turnover_not_compared_when_markets_disagree_on_previous_day(tmp_path):
+    today = _day('20261207', [('1031', 8e11)])
+    sh = [today, _day('20261204', [('1031', 9e11)])]
+    sz = [today, _day('20261203', [('1031', 1e12)])]
+    x = _run(tmp_path, 'const BASES = ' + _bases(sh, sz) + ';' + STUB + '''
+      S.quotes.idx = idx('20261207103105');
+      await wantBase();
+      return {prev: S.base.prev, error: S.base.error, box: els.idx.innerHTML};''')
+    assert x['prev'] == '' and x['error'] == '腾讯给的沪深上一交易日对不上' and '比 ' not in x['box']
+
+
 def test_pool_trend_breaks_on_gaps(tmp_path):
     x = _run(tmp_path, '''
       const t = Date.UTC(2026, 11, 7, 2, 0), set = n => new Set([...Array(n).keys()].map(String));

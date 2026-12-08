@@ -1,0 +1,35 @@
+
+@media (prefers-color-scheme:light){
+:root{color-scheme:light;--bg:#f2f2f7;--panel:#fff;--panel2:#f2f2f7;--panel3:#e5e5ea;
+--line:rgba(60,60,67,.16);--line2:rgba(60,60,67,.3);
+--text:#1d1d1f;--text2:#515156;--text3:#6a6a6f;
+--fill:rgba(118,118,128,.12);--fill2:rgba(118,118,128,.08);--sel:#fff;
+--up:#d70015;--up-bg:rgba(215,0,21,.08);--down:#1a7f37;--down-bg:rgba(26,127,55,.08);
+--mid:#9c5b00;--mid-bg:rgba(156,91,0,.1);--accent:#0066cc;--accent-bg:rgba(0,102,204,.1)}
+:focus-visible,table.sortable thead button:focus-visible{outline-color:rgba(0,102,204,.55)}
+.warn{color:#6b3500}
+.site{background:rgba(249,249,250,.82)}
+.views a:hover{background:rgba(0,0,0,.04)}
+.views a[aria-current=page],.tabs button[aria-selected=true]{box-shadow:0 1px 2px rgba(0,0,0,.1),0 0 0 .5px rgba(0,0,0,.05)}
+.more:hover,.x:hover{background:rgba(118,118,128,.2)}
+tbody tr:hover>td{background:rgba(0,0,0,.025)}
+tr.pick:hover>td,tr.pick:hover>th:not(.tier){background:rgba(0,102,204,.06)}
+.trend thead th:last-child,.trend td:last-child{background:rgba(0,0,0,.03)}
+.side-toc{background:rgba(255,255,255,.94);box-shadow:0 0 0 .5px rgba(0,0,0,.08),0 12px 36px rgba(0,0,0,.16)}
+.auction .tbl{box-shadow:inset 0 0 0 1px rgba(156,91,0,.4)}
+.stack i.gray{background:#aeaeb2}.stack i.na{background:#d1d1d6}
+.spark i{background:rgba(215,0,21,.22)}
+dialog.card{background:var(--panel);box-shadow:0 0 0 .5px rgba(0,0,0,.08),0 24px 80px rgba(0,0,0,.22)}
+dialog.card::backdrop{background:rgba(0,0,0,.25)}
+.card-in::before{background:rgba(60,60,67,.3)}
+.card-chart rect.hollow{fill:var(--panel)}
+.card-chart circle.zt{stroke:var(--panel)}
+.card-chart .grid{stroke:rgba(60,60,67,.12)}
+.l5{stroke:#1d1d1f;background:#1d1d1f}.l10{stroke:#a66f00;background:#a66f00}.l20{stroke:#0071a4;background:#0071a4}
+.pplot .ya{background:rgba(255,255,255,.88)}
+.pchart polyline.mirror{stroke:#8944ab}.pchart polyline.hs300{stroke:#8f6f00}
+.legend i.mirror{background:#8944ab}.legend i.hs300{background:#8f6f00}}
+@media (prefers-color-scheme:light) and (min-width:1240px),(prefers-color-scheme:light) and (min-width:800px) and (hover:hover) and (pointer:fine){
+.site{background:#ebebf0}
+.views a[aria-current=page]{box-shadow:none}
+.side-toc{background:none;box-shadow:none}}

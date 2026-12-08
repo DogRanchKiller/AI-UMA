@@ -80,7 +80,10 @@ def fetch(day: date) -> tuple[pd.DataFrame, pd.DataFrame] | None:
     stocks = stocks[stocks['code'].map(board.is_main) & stocks['name'].map(board.tradable_name)]
     time.sleep(PAUSE)
     blocks = []
-    for i, b in enumerate(_get('block_top', {'filter': 'HS,GEM2STAR', 'date': stamp}) or [], 1):
+    ranking = _get('block_top', {'filter': 'HS,GEM2STAR', 'date': stamp})
+    if not isinstance(ranking, list):
+        raise ThemeError('最强概念未返回榜单')
+    for i, b in enumerate(ranking, 1):
         main = [c for c in (_code(s['code'], s['market_id']) for s in b.get('stock_list') or []) if board.is_main(c)]
         blocks.append({'rank': i, 'block': b.get('name') or '', 'block_code': b.get('code') or '',
                        'up_all': b.get('limit_up_num'), 'up_main': len(main),
@@ -95,7 +98,12 @@ def _paths(day: date):
 
 
 def have(day: date) -> bool:
-    return all(p.is_file() for p in _paths(day))
+    stocks, blocks = _paths(day)
+    if not stocks.is_file() or not blocks.is_file():
+        return False
+    with blocks.open('rb') as stream:
+        stream.readline()
+        return bool(stream.readline()) or blocks.with_suffix('.empty').is_file()
 
 
 def members(day):
@@ -177,6 +185,8 @@ def annotate(day, lists):
         stocks, _, membership = members(day)
         reason = stocks.reason
         concept = membership.drop_duplicates('code').set_index('code').block.reindex(stocks.index)
+    elif _paths(day)[0].is_file():
+        reason = pd.read_csv(_paths(day)[0], keep_default_na=False).set_index('code').reason
     for key in ('first', 'ladder', 'top'):
         if key in lists:
             df = lists[key]
@@ -196,6 +206,8 @@ def record(day: date, log) -> bool:
         tmp = path.with_name(path.name + '.tmp')
         df.to_csv(tmp, index=False, encoding='utf-8-sig')
         tmp.replace(path)
+    if got[1].empty:
+        _paths(day)[1].with_suffix('.empty').touch()  # 明确的 []，区别于旧版将 null 存成的空表。
     log(f'{day} 题材已记：主板涨停 {len(got[0])} 只，最强概念「{got[1]["block"].iloc[0] if len(got[1]) else "—"}」')
     return True
 

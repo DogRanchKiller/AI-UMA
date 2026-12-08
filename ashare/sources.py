@@ -400,6 +400,8 @@ def kline(code: str, beg: date, end: date) -> pd.DataFrame:
     data = j.get('data')
     if j.get('rc') != 0 or not isinstance(data, dict) or not isinstance(data.get('klines'), list):
         raise ValueError(f'{code} 东财日线回包缺少有效的 klines')
+    if 'code' in data and str(data['code']) != code[2:]:
+        raise ValueError(f'{code} 东财日线代码不符')
     rows = [k.split(',') for k in data['klines']]
     df = pd.DataFrame(rows, columns=['date', 'open', 'close', 'high', 'low', 'volume', 'amount', 'change'])
     if df.empty:
@@ -410,4 +412,19 @@ def kline(code: str, beg: date, end: date) -> pd.DataFrame:
     for col in ('open', 'close', 'high', 'low', 'volume', 'amount', 'change'):
         df[col] = pd.to_numeric(df[col], errors='coerce')
     df['preclose'] = (df['close'] - df['change']).round(2)
+    if not df.volume.map(lambda v: math.isfinite(v) and v >= 0).all():
+        raise ValueError(f'{code} 日线成交量无效')
+    df = df[df.volume > 0]
+    for row in df.itertuples():
+        check_prices(row.open, row.high, row.low, row.close, row.preclose)
     return df.drop(columns='change')
+
+
+def check_prices(opening, high, low, close, preclose, *, ipo=False):
+    if (not all(math.isfinite(v) and v > 0 for v in (opening, high, low, close))
+            or not low <= min(opening, close) <= max(opening, close) <= high):
+        raise ValueError('日线高低开收不符')
+    if ipo and (math.isnan(preclose) or preclose == 0):
+        return
+    if not math.isfinite(preclose) or preclose <= 0:
+        raise ValueError('日线昨收无效')

@@ -83,6 +83,24 @@ def test_record_days_stops_at_first_error_and_keeps_earlier(api, monkeypatch):
     assert themes.record_days(days, logs.append) == 1
     assert themes.have(days[0]) and not themes.have(days[1]) and not themes.have(days[2])
     assert '断了' in logs[-1]
+
+
+def test_null_blocks_retries_header_only_archive_but_empty_list_is_confirmed(api, monkeypatch):
+    assert themes.record(DAY, print)
+    stocks, blocks = themes._paths(DAY)
+    original = stocks.read_bytes()
+    pd.read_csv(blocks).iloc[:0].to_csv(blocks, index=False)
+    real = themes._get
+    reply = [None]
+    monkeypatch.setattr(themes, '_get', lambda ep, p: reply[0] if ep == 'block_top' else real(ep, p))
+    assert themes.record_days([DAY], print) == 0 and not themes.have(DAY)
+    assert stocks.read_bytes() == original
+    lists = {'first': pd.DataFrame({'code':['sh600120']})}
+    themes.annotate(DAY, lists)
+    assert lists['first'].reason.iloc[0] == '算力+国资'
+    reply[0] = []
+    assert themes.record_days([DAY], print) == 1 and themes.have(DAY)
+    assert themes.record_days([DAY], print) == 0
 def test_membership_uses_rank_streak_and_main_component_height(tmp_path, monkeypatch):
     import pandas as pd
     from ashare import paths, themes, theme_study

@@ -104,10 +104,20 @@ def _git(*args, check: bool = True, timeout: float = 60, cwd=None) -> subprocess
     return r
 
 
-def _push(git=None, repo=None, github=None):
+def _check_remote(git, expected):
+    if git('remote', 'get-url', '--push', '--all', 'origin').stdout.splitlines() != [expected]:
+        raise ValueError('仓库的推送地址不符')
+
+
+def _check_index(git, files):
+    staged = git('diff', '--cached', '--no-renames', '--name-only', '-z').stdout.split('\0')
+    if set(filter(None, staged)).difference(files):
+        raise ValueError('暂存区含本次白名单以外的文件，已保留暂存区')
+
+
+def _push(git=None, repo=None, github=None, *, receipt=False):
     git = git or _git
     repo = repo or paths.SITE
-    push = ('push', '--porcelain', '-q', 'origin', 'main')
     behind = ('\t[rejected] (fetch first)', '\t[rejected] (non-fast-forward)')
     rebased = False
     options = [()]
@@ -119,9 +129,14 @@ def _push(git=None, repo=None, github=None):
             raise subprocess.TimeoutExpired('git push', 180)
         return min(60, seconds)
 
+    def push(config):
+        commit = git('rev-parse', 'refs/heads/main').stdout.strip() if receipt else None
+        ref = f'{commit}:refs/heads/main' if receipt else 'main'
+        return git(*config, 'push', '--porcelain', '-q', 'origin', ref, check=False, timeout=remaining()), commit
+
     for config in options:
         try:
-            r = git(*config, *push, check=False, timeout=remaining())
+            r, commit = push(config)
             if not rebased and any(line.startswith('!\t') and line.endswith(behind) for line in r.stdout.splitlines()):
                 git(*config, 'fetch', 'origin', 'main', timeout=remaining())
                 try:
@@ -132,9 +147,9 @@ def _push(git=None, repo=None, github=None):
                         raise subprocess.SubprocessError('rebase 未完成，已中止并保留本地提交')
                     raise
                 rebased = True
-                r = git(*config, *push, check=False, timeout=remaining())
+                r, commit = push(config)
             if not r.returncode:
-                return
+                return commit
             msg = _last_line(r.stderr or r.stdout)
             if not any(word in r.stderr.lower() for word in ('failed to connect', 'could not resolve host',
                        'timed out', 'connection reset', 'connection was reset', 'connection refused',
@@ -165,9 +180,14 @@ def _finished(log, result, msg):
 
 
 def retry_pending(log):
-    if not paths.SITE_KEY.is_file() or not (paths.SITE / '.git').exists():
+    if not paths.SITE_KEY.is_file():
         return
     try:
+        if (paths.DATA/'online_repack.pending').exists():
+            from .daily import refresh_live
+            return refresh_live()
+        if not (paths.SITE / '.git').exists():
+            return
         if _git('rev-parse', '--verify', '--quiet', 'refs/heads/main', check=False).returncode:
             return
         # 首次推送失败时没有跟踪分支，main 上已有的提交也要补推。
@@ -175,6 +195,7 @@ def retry_pending(log):
         tracked = _git('rev-parse', '--verify', '--quiet', ref, check=False).returncode == 0
         if tracked and not _git('rev-list', '-1', ref+'..refs/heads/main').stdout.strip():
             return
+        _check_remote(_git, _remote())
         _push()
         _finished(log, 'ok', '线上页积压提交已补推')
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -204,6 +225,8 @@ def publish(data: dict, log, pages: dict | None = None) -> bool:
     if not paths.SITE_KEY.exists():
         return _finished(log, 'skip', '线上页没设密码，没有更新（设密码：python -m ashare password）')
     try:
+        pending = paths.DATA/'online_repack.pending'
+        pending.touch()
         k = json.loads(paths.SITE_KEY.read_text(encoding='utf-8'))
         key = base64.b64decode(k['key'])
 
@@ -212,11 +235,15 @@ def publish(data: dict, log, pages: dict | None = None) -> bool:
             paths.SITE.mkdir(parents=True, exist_ok=True)
             _git('init', '-q', '-b', 'main')
             _git('remote', 'add', 'origin', _remote())
+        _check_remote(_git, _remote())
         for name, body in files.items():
             (paths.SITE / name).write_text(body, encoding='utf-8', newline='\n')
+        _check_index(_git, files)
         _git('add', '--', *files)
+        _check_index(_git, files)
         if _git('diff', '--cached', '--quiet', check=False).returncode:
             _git('commit', '-q', '-m', f'更新 {datetime.now():%m-%d %H:%M}')
+        pending.unlink(missing_ok=True)  # 此后如推送失败，retry_pending 只需补推已有提交。
         _push()
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         return _finished(log, 'error', f'线上页没更新成功：{exc}')

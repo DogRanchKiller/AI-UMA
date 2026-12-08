@@ -96,15 +96,21 @@ def indices_text(s: dict) -> str:
     return ' · '.join(f"{x['name']} {x['pct']:+.2f}%" for x in s['indices'])
 
 
+def market_amount(s):
+    if s.get('partial_snapshot') or '快照只取到' in (s.get('source') or ''):
+        return None
+    return s.get('amount')
+
+
 def amount_text(s: dict, trend: list[dict]) -> str:
     """主板成交，和上一交易日比。"""
-    if s.get('amount') is None:
+    if market_amount(s) is None:
         return '主板成交 —'
     text = f"主板成交 {s['amount']:.0f} 亿"
     before = [r for r in trend if r['day'] < s['day']]
     want = s.get('previous_day')
     prev = next((r for r in before if r['day'] == want), None) if want else (before[-1] if before else None)
-    if prev and prev.get('amount'):
+    if prev and market_amount(prev):
         change = round((s['amount'] / prev['amount'] - 1) * 100, 1)
         text += ('，和上一交易日持平' if change == 0 else
                  f"，比上一交易日{'多' if change > 0 else '少'} {abs(change):.1f}%")
@@ -118,7 +124,7 @@ def _trend(rows: list[dict]) -> list[str]:
         net = '—' if s.get('net_main') is None else f"{s['net_main']:+.0f}亿"
         out.append(f"| {s['day'][5:]} | {s['mood']} | {s['zt']} | {_num(s.get('dt'), '{:.0f}')} | {_rate(s.get('zb_rate'))} "
                    f"| {_pctv(s.get('y_zt_avg'))} | {_rate(s.get('y_promote'))} | {_rate(s.get('y_first_promote'))} "
-                   f"| {s['top_boards']} | {net} | {_num(s.get('amount'), '{:.0f}亿')} |")
+                   f"| {s['top_boards']} | {net} | {_num(market_amount(s), '{:.0f}亿')} |")
     return out
 
 
@@ -402,14 +408,15 @@ def daily(s: dict, trend: list[dict], lists: dict, track_summary, generated: dat
         L += [f"最高 {s['top_boards']} 板：{'、'.join(top)}。"]
     L += [indices_text(s) + '。']
     amount = amount_text(s, trend)
+    breadth = f"上涨 {_num(s.get('up'), '{:.0f}')} 家，下跌 {_num(s.get('down'), '{:.0f}')} 家"
     if s.get('net_main') is not None or s.get('net_am') is not None:
         line = '主板主力净额 ' + _num(s.get('net_main'), '{:+.0f} 亿')
         if s.get('net_am') is not None:
             line += f"（上午 {s['net_am']:+.0f} 亿，下午 {_num(s.get('net_pm'), '{:+.0f} 亿')}）"
-        L += [line + f"；上涨 {s['up']} 家，下跌 {s['down']} 家，{amount}。"]
-    elif s.get('up') is not None:
+        L += [f'{line}；{breadth}，{amount}。']
+    else:
         note = '新浪个股净额不算主板合计' if s.get('flow_source') == '新浪' else '全天没有资金数据'
-        L += [f"上涨 {s['up']} 家，下跌 {s['down']} 家，{amount}。没有主板主力净额（{note}）。"]
+        L += [f'{breadth}，{amount}。没有主板主力净额（{note}）。']
     if s.get('source'):
         L += [f"注意：{s['source']}。"]
     L += ['', '## 近几个交易日', ''] + _trend(trend) + ['']

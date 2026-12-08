@@ -97,10 +97,11 @@ def _with_sina_flow(snap, flow):
     # 收盘后新浪不含尾盘集合竞价：现价是竞价前的，成交额约少 0.5%（12-07 实测中位 99.5%，最低 86%）。
     # 所以价格放宽到 2%，再看成交额；拿 12-04 的收盘去比 12-07 的新浪，成交额落在区间里的只有 9%。
     ratio = prices['flow_amount'] / prices['amount']
-    same = ((prices['flow_close'] / prices['close'] - 1).abs().lt(.02) & ratio.between(.9, 1.02)).sum()
+    matched = (prices['flow_close'] / prices['close'] - 1).abs().lt(.02) & ratio.between(.9, 1.02)
+    same = matched.sum()
     if len(prices) < .95 * len(snap) or same < .90 * len(prices):
         raise ValueError(f'无法确认同一时段：代码重叠 {len(prices)}/{len(snap)}，价格和成交额相符 {same}/{len(prices)}')
-    net = snap.code.map(flow.set_index('code').net_main)
+    net = snap.code.map(prices.loc[matched].set_index('code').net_main)
     if not net.notna().any():
         raise ValueError('重叠股票都没有资金净额')
     return snap.assign(net_main=net)
@@ -148,7 +149,9 @@ def take_snapshot(today: date | None = None, with_flow: bool = True) -> tuple[pd
         raise ValueError(f'{src}快照只有 {len(snap)} 只，平时约 {typical} 只')
     if src == sources.QQ_SOURCE and with_flow:
         try:
-            return _with_sina_flow(snap, sources.sina_flow()), sources.SINA_SOURCE
+            checked = _with_sina_flow(snap, sources.sina_flow())
+            log(f'新浪个股净额时段已核实且有数：{checked.net_main.count()}/{len(checked)} 只')
+            return checked, sources.SINA_SOURCE
         except Exception as exc:
             log(f'新浪资金未采用（{type(exc).__name__}：{exc}）')
     return snap, src
@@ -375,7 +378,9 @@ def _summaries(upto: str, n: int = 5) -> list[dict]:
     for d in sorted(p.name for p in paths.DAILY.glob('????-??-??') if p.name <= upto)[-n:]:
         f = paths.DAILY / d / 'summary.json'
         if f.exists():
-            rows.append(json.loads(f.read_text(encoding='utf-8')))
+            summary = json.loads(f.read_text(encoding='utf-8'))
+            summary['amount'] = report.market_amount(summary)
+            rows.append(summary)
     return rows
 
 
@@ -469,6 +474,7 @@ def history_rows() -> list[dict]:
         s = json.loads(path.read_text(encoding='utf-8'))
         row = {k: s.get(k) for k in ('mood', 'zt', 'zb', 'dt', 'zb_rate', 'y_zt', 'y_zt_avg', 'y_promote',
                                      'top_boards', 'net_main', 'amount')}
+        row['amount'] = report.market_amount(s)
         picks = _read_csv(d / 'picks.csv')
         counts = picks['list'].value_counts() if picks is not None else {}
         src = d / 'source.txt'
@@ -547,11 +553,11 @@ def process_day(day: date, f: pd.DataFrame, snap=None, mid=None, pools=None, *, 
         log(f'冻结账出错（{error}），不影响复盘')
         r['summary']['frozen_error'] = error[:200]
     rows = [df.assign(list=k) for k, df in r['lists'].items() if len(df)]
+    _write_text('待发布', d/'published.txt')
     _write_csv(pd.concat(rows, ignore_index=True).reindex(columns=['list', *recap.LIST_COLS, 'reason', 'top_concept'])
                if rows else pd.DataFrame(columns=['list', *recap.LIST_COLS, 'reason', 'top_concept']),
                d / 'picks.csv')
     track.record(str(day), r['lists'])
-    _write_text('待发布', d/'published.txt')
     summary_path = d / 'summary.json'
     if (indices is _INDICES_UNSET or indices is None) and summary_path.is_file():
         saved = json.loads(summary_path.read_text(encoding='utf-8')).get('indices', _INDICES_UNSET)
@@ -589,9 +595,12 @@ def publish(day: date, r: dict, f: pd.DataFrame, b=None) -> str:
     _write_text(text, paths.REPORTS / f'{day}.md')
     _write_text(page, paths.REPORTS / f'{day}.html')
     write_doc_pages(args[-1])
-    if not any(p.parent.name > str(day) for p in paths.DAILY.glob('????-??-??/summary.json')):
+    latest = not any(p.parent.name > str(day) for p in paths.DAILY.glob('????-??-??/summary.json'))
+    if latest:
         _latest(text, page)
-    _write_text('已发布' if pending_refresh.get() is None else '等盘中页', marker)
+    _write_text('等盘中页' if latest else '已发布', marker)
+    if latest:
+        _request_refresh()
     return text
 
 
@@ -617,7 +626,6 @@ def _latest(text: str, page: str) -> None:
     for name, body in (('最新.md', text), ('最新.html', page)):
         _write_text(body, paths.REPORTS / name)
     _copy_out('最新.md', '最新.html')
-    _request_refresh()
 
 
 def _copy_out(*names: str) -> None:
@@ -647,19 +655,56 @@ def _pages():
     return pages
 
 
+def _live_batch():
+    summaries = sorted(paths.DAILY.glob('????-??-??/summary.json'))[-2:]
+    latest_day = summaries[-1].parent.name if summaries else ''
+    if any(p.parent.name > latest_day for p in paths.DAILY.glob('????-??-??/published.txt')):
+        raise Skip('新一批复盘还没有摘要，暂缓打包')
+    if not summaries:
+        return '', ()
+    directory = summaries[-1].parent
+    marker = directory/'published.txt'
+    files = [*summaries, directory/'picks.csv', paths.REPORTS/f'{directory.name}.html', paths.REPORTS/'最新.html']
+    if marker.is_file():
+        files.append(marker)
+        if marker.read_text(encoding='utf-8') not in ('已发布', '等盘中页'):
+            raise Skip('复盘待发布，暂缓打包')
+    if not all(p.is_file() for p in files):
+        raise Skip('名单或复盘页面不全，暂缓打包')
+    return directory.name, tuple((p, p.stat().st_mtime_ns) for p in files)
+
+
 def refresh_live() -> bool:
     """本地状态已就绪，再打包栏目；线上推送结果只能留待下一包展示。"""
     try:
         write_history_page(packing=True)
     except Exception as exc:
         log(f'刷新历史页失败：{exc}')
-    pages = _pages()
-    data = live_data(pages)
+    if paths.SITE_KEY.is_file():
+        (paths.DATA/'online_repack.pending').touch()
+    try:
+        batch = _live_batch()
+        pages = _pages()
+        data = live_data(pages)
+        if batch[0]:
+            archive = (paths.REPORTS/f'{batch[0]}.html').read_text(encoding='utf-8')
+            latest = pages.get('复盘', '')
+            if latest != archive:
+                head, slot, tail = archive.partition(web.AUCTION_SLOT)
+                auction = latest[len(head):len(latest)-len(tail)]
+                if not (slot and latest.startswith(head) and latest.endswith(tail)
+                        and auction.startswith('<section id="auction"') and auction.endswith('</section>')):
+                    raise Skip('名单与最新复盘不属同一批，暂缓打包')
+        if batch != _live_batch() or data['day'] != batch[0]:
+            raise Skip('打包期间复盘已更新，暂缓打包')
+    except Skip as exc:
+        log(str(exc))
+        return False
     _write_text(live.page(data), paths.REPORTS / '盘中.html')
     _copy_out('盘中.html')
-    for marker in paths.DAILY.glob('????-??-??/published.txt'):
-        if marker.read_text(encoding='utf-8') == '等盘中页':
-            _write_text('已发布',marker)
+    marker = paths.DAILY/batch[0]/'published.txt'
+    if batch[0] and marker.is_file() and marker.read_text(encoding='utf-8') == '等盘中页':
+        _write_text('已发布',marker)
     return online.publish(data, log, pages=pages)
 
 
@@ -716,7 +761,7 @@ def add_note(slot: str, text: str, now: datetime | None = None) -> None:
         days = []
     covered = getattr(days,'covered_through',max(days,default=None))
     if covered and covered >= day and day not in days:
-        raise ValueError(f'{day} 不是交易日，不写点评')
+        raise Skip(f'{day} 不是交易日，不写点评')
     evidence = ('auction.csv', 'auction_picks.csv', 'midday.csv', 'market.csv', 'summary.json', 'picks.csv')
     if day not in days and not any((paths.day_dir(day) / name).is_file() for name in evidence):
         raise ValueError(f'{day} 交易日历不可用，且没有当天的竞价、午间或盘后数据，不写点评')
@@ -887,7 +932,15 @@ def close(force: bool = False, now: datetime | None = None) -> date:
     if local_only:
         snap, src = saved, _source_kind(saved_label)
     else:
-        snap, src = take_snapshot(now.date())
+        try:
+            snap, src = take_snapshot(now.date())
+        except (OSError, ValueError, RuntimeError) as exc:
+            if not (finished and now.hour >= 18 and _source_kind(saved_label) and saved is not None
+                    and len(saved) >= typical / 2 and 'trade_date' in saved
+                    and saved.trade_date.astype(str).eq(str(now.date())).all()):
+                raise
+            log(f'{now.date()} 升级快照失败（{exc}），用当天已存的{saved_label}快照继续补档')
+            snap, src = saved, _source_kind(saved_label)
     day = _data_day(snap)
     if day == now.date() and now.time() < time(15, 0) and not force:
         _catch_up(day)
@@ -1018,11 +1071,25 @@ def auction(now: datetime | None = None, *, clock=datetime.now) -> date:
     if day != now.date():
         raise Skip('今天不是交易日')
     _write_csv(snap[['code', 'name', 'pct', 'close', 'amount']], paths.day_dir(day) / 'auction.csv')
-    prev = _catch_up(day)  # 先补漏报，但只对照日历里的上一个交易日
-    if not prev:
-        raise Skip('交易日历没有上一个交易日，竞价表无从对照')
+    weekday = day - timedelta(days=1)
+    while weekday.weekday() >= 5:
+        weekday -= timedelta(days=1)
+    if (paths.day_dir(weekday) / 'summary.json').is_file():
+        prev = weekday
+    else:
+        try:
+            calendar = sources.trade_days(day - timedelta(days=14), weekday)
+        except (OSError, ValueError) as exc:
+            raise Skip(f'无法确认相邻的上一个交易日，已保留原始竞价：{exc}') from exc
+        prev = max((d for d in calendar if d <= weekday), default=None)
+        covered = getattr(calendar, 'covered_through', prev)
+        if not prev or not covered or covered < weekday:
+            raise Skip('无法确认相邻的上一个交易日，已保留原始竞价')
     md, html = paths.REPORTS / f'{prev}.md', paths.REPORTS / f'{prev}.html'
-    if not md.is_file() or not html.is_file():
+    directory = paths.day_dir(prev)
+    marker = directory / 'published.txt'
+    if (not all(p.is_file() for p in (md, html, directory/'summary.json', directory/'picks.csv'))
+            or (marker.is_file() and marker.read_text(encoding='utf-8') == '待发布')):
         raise Skip(f'上一个交易日 {prev} 的复盘没生成，竞价表无从对照')
     picks = _read_csv(paths.day_dir(prev) / 'picks.csv')
     market = _read_csv(paths.day_dir(prev) / 'market.csv')
@@ -1049,6 +1116,7 @@ def auction(now: datetime | None = None, *, clock=datetime.now) -> date:
     auction_html = web.auction_section(str(day), shown, hints, total=len(rows))
     page = html.read_text(encoding='utf-8').replace(web.AUCTION_SLOT, auction_html, 1)
     _latest('\n'.join([title, '', *section, rest.lstrip('\n')]), page)
+    _request_refresh()
     log(f'竞价 {day}：对照 {prev} 名单 {len(rows)} 只（{src}）')
     return day
 

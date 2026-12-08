@@ -1,5 +1,9 @@
-from ashare import backup, paths, run_status
-from test_online import _git_at, site, remotes
+import subprocess
+
+import pytest
+
+from ashare import backup, online, paths, run_status
+from test_online import PW, _ask, _git_at, site, remotes
 
 
 def test_skipped_close_retries_failed_precommit_backup(site, remotes, monkeypatch):
@@ -18,3 +22,54 @@ def test_skipped_close_retries_failed_precommit_backup(site, remotes, monkeypatc
     backup.sync(print)  # CLI 的 close=skip 路径没有 backup_day
     assert _git_at(remotes[1], 'show','main:picks.csv') == 'v\n2'
     assert run_status.status()['backup']['result'] == 'ok'
+
+
+@pytest.mark.parametrize('public', [True, False])
+def test_unexpected_index_and_push_url(site, remotes, public):
+    remote = remotes[0 if public else 1]
+    repo = paths.SITE if public else site/'backup'
+    online.set_password(_ask(PW, PW))
+    (site/'backup_enabled').touch()
+    (site/'info.csv').write_bytes(b'first\n')
+    logs = []
+    def publish():
+        if public:
+            online.publish({'n': len(logs)}, logs.append)
+        else:
+            backup.sync(logs.append, '2026-12-08')
+    publish()
+    head = _git_at(remote, 'rev-parse', 'main')
+    (repo/'other.txt').touch()
+    _git_at(repo, 'add', 'other.txt')
+    publish()
+    assert '白名单以外' in logs[-1] and 'other.txt' in _git_at(repo, 'diff', '--cached', '--name-only')
+    _git_at(repo, 'config', '--add', 'remote.origin.pushurl', str(remote))
+    _git_at(repo, 'config', '--add', 'remote.origin.pushurl', str(site/'wrong.git'))
+    publish()
+    assert '地址不符' in logs[-1] and _git_at(remote, 'rev-parse', 'main') == head
+
+
+def test_order_receipt_after_rebase_and_failed_push(site, remotes, monkeypatch):
+    remote = remotes[1]
+    (site/'backup_enabled').touch()
+    orders = paths.DATA/'paper/orders'
+    orders.mkdir(parents=True)
+    (orders/'2026-12-07.json').write_bytes(b'{}')
+    assert backup.sync_paper(print)['pushed']
+    other = site/'other'
+    _git_at(site, 'clone', '-q', str(remote), str(other))
+    (other/'readme.txt').touch()
+    _git_at(other, 'add', 'readme.txt')
+    _git_at(other, 'commit', '-qm', 'diverge')
+    _git_at(other, 'push', '-q', 'origin', 'main')
+    order = orders/'2026-12-08.json'
+    order.write_bytes(b'{\r\n  "x":1\r\n}')
+    result = backup.sync_paper(print)
+    assert result['pushed'] and result['commit'] == _git_at(remote, 'rev-parse', 'main')
+    assert _git_at(remote, 'rev-parse', 'main^') == _git_at(other, 'rev-parse', 'HEAD')
+    assert subprocess.check_output(['git','-C',str(remote),'show',f'main:paper/orders/{order.name}']) == order.read_bytes()
+    (orders/'2026-12-09.json').write_bytes(b'{}')
+    monkeypatch.setattr(online, '_push', lambda *a, **kw: (_ for _ in ()).throw(OSError('断线')))
+    failed = backup.sync_paper(print)
+    assert not failed['pushed'] and '本地已提交、未推送' in failed['error']
+    assert failed['commit'] == _git_at(site/'backup', 'rev-parse', 'HEAD') != result['commit']

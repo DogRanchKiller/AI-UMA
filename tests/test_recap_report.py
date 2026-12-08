@@ -310,6 +310,8 @@ def test_every_section_has_a_nav_icon():
     assert set(web.NAV_ICONS) == {name for name, _ in web.PAGES}
     for name in web.NAV_ICONS:
         assert f'.views a[data-v="{name}"]{{--ico:url("data:image/svg+xml,%3Csvg%20xmlns' in web.CSS
+        # 电脑上的侧栏是彩色方块里放白色图标（site-mac.css），漏配的栏目会是灰方块
+        assert f'.views a[data-v="{name}"]{{--tile:#' in web.CSS
 
 
 def test_web_list_columns_reason_and_trigger():
@@ -359,8 +361,8 @@ def test_live_page_is_self_contained_and_main_board_only():
     assert '<title>盘中</title>' in page and 'href="最新.html"' in page and '不是买卖信号' in page
     assert '<script src' not in page and '<link' not in page          # 单个文件，浏览器自己去取数
     assert '</script><b>' not in page and r'\u003c/script>\u003cb>' in page   # 点评里的 </script> 不会提前结束脚本
-    # 只连东财的分时资金、涨停池和腾讯行情；线上版另外只读同目录的 data.json 和 pages.json（都走 fetchBox）
-    hosts = {'push2.eastmoney.com', 'push2ex.eastmoney.com', 'qt.gtimg.cn'}
+    # 只连东财的分时资金、涨停池和腾讯行情、腾讯指数分时；线上版另外只读同目录的 data.json 和 pages.json（都走 fetchBox）
+    hosts = {'push2.eastmoney.com', 'push2ex.eastmoney.com', 'qt.gtimg.cn', 'web.ifzq.gtimg.cn'}
     assert set(re.findall(r"https://([^/'\"]+)", page)) == hosts and live.SCRIPT.count('fetch(') == 2
     # 两市（上证 + 深证成指）减去科创板（科创综指）、创业板（创业板综）
     assert "const ALL = ['1.000001', '0.399001']" in page and "const GROWTH = ['1.000680', '0.399102']" in page

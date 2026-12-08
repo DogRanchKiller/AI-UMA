@@ -59,7 +59,8 @@ def test_sina_session_thresholds():
     flow = snap.iloc[:190].rename(columns={'close': 'flow_close', 'amount': 'flow_amount'}).assign(
         flow_close=10.15, flow_amount=.995e8, net_main=1)
     flow.loc[:18, 'flow_amount'] = .8e8  # 成交额对不上的
-    assert daily._with_sina_flow(snap, flow).net_main.count() == 190  # 95% 重叠；其中 90% 相符
+    checked = daily._with_sina_flow(snap, flow)
+    assert checked.net_main.count() == 171 and checked.net_main.iloc[:19].isna().all()
     with pytest.raises(ValueError, match='189/200'):
         daily._with_sina_flow(snap, flow.iloc[:-1])
     flow.loc[19, 'flow_close'] = float('nan')

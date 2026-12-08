@@ -290,7 +290,7 @@ def test_note_rejected_on_holiday_or_without_evidence(env, monkeypatch):
     text = env / 'note.txt'
     text.write_text('点评', encoding='utf-8')
     monkeypatch.setattr(sources, 'trade_days', lambda beg, end: sources.TradeDays([date(2026, 12, 4)],day))
-    assert cli.main(['note', 'noon', str(text)]) == 1
+    assert cli.main(['note', 'noon', str(text)]) == 0
     assert '不是交易日，不写点评' in paths.LOG.read_text(encoding='utf-8')
     assert paths.NOTES.read_bytes() == saved
 
@@ -329,6 +329,8 @@ def test_midday_log_excludes_st(env, monkeypatch):
 
 def test_auction_prepends_section_to_latest(env, monkeypatch):
     _use(monkeypatch, _snap())
+    published = []
+    monkeypatch.setattr(daily.online, 'publish', lambda data, log, pages: published.append((data, pages)) or True)
     daily.close(now=datetime.combine(TODAY, datetime.min.time()).replace(hour=15, minute=40))
     nxt = date.fromordinal(TODAY.toordinal() + 3 if TODAY.weekday() == 4 else TODAY.toordinal() + 1)
     _use(monkeypatch, _snap(day=nxt, pct=(4.0, 0.0, 0.0)).assign(amount=1.5e6))
@@ -337,6 +339,7 @@ def test_auction_prepends_section_to_latest(env, monkeypatch):
     assert text.index('今早竞价') < text.index('今天情绪')
     assert '+4.00%' in text and '高开' in text and '5.0%' in text   # 1.5e6 / 3e7
     page = (env / '复盘' / '最新.html').read_text(encoding='utf-8')
+    assert published[-1][0]['day'] == str(TODAY) and published[-1][1]['复盘'] == page
     assert page.index('id="auction"') < page.index('id="mood"') and '<span class="up">+4.00%</span>' in page
     assert web.AUCTION_SLOT in (env / '复盘' / f'{TODAY}.html').read_text(encoding='utf-8')   # 前一天的网页不动
 
@@ -345,7 +348,8 @@ def test_auction_ratio_uses_picks_fallback(env, monkeypatch):
     prev = date.fromisoformat(HIST[-1])
     _pool_has(monkeypatch, prev, _snap(day=prev, pct=(10.0, 10.0, -1.0)))  # 两只首板昨成交各 3000 万
     _use(monkeypatch, _snap().assign(amount=1.5e6))
-    daily.auction(clock=lambda: _at(TODAY, 9, 26))  # 昨天没跑，竞价先补出昨天名单
+    daily._reprocess([prev])  # 盘后补出的名单没有 market.csv
+    daily.auction(clock=lambda: _at(TODAY, 9, 26))
     market = paths.day_dir(prev) / 'market.csv'
     assert not market.exists()
     out = paths.day_dir(TODAY) / 'auction_picks.csv'
@@ -377,10 +381,24 @@ def test_auction_does_not_use_older_report_when_previous_day_cannot_be_rebuilt(e
     b = bars.load()
     bars.save(b[b['date'] != str(prev)])
     _use(monkeypatch, _snap())
+    monkeypatch.setattr(daily, '_reprocess', lambda *a, **kw: pytest.fail('竞价不补历史'))
     with pytest.raises(daily.Skip, match=f'上一个交易日 {prev} 的复盘没生成'):
         daily.auction(clock=lambda: _at(TODAY, 9, 26))
     assert (paths.REPORTS / f'{older}.html').is_file()
+    assert (paths.day_dir(TODAY) / 'auction.csv').is_file()
     assert not (paths.day_dir(TODAY) / 'auction_picks.csv').exists()
+
+
+def test_auction_tuesday_with_only_friday_and_broken_calendar(env, monkeypatch):
+    tue, fri = date(2026, 12, 8), date(2026, 12, 4)
+    daily._write_text('{}', paths.day_dir(fri) / 'summary.json')
+    _use(monkeypatch, _snap(tue))
+    monkeypatch.setattr(sources, 'trade_days', lambda *_: sources.TradeDays([fri], fri))
+    monkeypatch.setattr(daily, '_reprocess', lambda *a, **kw: pytest.fail('竞价不补历史'))
+    with pytest.raises(daily.Skip, match='无法确认相邻'):
+        daily.auction(clock=lambda: _at(tue, 9, 26))
+    assert (paths.day_dir(tue) / 'auction.csv').is_file()
+    assert not (paths.day_dir(tue) / 'auction_picks.csv').exists()
 
 
 def test_auction_at_open_skips_before_any_output(env, monkeypatch):
@@ -537,6 +555,8 @@ def test_skipped_close_retries_existing_commit(env, monkeypatch):
         if args[0] == 'push':
             pushed.append(args)
             return CompletedProcess(args, 1, '', 'Authentication failed')
+        if args[0] == 'remote':
+            return CompletedProcess(args, 0, online._remote(), '')
         return CompletedProcess(args, 0, 'abc', '')
     monkeypatch.setattr(online, '_git', git)
     assert cli.main(['close']) == 0 and len(pushed) == 1

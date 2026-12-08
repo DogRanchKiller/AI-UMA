@@ -187,7 +187,12 @@ def build(day: str, f: pd.DataFrame, pools: dict, snap=None, mid=None, info=None
         s['up'], s['down'] = int((live['pct'] > 0).sum()), int((live['pct'] < 0).sum())
         s['amount'] = _yi(live['amount'].sum(min_count=max(1, len(live))))
         if len(snap) < .95 * typical:
-            warnings.append(f'快照只取到 {len(snap)} 只（平常约 {typical} 只），涨跌停家数、情绪可能偏少')
+            s['amount'] = s['up'] = s['down'] = None
+            s['partial_snapshot'] = True
+            warnings.append(f'快照只取到 {len(snap)} 只（平常约 {typical} 只），主板成交额和涨跌家数缺数')
+        elif live['pct'].isna().any():
+            s['up'] = s['down'] = None
+            warnings.append(f'有 {live.pct.isna().sum()} 只涨幅未知，涨跌家数缺数')
         expected = max(len(live), len(today), typical - len(snap) + len(live))
         covered = int(live.net_main.notna().sum())
         s['net_main'] = _yi(live.net_main.sum()) if not sina and covered and covered >= .95 * expected else None
@@ -195,6 +200,8 @@ def build(day: str, f: pd.DataFrame, pools: dict, snap=None, mid=None, info=None
             warnings.append(f'主力资金覆盖 {covered}/{expected} 只，市场和行业合计没取到')
     else:
         s['up'], s['down'] = int((today['pct'] > 0).sum()), int((today['pct'] < 0).sum())
+        if today['pct'].isna().any():
+            s['up'] = s['down'] = None
         s['amount'] = _yi(today['amount'].sum(min_count=max(1, len(today))))
     if not sina and mid is not None and len(mid):
         universe = live if snap is not None and len(snap) else today

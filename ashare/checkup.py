@@ -78,7 +78,8 @@ def render(t: pd.DataFrame, generated: datetime) -> str:
          f" 生成于 {generated:%Y-%m-%d %H:%M}。", '',
          '买卖规则和每天给名单记账的一样：信号日的下一个市场交易日开盘买入，次日停牌或开盘涨停的不买。'
          '买入后的下一个交易日起，盘中跌到 -7% 止损；收盘涨停继续拿，否则收盘卖，买入后第 10 个交易日到期卖。'
-         '收盘卖按收盘集合竞价的收盘价算。当天一字跌停或收盘封在跌停价，收盘卖不出，等以后第一个开盘高于跌停价的交易日按开盘价卖；'
+         '收盘卖按收盘集合竞价的收盘价算；「收盘涨停继续拿，否则收盘卖」要等收盘才知道封没封住，按同一个收盘价卖是事后判定的理想成交。'
+         '当天一字跌停或收盘封在跌停价，收盘卖不出，等以后第一个开盘高于跌停价的交易日按开盘价卖；'
          '还没等到就留空。第 2、3 天收盘卖两栏也一样。2026-12-06 起每笔成本从 0.2% 改为 0.3%；'
          '「买入当天收盘」是买入那天收盘时的浮动盈亏，没扣成本。', '',
          '另见规则实验：尾盘买也按收盘集合竞价的收盘价估算；尾盘排涨停板不保证成交，只作事后对照。', '',
@@ -94,7 +95,7 @@ def render(t: pd.DataFrame, generated: datetime) -> str:
         L.append(f"| {TITLES[key]} | {int(r['n'])} | {r['blocked'] / r['n'] * 100:.0f}% | {_pctv(r['day1'])} | {_pctv(r['d2'])} "
                  f"| {_pctv(r['d3'])} | {_pctv(r['rule'])} | {_pctv(r['median'])} | {_pctv(r['win'], False)} "
                  f"| {_pctv(r['stop'], False)} |")
-    L += ['', '「对照」是从所有主板股票里随机抽 3% 的交易日，用同样规则买卖。买点比对照好多少，才是这个买点本身的作用。',
+    L += ['', '「对照」从符合条件的主板个股交易日中随机抽取 3%，按相同规则买卖。两组收益各按成交笔数平均，信号日期和每天的笔数不同；均值差不能归因于买点。',
           '', '## 2. 分年份（按规则卖的平均收益 / 赚钱比例）', '']
     ys = sorted(years['year'].unique())
     L += ['| 买点 | ' + ' | '.join(ys) + ' |', '|---|' + '---|' * len(ys)]
@@ -104,7 +105,8 @@ def render(t: pd.DataFrame, generated: datetime) -> str:
                  for y in ys]
         L.append(f'| {TITLES[key]} | ' + ' | '.join(cells) + ' |')
     L += ['', '## 3. 次日开盘高低（就是集合竞价结果）之后的表现', '',
-          track.GAP_TEXT + '（开盘直接涨停的算买不进）。', '',
+          track.GAP_TEXT + '（开盘直接涨停的算买不进）。这里是开盘买，单子要在竞价前挂，按最终竞价涨幅分组只是事后归组，'
+          '不能当成看到竞价结果再下单的条件。', '',
           '| 买点 | ' + ' | '.join(track.GAP_ORDER) + ' |', '|---|' + '---|' * len(track.GAP_ORDER)]
     for key in KEYS:
         part = gaps[gaps['list'] == key].set_index('gap_label')
@@ -156,20 +158,35 @@ def top_counts(f, ledger, result):
     lines = ['## 每天只取名单前几只', '', '先按信号日收盘排序，再判断是否成交，未触发不递补。有存档按当天名单顺序；早期缺当日行业热度和首封时间，首板以成交额降序近似，连板和最高板先按板数降序、再按成交额。回调按距涨停天数和回撤，突破按成交额，并列按代码。', '',
              '| 名单 / 做法 | 前几只 | 结算日 | 结算笔 | 按天平均 | 按笔平均 |', '|---|---:|---:|---:|---:|---:|']
     saved = []
+    archive_days = set()
     for path in paths.DAILY.glob('????-??-??/picks.csv'):
-        part = pd.read_csv(path,usecols=['list','code']).assign(date=path.parent.name)
-        saved.append(part.assign(pos=part.groupby('list').cumcount()))
-    order = pd.concat(saved).set_index(['date','list','code']).pos if saved else pd.Series(dtype=float)
+        archive_days.add(path.parent.name)
+        part = pd.read_csv(path).assign(date=path.parent.name)
+        ladder = part[part['list'] == 'ladder']
+        if not ladder.empty:
+            top = ladder[ladder.boards == ladder.boards.max()].assign(list='top')
+            part = pd.concat([part, top], ignore_index=True)
+        part['rank'] = part.groupby('list').cumcount()+1
+        saved.append(part.loc[part['rank'] <= 3, ['date','list','code','rank']])
+    archive = pd.concat(saved, ignore_index=True) if saved else pd.DataFrame()
+    if not archive.empty:
+        rows = f.loc[f.date.isin(archive_days), ['date','code']].rename_axis('row').reset_index()
+        archive = archive.merge(rows, on=['date','code'])  # 缺行情不成交，保留其余原始名次。
+        if not archive.empty:
+            outcomes = patterns.outcomes(f, archive.row.unique().tolist())
+            archive = archive.merge(outcomes[['row','rule','gap']], on='row')
+            archive['gap_label'] = track.gap_labels(archive.gap)
+            archive['boards'] = f.boards.to_numpy()[archive.row]
     moods = rules.day_moods(f)
     for setup in rules.SETUPS:
-        trades = ledger[ledger['list'] == setup].copy()
+        trades = ledger[(ledger['list'] == setup) & ~ledger.date.isin(archive_days)].copy()
         x = f.loc[trades.row, ['since_zt','boards','amount','c','cmax6']].set_axis(trades.index)
         trades = trades.join(x).assign(drawdown=x.c/x.cmax6-1)
-        keys = pd.MultiIndex.from_arrays([trades.date, ['ladder' if setup=='top' else setup]*len(trades), trades.code])
-        trades['saved'] = order.reindex(keys).to_numpy() if len(order) else np.nan
         sort = {'pullback':['since_zt','drawdown'],'breakout':['amount'],'first':['amount']}.get(setup,['boards','amount'])
-        trades = trades.sort_values(['saved',*sort,'code'], ascending=[True,*[setup=='pullback']*len(sort),True])
+        trades = trades.sort_values([*sort,'code'], ascending=[*[setup=='pullback']*len(sort),True])
         trades['rank'] = trades.groupby('date').cumcount()+1
+        if not archive.empty:
+            trades = pd.concat([trades, archive[archive['list'] == setup]], ignore_index=True)
         candidates = result[result.stable & result.setup.eq(setup)].to_dict('records')
         candidates.insert(0, dict(entry='open',exit='weak',stop=-.07,cond='全部',kind='all',sure=True))
         for r in candidates:

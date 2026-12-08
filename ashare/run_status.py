@@ -50,6 +50,8 @@ def record(cmd: str, result: str, msg: str) -> None:
     with _locked_path() as path:
         data = _read(path)
         data[cmd] = {'at': f'{datetime.now():%Y-%m-%d %H:%M}', 'result': result, 'msg': msg[:120]}
+        if os.environ.get('ASHARE_TASK_RUN'):
+            data[cmd]['run'] = os.environ['ASHARE_TASK_RUN']
         tmp = path.with_suffix('.tmp')
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
         os.replace(tmp, path)

@@ -210,9 +210,13 @@ def bs_session():
 
 def ipo_date(code):
     with bs_session() as bs:
-        rs = bs.query_stock_basic(code=f'{code[:2]}.{code[2:]}')
-        if rs.error_code == '0' and rs.next():
-            return date.fromisoformat(rs.get_row_data()[rs.fields.index('ipoDate')])
+        return _ipo_date(bs, code)
+
+
+def _ipo_date(bs, code):
+    rs = bs.query_stock_basic(code=f'{code[:2]}.{code[2:]}')
+    if rs.error_code == '0' and rs.next():
+        return date.fromisoformat(rs.get_row_data()[rs.fields.index('ipoDate')])
 
 
 def short_history(b, info, start, deadline, log):
@@ -239,39 +243,51 @@ def short_history(b, info, start, deadline, log):
 
 
 def _baostock_days(codes, beg: date, end: date, log, *, deadline=float('inf'), completed=None) -> pd.DataFrame:
-
+    from .sources import check_prices
     fields = 'code,date,open,high,low,close,preclose,volume,amount,tradestatus'
     rows = []
+    done = set()
     with bs_session() as bs:
         for i, code in enumerate(codes):
             if monotonic() >= deadline:
                 break
-            rs = bs.query_history_k_data_plus(f'{code[:2]}.{code[2:]}', fields, start_date=str(beg),
-                                              end_date=str(end), frequency='d', adjustflag='3')
             batch = []
-            valid = True
-            while rs.error_code == '0' and rs.next():
-                raw = rs.get_row_data()
-                if (len(raw) != 10 or raw[0] != f'{code[:2]}.{code[2:]}'
-                        or not str(beg) <= raw[1] <= str(end)):
-                    valid = False
-                    break
-                r = raw[1:]
-                if r[-1] == '1' and r[6] and float(r[6]) > 0:
-                    batch.append([code, *r[:-1]])
+            try:
+                rs = bs.query_history_k_data_plus(f'{code[:2]}.{code[2:]}', fields, start_date=str(beg),
+                                                  end_date=str(end), frequency='d', adjustflag='3')
+                while rs.error_code == '0' and rs.next():
+                    raw = rs.get_row_data()
+                    if (len(raw) != 10 or raw[0] != f'{code[:2]}.{code[2:]}'
+                            or not beg <= date.fromisoformat(raw[1]) <= end or raw[-1] not in ('0', '1')):
+                        raise ValueError('行格式、代码或日期错误')
+                    if raw[-1] == '0':
+                        continue
+                    volume = float(raw[7])
+                    if not np.isfinite(volume) or volume < 0:
+                        raise ValueError('成交量无效')
+                    if volume == 0:
+                        continue
+                    prev = float(raw[6] or 'nan')
+                    ipo = (np.isnan(prev) or prev == 0) and _ipo_date(bs, code) == date.fromisoformat(raw[1])
+                    check_prices(*map(float, raw[2:6]), prev, ipo=ipo)
+                    batch.append([code, *raw[1:-1]])
+            except (TypeError, ValueError) as exc:
+                log(f'BaoStock {code}：{exc}，下次再补')
+                continue
+            except OSError as exc:
+                log(f'BaoStock {code} 断线：{exc}')
+                break
             if rs.error_code != '0':
                 log(f'BaoStock {code} 取数失败：{rs.error_code}')
                 break
-            if not valid:
-                log(f'BaoStock {code} 行格式、代码或日期错误，下次再补')
-                continue
             rows.extend(batch)
-            if completed is not None:
-                completed.add(code)
+            done.add(code)
             if i and i % 300 == 0:
                 log(f'  BaoStock {i}/{len(codes)}')
     df = pd.DataFrame(rows, columns=['code', 'date', 'open', 'high', 'low', 'close', 'preclose', 'volume', 'amount'])
     for col in ('open', 'high', 'low', 'close', 'preclose', 'volume', 'amount'):
         df[col] = pd.to_numeric(df[col], errors='coerce')
     df['volume'] = df['volume'] / 100  # 股 → 手
+    if completed is not None:
+        completed.update(done)
     return df

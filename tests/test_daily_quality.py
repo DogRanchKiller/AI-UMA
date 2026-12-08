@@ -141,6 +141,7 @@ def test_late_noon_and_auction_name(env,monkeypatch):
     _use(monkeypatch,_snap());
     with pytest.raises(daily.Skip): daily.midday(now=_at(TODAY,12,59),clock=lambda:_at(TODAY,13))
     prev=date.fromisoformat(HIST[-1]); _pool_has(monkeypatch,prev,_snap(day=prev))
+    daily._reprocess([prev])
     _use(monkeypatch,_snap().assign(name=['*ST甲','乙','丙']))
     daily.auction(clock=lambda:_at(TODAY,9,26)); assert daily._read_csv(paths.day_dir(TODAY)/'auction_picks.csv').empty
 

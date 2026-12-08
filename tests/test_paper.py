@@ -106,6 +106,39 @@ def test_pending_hold_on_missing_bar_and_stop_update():
     assert mirror['positions'][0]['held_days'] == 1 and mirror['positions'][0]['stop'] == 9.5
 
 
+def test_known_limit_ex_rights_on_target_day():
+    # 模拟页写明的已知局限，12-08 不改结算：目标日正好 10 送 10，隔夜单的最高买价和止损不折算，
+    # 按除权后的开盘价 5 元买进，下一个交易日按旧止损 9.5 元「开盘止损」卖出，股价其实没跌，也没有标记
+    frame = make_bars(A, [10, 5, 5], opens=[10, 5, 5], days=DAYS[:3])
+    lookup = {(r['date'], A): r for r in frame.to_dict('records')}
+    lookup[(DAYS[1], A)]['preclose'] = 5
+    t = paper.simulate({DAYS[1]: draft(buy())}, lookup, DAYS[1:3], 20000, paper.FEES)['trades'][0]
+    assert (t['buy_price'], t['sell_day'], t['sell_price'], t['sell_reason'], t['flags']) == (5, DAYS[2], 5, '开盘止损', [])
+
+
+@pytest.mark.parametrize('valid,missing,small,shown', [
+    (107, 12, 0, '覆盖 107 / 119（89.92%，未达 90%）'),
+    (108, 11, 0, '覆盖 108 / 119（90.76%）'),
+    (107, 11, 1, '覆盖 107 / 118（90.68%）'),       # 名单只有 5 只的那晚和判定一样不进覆盖率
+])
+def test_rank_coverage_shows_fraction(valid, missing, small, shown):
+    from ashare import web_paper
+    statuses = [('valid', 20)] * valid + [('missing', 20)] * missing + [('missing', 5)] * small + [('empty', 0)]
+    day = lambda i: (datetime(2026, 12, 8) + timedelta(days=i)).date().isoformat()
+    nights = [dict(signal_day=day(i), target_day=day(i + 1), status=s, M=m, top_mean=None, pool_mean=None,
+                   score=.1 if s == 'valid' else 0., undetermined=False) for i, (s, m) in enumerate(statuses)]
+    R = paper._rank_verdict(nights, paper.RANKING, 120, 120)
+    html = web_paper._paper_rank(dict(R, series=nights), paper.RANKING)
+    assert (R['text'] == '覆盖不足 90%，不下结论') == (valid * 100 < 90 * (valid + missing))
+    assert shown in html and '覆盖 90%' not in html
+
+
+def test_rules_spell_out_open_at_limit_and_known_limits():
+    from ashare import web_paper
+    text = web_paper._paper_rules({})
+    assert '开盘等于或低于挂价按开盘价成交' in text and '已知局限' in text and '除权除息' in text and '目标日戴帽' in text
+
+
 @pytest.fixture
 def market(site, remotes, monkeypatch):
     monkeypatch.setattr(paths, 'PAPER', site / 'paper')
@@ -172,6 +205,7 @@ from ashare import paper, paths
 root = Path.cwd()
 paths.DATA = root / 'data'
 paths.PAPER = paths.DATA / 'paper'
+paths.LOG = paths.DATA / 'run.log'
 paths.BARS = paths.DATA / 'bars.csv.gz'
 paper.net.get_json = lambda *args: {'data': {'sh000300': {'day': []}}}
 paths.DAILY = root / 'daily'

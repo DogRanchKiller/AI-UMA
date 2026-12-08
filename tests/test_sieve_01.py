@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 from ashare import bars, daily, live, paths, patterns, recap, report, trend, web
 from helpers import make_bars, trading_days
-from test_daily import env, HIST
+from test_daily import env, HIST, _snap
 
 
 def test_old_summary_with_real_fates(env, monkeypatch):
@@ -20,6 +20,7 @@ def test_old_summary_with_real_fates(env, monkeypatch):
     summary = dict(day=str(day),zt=0,zb=0,dt=0,mood='不明',y_zt=1,top_boards=0,up=0,down=0,amount=2)
     (d/'summary.json').write_text(json.dumps(summary),encoding='utf8')
     monkeypatch.setattr(daily,'ensure_bars',lambda _:b)
+    monkeypatch.setattr(daily,'take_snapshot',lambda **kw: (_snap(day), '东财'))
     monkeypatch.setattr(daily.sources,'trade_days',lambda *_:[previous,day]); monkeypatch.setattr(daily,'_request_refresh',lambda:None)
     daily.backfill(1)
     md = (paths.REPORTS/f'{day}.md').read_text(encoding='utf8')

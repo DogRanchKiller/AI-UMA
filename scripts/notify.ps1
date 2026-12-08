@@ -9,8 +9,8 @@ $body = '详情看 data\task.log'
 try {
     $st = Get-Content -Raw -Encoding UTF8 (Join-Path $root 'data\status.json') | ConvertFrom-Json
     $x = $st.$Cmd
-    # 只用这次写下的原因：10 分钟以前的是上一次的，python 没跑起来时不会更新
-    if ($x -and $x.result -eq 'error' -and ((Get-Date) - [datetime]$x.at).TotalMinutes -lt 10) { $body = [string]$x.msg }
+    # 只用这次写下的原因：标识由 run.cmd 生成，解释器没启动时不会写入本轮状态
+    if ($x -and $x.result -eq 'error' -and $env:ASHARE_TASK_RUN -and $x.run -ceq $env:ASHARE_TASK_RUN) { $body = [string]$x.msg }
 } catch { }
 if ($body.Length -gt 180) { $body = $body.Substring(0, 180) + '…' }
 try {

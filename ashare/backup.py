@@ -37,8 +37,7 @@ def sync_paper(log):
             repo.mkdir(exist_ok=True)
             git('init', '-q', '-b', 'main')
             git('remote', 'add', 'origin', REMOTE)
-        if git('remote', 'get-url', '--push', 'origin').stdout.strip() != REMOTE:
-            raise ValueError('备份仓库的推送地址不符')
+        online._check_remote(git, REMOTE)
         files = []
         for src in _paper_files():
             if src.is_file() and src.resolve() == src.absolute():
@@ -48,16 +47,25 @@ def sync_paper(log):
                 shutil.copyfile(src, dst)
                 files.append(rel.as_posix())
         day = max(Path(p).stem for p in files if re.fullmatch(r'paper/orders/[\d-]{10}\.json', p))
-        git('add', '--', *files)
+        online._check_index(git, files)
+        git('-c', 'core.autocrlf=false', 'add', '--', *files)  # 保留锁单原件的换行字节。
+        online._check_index(git, files)
         if git('diff', '--cached', '--quiet', '--', *files, check=False).returncode:
-            git('commit', '-q', '-m', f'模拟单 {day}', '--', *files)
+            git('commit', '-q', '-m', f'模拟单 {day}')
         # 推送失败时本地提交还在，之后 auction、midday、close 等命令末尾的 sync 会补推；记下提交号，好去 GitHub 上核对补推时间
         commit = git('rev-parse', 'HEAD').stdout.strip()
-        online._push(git, repo, True)
-        return {'pushed': True, 'commit': commit, 'error': None}
+        order = f'paper/orders/{day}.json'
+        blob = git('hash-object', '--no-filters', str(paths.DATA/order)).stdout.strip()
+        if git('rev-parse', f'{commit}:{order}').stdout.strip() != blob:
+            raise ValueError('本地提交中的订单与原件不符')
+        pushed = online._push(git, repo, True, receipt=True)
+        if git('rev-parse', f'{pushed}:{order}').stdout.strip() != blob:
+            raise ValueError('推送提交中的订单与原件不符')
+        return {'pushed': True, 'commit': pushed, 'error': None}
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        log(f'模拟单备份失败：{exc}')
-        return {'pushed': False, 'commit': commit, 'error': str(exc)}
+        error = f'本地已提交、未推送：{exc}' if commit else str(exc)
+        log(f'模拟单备份失败：{error}')
+        return {'pushed': False, 'commit': commit, 'error': error}
 
 
 def sync(log, day=None, *, note=False):
@@ -79,8 +87,7 @@ def sync(log, day=None, *, note=False):
             repo.mkdir(exist_ok=True)
             git('init','-q','-b','main')
             git('remote','add','origin',REMOTE)
-        if git('remote','get-url','--push','origin').stdout.strip() != REMOTE:
-            raise ValueError('备份仓库的推送地址不符')
+        online._check_remote(git, REMOTE)
         # git add 前失败时还没有待推的提交，需要记住下次重扫白名单。
         pending = repo / '.git' / 'ashare-daily-pending'
         if not note and day is None and pending.is_file():
@@ -93,7 +100,7 @@ def sync(log, day=None, *, note=False):
             rel = Path('notes') / f'{note_day}.json'
             (repo / rel.parent).mkdir(exist_ok=True)
             (repo / rel).write_bytes(content)
-            git('add', '--', rel.as_posix())
+            added = [rel.as_posix()]
             message = f'备份点评 {note_day}'
         elif day is not None:
             tmp = pending.with_suffix('.tmp')
@@ -112,11 +119,14 @@ def sync(log, day=None, *, note=False):
                     dst.parent.mkdir(parents=True,exist_ok=True)
                     shutil.copyfile(src,dst)
                 added.append(rel.as_posix())
+            message = f'备份 {day}'
+        if note or day is not None:
+            online._check_index(git, added)
             for i in range(0,len(added),100):
                 git('add','--',*added[i:i+100])
-            message = f'备份 {day}'
-        if (note or day is not None) and git('diff','--cached','--quiet',check=False).returncode:
-            git('commit', '-q', '-m', message)
+            online._check_index(git, added)
+            if git('diff','--cached','--quiet',check=False).returncode:
+                git('commit', '-q', '-m', message)
         if day is not None and not note:
             pending.unlink(missing_ok=True)
         if git('rev-parse','--verify','--quiet','refs/heads/main',check=False).returncode:

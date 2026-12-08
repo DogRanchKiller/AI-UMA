@@ -33,7 +33,32 @@ def test_pipeline_marks_broken_links_red():
     assert st['close'] == st['em'] == st['pool'] == st['page'] == 'err'
     assert st['qq'] == st['auction'] == st['online'] == 'ok' and st['ths'] == 'warn' and st['midday'] == 'idle'
     state, text = viz.alarm(model)
-    assert state == 'err' and text.startswith('链路报警：4 处断了（东财行情、东财涨停池、盘后复盘、本机网页）')
+    # 东财行情由腾讯顶上了：点照样红，但不算断的那几处
+    assert state == 'err' and text == '链路报警：3 处断了（东财涨停池、盘后复盘、本机网页），另有 2 处要注意'
+
+
+SUMMARY_PROBE = r'''
+const vm = require('node:vm');
+const ctx = {window: {}, document: {querySelectorAll: () => [], addEventListener() {}, body: {}},
+             performance: {now: () => 0}, setInterval: () => 1, getComputedStyle: () => ({})};
+ctx.window = ctx;
+vm.runInNewContext(VIZ, ctx);
+console.log(JSON.stringify(MODELS.map(m => ctx.V3.summary(m.nodes))));
+'''
+
+
+@need_node
+def test_complete_fallback_is_yellow_not_alarm(tmp_path):
+    status = {k: {'at': '2026-12-07 18:19', 'result': 'ok'} for k in ('auction', 'midday', 'close', 'note', 'online',
+                                                                       'backup')}
+    row = {'day': '2026-12-07', 'snap': '腾讯行情 + 新浪资金（口径和东财不同）', 'source_kind': '', 'source': ''}
+    full = viz.pipeline(status, row, True)
+    part = viz.pipeline(status, {**row, 'source': '快照只取到 3100 只（平常约 3190 只），主板成交额和涨跌家数缺数'}, True)
+    assert _state(full)['em'] == _state(part)['em'] == 'err' and _state(full)['qq'] == 'ok'
+    assert viz.alarm(full) == ('warn', '东财行情没取到，用了腾讯行情＋新浪资金')
+    assert viz.alarm(part) == ('err', '链路报警：1 处断了（东财行情）')
+    probe = SUMMARY_PROBE.replace('VIZ', json.dumps(viz.SCRIPT)).replace('MODELS', '[' + viz._json(full) + ',' + viz._json(part) + ']')
+    assert _node(probe, tmp_path) == [list(viz.alarm(full)), list(viz.alarm(part))]   # 页面脚本重算的那一行也一样
 
 
 def test_pipeline_all_good_and_funding_note_is_not_pool_problem():
@@ -94,8 +119,9 @@ def test_page_script_flags_overdue_task_and_colors_edges(tmp_path):
     model = viz.pipeline(status, {'day': '2026-12-04', 'snap': '腾讯', 'source_kind': ''}, True)
     out = _node(VIZ_PROBE.replace('VIZ', json.dumps(viz.SCRIPT)).replace('MODEL', viz._json(model)), tmp_path)
     assert out['before']['close'] == 'ok' and out['weekend']['close'] == 'ok'
-    assert out['late']['close'] == 'warn' and out['late']['alarm'][0] == 'err'
-    # 东财没取到：东财出去的三条线都是红的
+    assert out['late']['close'] == 'warn' and out['late']['alarm'][0] == 'warn'
+    assert out['late']['alarm'][1].startswith('东财行情没取到，用了腾讯行情；3 处要注意（')    # 腾讯顶上了：报黄，不报断
+    # 东财没取到：东财出去的三条线照样是红的
     assert out['before']['edge'][:3] == ['err', 'err', 'err']
 
 

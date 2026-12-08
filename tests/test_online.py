@@ -140,6 +140,8 @@ def test_pending_retries_dns_then_pinned_once(site, monkeypatch, succeed_at, att
     monkeypatch.delenv('ASHARE_SITE_REPO', raising=False)
     calls = []
     def fake(*args, **kw):
+        if args[0] == 'remote':
+            return subprocess.CompletedProcess(args, 0, online.REPO, '')
         if 'push' not in args:
             return subprocess.CompletedProcess(args, 0, 'abc', '')
         calls.append(args)
@@ -252,6 +254,27 @@ def test_pages_seal_round_trip_and_stable_ciphertext(site, remotes):
     assert 'z' not in data_box and _open(data_box, key) == data
     assert online.publish(data, print, pages)
     assert _git_at(public, 'rev-parse', 'main') == head
+
+
+def test_close_skip_repacks_after_add_failure(site, remotes, monkeypatch):
+    online.set_password(_ask(PW, PW))
+    git = online._git
+    def fail_add(*args, **kw):
+        if args[0] == 'add':
+            raise OSError('暂存中断')
+        return git(*args, **kw)
+    with monkeypatch.context() as m:
+        m.setattr(online, '_git', fail_add)
+        assert not daily.refresh_live()
+    pending = paths.DATA/'online_repack.pending'
+    assert pending.is_file()
+    daily._write_text('新规则', paths.REPORTS/'规则.html')
+    def skip(force):
+        raise daily.Skip('已经整理过')
+    monkeypatch.setattr(daily, 'close', skip)
+    assert cli.main(['close']) == 0 and not pending.exists()
+    box = json.loads(_git_at(remotes[0], 'show', 'main:pages.json'))
+    assert _open(box, base64.b64decode(_key()['key']))['pages']['规则'] == '新规则'
 
 
 @needs_git

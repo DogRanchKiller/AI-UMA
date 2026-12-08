@@ -1,3 +1,4 @@
 # Windows 的 cmd 和 PowerShell 脚本用 CRLF
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
+ashare/assets/* text eol=lf
