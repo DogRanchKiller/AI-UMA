@@ -12,7 +12,7 @@ from datetime import datetime
 import pytest
 
 from ashare import __main__ as cli
-from ashare import backup, daily, online, paths, run_status
+from ashare import backup, daily, live, online, paths, run_status
 
 PW = 'long-enough-1'
 needs_git = pytest.mark.skipif(not shutil.which('git'), reason='要用 git')
@@ -49,6 +49,19 @@ def _open(box: dict, key: bytes):
     stream = b''.join(h(h(key, b'enc'), nonce + i.to_bytes(4, 'big')) for i in range(len(ct) // 32 + 1))
     plain = bytes(a ^ b for a, b in zip(ct, stream))
     return json.loads(gzip.decompress(plain) if box.get('z') == 'gzip' else plain)
+
+
+def test_shell_version_follows_page_code(monkeypatch):
+    """线上页的版本号：代码不变就不变，改一个字就变；data.json 里带的是同一个，本机版没有。"""
+    page = live.page(online=True)
+    version = live.shell(page)
+    assert len(version) == 12 and live.page(online=True) == page
+    assert '"shell"' not in live.page({'day': '2026-12-04', 'lists': []})
+    key = bytes(32)
+    files = online.site_files({'day': '2026-12-04'}, None, key, base64.b64encode(bytes(16)).decode(), 1)
+    assert files['index.html'] == page and _open(json.loads(files['data.json']), key)['shell'] == version
+    monkeypatch.setattr(live, 'SCRIPT', live.SCRIPT + '\n')
+    assert live.shell(live.page(online=True)) != version
 
 
 def test_password_keeps_only_derived_key(site):
@@ -251,7 +264,8 @@ def test_pages_seal_round_trip_and_stable_ciphertext(site, remotes):
     assert pages_box['z'] == 'gzip'
     assert _open(pages_box, key) == {'v': data['pages_v'], 'pages': pages}
     data_box = json.loads(_git_at(public, 'show', 'main:data.json'))
-    assert 'z' not in data_box and _open(data_box, key) == data
+    shell = live.shell(_git_at(public, 'show', 'main:index.html'))
+    assert 'z' not in data_box and _open(data_box, key) == {**data, 'shell': shell}
     assert online.publish(data, print, pages)
     assert _git_at(public, 'rev-parse', 'main') == head
 

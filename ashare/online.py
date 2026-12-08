@@ -211,7 +211,10 @@ def site_files(data: dict, pages: dict | None, key: bytes, salt: str, iterations
             header['z'] = 'gzip'
         return json.dumps({**header, **seal(key, plain)}) + '\n'
 
-    files = {'index.html': live.page(online=True), 'data.json': box(data), '.nojekyll': ''}
+    index = live.page(online=True)
+    # data.json 里带上页面的版本号：开着的旧页面比对后自己重新载入换新（live-boot.js 的 upgrade）
+    shell = live.shell(index)
+    files = {'index.html': index, 'data.json': box({**data, 'shell': shell} if shell else data), '.nojekyll': ''}
     if pages:
         files['pages.json'] = box({'v': data['pages_v'], 'pages': pages}, compress=True)
     return files

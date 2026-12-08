@@ -95,6 +95,30 @@ def test_opened_after_0925_waits_for_the_open(tmp_path):
 
 
 @node
+def test_online_page_reloads_itself_for_new_code(tmp_path):
+    x = _run(tmp_path, '''
+      const seen = [], store = {};
+      globalThis.sessionStorage = {getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; }};
+      Object.assign(location, {pathname: '/ashare-live/', hash: '#v=盘中', replace: u => seen.push(u)});
+      render = () => {};
+      // t 时刻 tick 一次；shown：刚打开或切回这一页过了几秒
+      const at = (t, shown) => { setClock('2026-12-07T' + t); S.shownAt = Date.now() - shown * 1e3; tick(); return seen.length; };
+      Object.assign(S, {ready: true, data: {...DATA, shell: CFG.shell}});
+      const out = {same: at('11:40:00', 600)};
+      S.data = {...DATA, shell: 'ffffffffffff'};
+      out.unsaved = at('11:40:00', 600);               // 密钥没存在本机：重新载入会要密码，不换
+      localStorage.setItem('ashare-live-key', JSON.stringify({salt: 'AAAA', iter: 1, key: 'AAAA'}));
+      Object.assign(out, {trading: at('10:00:00', 600), auction: at('09:26:00', 600), back: at('10:00:00', 20),
+                          again: at('11:40:00', 600)});
+      store['ashare-shell-try'] = 'abcdefabcdef';      // 上一版试过的记录不挡这一版
+      out.lunch = at('11:40:00', 600);
+      return {...out, url: seen[0], shell: /^[0-9a-f]{12}$/.test(CFG.shell)};''', online=True)
+    # 版本一样不动；密钥没存住不换；交易时间、集合竞价时正看着的不换；刚切回来 20 秒的换；同一版只试一次；午休换
+    assert x == {'same': 0, 'unsaved': 0, 'trading': 0, 'auction': 0, 'back': 1, 'again': 1, 'lunch': 2,
+                 'url': '/ashare-live/?v=ffffffffffff#v=盘中', 'shell': True}
+
+
+@node
 def test_eastmoney_every_two_minutes_quotes_every_minute(tmp_path):
     x = _run(tmp_path, 'const TIMES = ["09:31:05", "09:32:04", "09:32:05", "09:33:05", "09:34:05"];' + COUNT,
              at='2026-12-07T09:30:05')

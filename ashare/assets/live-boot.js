@@ -118,6 +118,24 @@ async function reloadData() {
   if (ok) render();
 }
 
+// 网站上的页面代码换了新版（data.json 里的 shell 和这一页的 CFG.shell 不一样）：自己重新载入换新，密钥记在本机，不用再输密码。
+// 交易时间（9:25–15:00）正开着看的先不换，免得打断、清掉内存里的涨停走势和「变化」对比：开盘前、午休、收盘以后，
+// 或者刚打开、刚切回这一页的 1 分钟内才换。网址带上新版本号，绕开浏览器缓存的旧页面；同一版在这个标签页只试一次，不会来回刷
+const SHELL_TRY = 'ashare-shell-try';
+function upgrade() {
+  const want = S.data && S.data.shell, now = bj(Date.now()), p = phase(now);
+  if (!CFG.shell || !want || want === CFG.shell) return;
+  if (!savedKey()) return;      // 密钥没存住（有的无痕模式存不了）：重新载入会要密码，不换
+  const busy = p === 'am' || p === 'pm' || (p === 'pre' && now.min >= 565);
+  if (busy && !(Date.now() - S.shownAt < MIN)) return;
+  try {
+    if (sessionStorage.getItem(SHELL_TRY) === want) return;
+    sessionStorage.setItem(SHELL_TRY, want);
+  } catch (e) { return; }
+  location.replace(location.pathname + '?v=' + want + location.hash);
+  return true;
+}
+
 function start() {
   S.ready = true;
   if (CFG.online) { $('gate').hidden = true; $('app').hidden = false; route(); }
@@ -233,6 +251,9 @@ if (CFG.online) {
   $('view').addEventListener('click', e => {
     if (e.target.id === 'view-retry') { S.pagesStale = true; route(); }
   });
+  // 刚打开、刚切回这一页的时刻：交易时间里只在这之后 1 分钟内换新版（upgrade）
+  S.shownAt = Date.now();
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) S.shownAt = Date.now(); });
 }
 
 async function boot() {

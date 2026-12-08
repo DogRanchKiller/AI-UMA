@@ -18,7 +18,9 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 from html import escape
 
 from . import assets, board, recap, report, viz, web
@@ -32,6 +34,7 @@ CFG = {'main': [[p, lo, hi] for p, _, lo, hi in board.RANGES],
        'turn': TURN, 'flat': FLAT, 'back': BACK, 'trig_note': report.TRIGGER_NOTE}
 TOC = (('now', '现在的盘面'), ('comments', '点评'), ('flow', '主板主力资金'), ('pools', '涨停和炸板'),
        ('list', '名单股'), ('links', '数据链路'), ('notes', '说明'))
+SHELL_SLOT = '@@shell@@'   # 线上页版本号的占位，page() 里换成摘要
 
 NOTES = [
     '数据：主力资金来自东方财富的分时资金接口，涨停、炸板、跌停来自东财的涨停池，名单股的价格和买卖盘来自腾讯行情。'
@@ -70,6 +73,9 @@ NOTES = [
 ONLINE_NOTES = [
     '名单、点评和其余栏目是电脑推到网站上的：页面平时 5 分钟看一次网站上有没有新的一版，9:25–9:35 每分钟看一次（电脑 9:26 推竞价后的一版）。'
     '页面顶上写着线上这一版几点更新；交易日 9:40 以后还没有今天的新版，最上面会提示，但这一页看不出电脑那边为什么没推。',
+    '页面本身的代码更新以后，开着的页面会自己重新载入一次换成新版，不用再输密码：开盘前、午休、收盘以后马上换；'
+    '交易时间（9:25–15:00）里正开着看的不打断，等午休、收盘，或者下次刚打开、刚切回这一页时再换。'
+    '重新载入以后，这一页内存里记下的涨停走势和「变化」对比从头记。',
 ]
 
 HEADER = ('<header class="top"><div><h1>盘中</h1><p>沪深主板的资金、涨停炸板和昨天的名单，交易时间每 1–2 分钟更新'
@@ -115,7 +121,8 @@ def page(data: dict | None = None, online: bool = False) -> str:
     # 数据里的 < 全部转义，名称或点评里有 </script> 也不会提前结束脚本
     embed = '' if online else ('<script type="application/json" id="page-data">'
                                + json.dumps(data, ensure_ascii=False).replace('<', '\\u003c') + '</script>\n')
-    return ('<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
+    cfg = {**CFG, 'online': online, **({'shell': SHELL_SLOT} if online else {})}
+    html = ('<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
             f'{web.VIEWPORT}\n'
             + ('<meta name="robots" content="noindex">\n' if online else '') +
             f'<title>盘中</title>\n<style>{web.CSS}{viz.CSS}{CSS}</style>\n</head>\n<body>\n{web.nav("盘中", online, TOC)}'
@@ -123,7 +130,18 @@ def page(data: dict | None = None, online: bool = False) -> str:
             f'{HEADER.format(meta=meta)}{GATE if online else ""}<div id="app"{" hidden" if online else ""}>\n{BODY.replace("{links}", links)}'
             f'<footer id="notes"><h2>说明</h2><ul>{notes}</ul></footer>\n</div>\n</main>\n{VIEW if online else ""}'
             f'{embed}<script>{web.NAV_SCRIPT}</script>\n{viz.tag()}'
-            f'<script>const CFG = {json.dumps({**CFG, "online": online})};\n{SCRIPT}</script>\n</body>\n</html>\n')
+            f'<script>const CFG = {json.dumps(cfg)};\n{SCRIPT}</script>\n</body>\n</html>\n')
+    if not online:
+        return html
+    # 版本号是页面其余内容的摘要，代码不变它就不变。online.site_files 把同一个号放进 data.json，
+    # 开着的旧页面看到对不上，就自己重新载入换成新版（live-boot.js 的 upgrade）
+    return html.replace(SHELL_SLOT, hashlib.sha256(html.encode('utf-8')).hexdigest()[:12], 1)
+
+
+def shell(html: str) -> str:
+    """线上页（page(online=True)）自带的版本号；找不到时是空串，开着的页面就不会自己换新，推送照常。"""
+    found = re.search(r'"shell": "([0-9a-f]{12})"', html)
+    return found[1] if found else ''
 
 
 # —— 页面脚本，分四段：取数、判断、显示、解密和启动 ——

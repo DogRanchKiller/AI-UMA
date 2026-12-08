@@ -265,6 +265,7 @@ const refreshAll = () => { for (const k in LOADERS) run(k); };
 function tick() {
   lockButton();
   if (document.hidden || !S.ready) return;
+  if (upgrade()) return;          // 线上页正在换新版（live-boot.js）：这一轮不再取数
   const now = Date.now(), clock = bj(now), marketOpen = Object.keys(LOADERS).some(k => S[k].day === clock.day);
   const minute = Math.floor(now / MIN);
   if (minute !== S.statusMinute) { S.statusMinute = minute; statusBox(); }
