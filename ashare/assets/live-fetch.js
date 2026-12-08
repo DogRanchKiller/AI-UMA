@@ -14,6 +14,8 @@ const INDEX = [['sh000001', '上证'], ['sz399001', '深成'], ['sz399006', '创
 // 上一交易日的两市分时成交额（腾讯指数五日分时，上证、深成各 1 个请求），每个交易日取到一次就不再取，只放内存
 const BASE = 'https://web.ifzq.gtimg.cn/appstock/app/day/query?code=';
 const H8 = 8 * 3600e3, DAY = 86400e3, MIN = 60e3;
+// 东财会拦请求太多的设备：资金和池子每 2 分钟取一次，取不到时最慢 30 分钟再试；腾讯的名单行情每分钟一次，最慢 10 分钟
+const EVERY = {flow: 2 * MIN, pools: 2 * MIN, quotes: MIN}, SLOWEST = {flow: 30 * MIN, pools: 30 * MIN, quotes: 10 * MIN};
 const WEEK = '日一二三四五六';
 const SOURCES = {flow: ['资金', '东财'], pools: ['涨停池', '东财'], quotes: ['名单行情', '腾讯']};
 const $ = id => document.getElementById(id);
@@ -48,7 +50,7 @@ function nextAt(ms, day, k) {
   }
   if (p === 'pre') return ms < open - early ? open - early : open;
   if (p === 'lunch') return ms - t + 780 * MIN + 5e3;
-  return ms - t % MIN + MIN + 5e3;                             // 下一分钟的第 5 秒
+  return ms - t % EVERY[k] + EVERY[k] + 5e3;                   // 下一个整分钟（东财的两样是整 2 分钟）的第 5 秒
 }
 
 async function get(url, gbk) {
@@ -230,7 +232,7 @@ function why(e, k) {
   return '连不上' + host + '（可能断网，或者' + host + '暂时拦了这台设备的请求）';
 }
 
-// 取数中、或者手动刷新后 60 秒内，按钮不能点：连点会超出每分钟 6 个请求，东财会拦
+// 取数中、或者手动刷新后 2 分钟内，按钮不能点：连点会超出东财每 2 分钟 5 个请求，东财会拦
 const lockButton = () => { $('refresh').disabled = Object.keys(LOADERS).some(k => S[k].busy) || Date.now() < S.lock; };
 
 async function run(k) {
@@ -242,15 +244,15 @@ async function run(k) {
     const got = await LOADERS[k]();
     if (got.day !== s.day) s.hist = [];
     Object.assign(s, got, {fails: 0, error: '', at: Date.now()});
-    // 切回前台补取过一次的，下一次至少隔 50 秒（不然紧接着又到整分钟点，一分钟里发两轮）；之后回到每分钟第 5 秒
-    s.next = Math.max(nextAt(s.at, s.day, k), s.at + 50e3);
+    // 切回前台补取过一次的，下一次至少隔一轮少 10 秒（不然紧接着又到整点，一轮里发两次）；之后回到整点的第 5 秒
+    s.next = Math.max(nextAt(s.at, s.day, k), s.at + EVERY[k] - 10e3);
     remember(k);
     if (k === 'quotes') wantBase();
   } catch (e) {
     s.fails += 1;
     s.error = why(e, k);
     // 取不到不等于休市：按手上没有数据排下一次，不然 9:35 以后断一次网就要等到下一个交易日
-    s.next = Math.max(nextAt(Date.now(), '', k), Date.now() + Math.min(MIN * 2 ** (s.fails - 1), 10 * MIN));
+    s.next = Math.max(nextAt(Date.now(), '', k), Date.now() + Math.min(EVERY[k] * 2 ** (s.fails - 1), SLOWEST[k]));
   }
   s.busy = false;
   lockButton();
@@ -278,7 +280,7 @@ function tick() {
 }
 
 // 线上版多久重取一次 data.json：平时 5 分钟；周一到周五 9:25–9:35（电脑推竞价表）每分钟一次。
-// 取的是 GitHub Pages 上的静态文件，不是行情接口，不占每分钟 6 个请求
+// 取的是 GitHub Pages 上的静态文件，不是行情接口，不算在东财、腾讯的请求里
 function dataEvery(ms) {
   const now = bj(ms);
   return phase(now) !== 'closed' && now.min >= 565 && now.min < 575 ? MIN : 5 * MIN;

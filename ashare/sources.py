@@ -31,7 +31,6 @@ SNAP_FIELDS = {
 }
 NUMERIC = ('close', 'pct', 'open', 'high', 'low', 'preclose', 'volume', 'amount', 'turnover', 'vol_ratio', 'net_main')
 BATCH = 500
-PAUSE = 0.3
 
 
 def _ulist(secids: list[str]) -> list[dict]:
@@ -40,12 +39,11 @@ def _ulist(secids: list[str]) -> list[dict]:
 
 
 def snapshot(secids: list[str] | None = None) -> pd.DataFrame:
-    """主板个股快照。停牌、退市（无报价）的行去掉。trade_date 是行情所属交易日。"""
+    """主板个股快照。停牌、退市（无报价）的行去掉。trade_date 是行情所属交易日。
+    一批一批顺序取，批与批之间由 net.get_json 隔开（东财两个请求至少隔 1 秒）。"""
     secids = secids or board.all_secids()
     rows = []
     for i in range(0, len(secids), BATCH):
-        if i:
-            time.sleep(PAUSE)  # 东财对短时间连发的请求会断开连接，一批一批慢慢取
         rows += _ulist(secids[i:i + BATCH])
     df = pd.DataFrame(rows).rename(columns=SNAP_FIELDS)
     if df.empty:

@@ -40,7 +40,7 @@ function page(t) {
   q.document.hidden=true;q.time('10:03:55');q.ev('tick()');await flush();o.hiddenRequests=q.requests()-count;
   q.document.hidden=false;q.listeners.visibilitychange();await flush();q.time('10:04:05');q.ev('tick()');await flush();
   o.wakeRequests=q.requests()-count;
-  q.time('10:10:05');q.listeners.refreshclick();await flush();q.advance(59999);q.ev('lockButton()');o.buttonLocks=[q.els.refresh.disabled];
+  q.time('10:10:05');q.listeners.refreshclick();await flush();q.advance(119999);q.ev('lockButton()');o.buttonLocks=[q.els.refresh.disabled];
   q.advance(1);q.ev('lockButton()');o.buttonLocks.push(q.els.refresh.disabled);
   const r=page('10:00:05');r.fail(true);o.delays=[];
   for(let i=0;i<6;i++){await r.ev('run("flow")');const wait=r.ev('S.flow.next-Date.now()');o.delays.push(wait/60000);r.advance(wait);}

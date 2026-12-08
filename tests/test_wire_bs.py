@@ -39,6 +39,21 @@ def test_disconnect_keeps_rows_and_progress_together(monkeypatch):
     assert done == set(codes)
 
 
+def test_whole_day_goes_straight_to_baostock(monkeypatch):
+    """电脑漏开一个交易日，要补几千只：不逐只请求东财，全用 BaoStock。"""
+    day = date(2026, 12, 4)
+    codes = [f'sh{600000 + n}' for n in range(bars.EM_MAX + 1)]
+    def query(code, fields, **kw):
+        ticks = iter([True, False])
+        return SimpleNamespace(error_code='0', next=lambda: next(ticks), get_row_data=lambda:
+                               [code, str(day), '10', '11', '9', '10', '10', '100', '1000', '1'])
+    monkeypatch.setattr(sources, 'kline', lambda *a: pytest.fail('整天补日线不该请求东财'))
+    monkeypatch.setattr(bars, 'bs_session', lambda: nullcontext(SimpleNamespace(query_history_k_data_plus=query)))
+    done, logs = set(), []
+    assert bars.fetch_days(codes, day, day, logs.append, completed=done).code.tolist() == codes
+    assert done == set(codes) and '直接用 BaoStock' in logs[0]
+
+
 @pytest.mark.parametrize('high,prev,volume,status,ipo,expected', [
     ('9','10','100','1',False,None), ('inf','10','100','1',False,None),
     ('11','','100','1',False,None), ('11','','100','1',True,1),

@@ -2,7 +2,8 @@
 
 - 起步：从 data/raw/baostock_raw_v1 取最近一段（seed）。
 - 每天收盘：把当天快照并进来（upsert）。
-- 缺了某些交易日（电脑没开）：fill_gaps 逐只补，先东财日线、失败再 BaoStock。
+- 缺了某些交易日（电脑没开）：fetch_days 补。只补几只时先东财日线、失败再 BaoStock；
+  整天缺（超过 EM_MAX 只）直接用 BaoStock，不逐只连发几千个东财请求。
 
 复权因子沿用 BaoStock 的后复权口径：除权日 adj 乘以「前一日收盘 / 当日昨收」，
 其余日子不变。复权价 = 不复权价 × adj，只用于均线、新高这类跨日比较；
@@ -24,6 +25,7 @@ from .net import repair_deadline
 
 COLS = ['date', 'code', 'open', 'high', 'low', 'close', 'preclose', 'volume', 'amount', 'adj']
 PRICE = ['open', 'high', 'low', 'close']
+EM_MAX = 50   # 一次要补的超过这么多只就不请求东财，全用 BaoStock
 
 
 def load(path=None) -> pd.DataFrame:
@@ -159,12 +161,12 @@ def holes(df: pd.DataFrame, trade_days: list[date]) -> list[tuple[str, date, dat
 
 
 def fetch_days(codes: list[str], beg: date, end: date, log=print, *, deadline=float('inf'), completed=None) -> pd.DataFrame:
-    """逐只补 [beg, end] 的日线：先东财，连续失败后整批改用 BaoStock。"""
+    """逐只补 [beg, end] 的日线：不超过 EM_MAX 只时先东财，连续失败后整批改用 BaoStock；超过就全用 BaoStock。"""
     from . import sources
 
     parts, em_failures = [], 0
     todo = list(codes)
-    for i, code in enumerate(list(todo)):
+    for code in list(todo) if len(todo) <= EM_MAX else []:
         if em_failures >= 5 or monotonic() >= deadline:
             break
         token = repair_deadline.set(deadline)
@@ -178,10 +180,9 @@ def fetch_days(codes: list[str], beg: date, end: date, log=print, *, deadline=fl
             em_failures += 1
         finally:
             repair_deadline.reset(token)
-        if i and i % 500 == 0:
-            log(f'  东财日线 {i}/{len(codes)}')
     if todo and monotonic() < deadline:
-        log(f'  东财日线不可用，改用 BaoStock 补 {len(todo)} 只（每只约 0.7 秒）')
+        log(f'  东财日线不可用，改用 BaoStock 补 {len(todo)} 只（每只约 0.7 秒）' if len(codes) <= EM_MAX else
+            f'  要补 {len(todo)} 只，直接用 BaoStock（每只约 0.7 秒），不逐只请求东财')
         try:
             parts.append(_baostock_days(todo, beg, end, log, deadline=deadline, completed=completed))
         except OSError as exc:

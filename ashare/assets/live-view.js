@@ -6,8 +6,8 @@ function statusBox() {
   const latest = keys.map(k => S[k].day).filter(Boolean).sort().pop() || '', live = latest === now.day;
   let text;
   if (!latest) text = keys.some(k => S[k].busy) ? '正在取数…' : '还没取到数据';
-  else if (live) text = trading ? '交易中，每分钟更新' : p === 'lunch' ? '午休 · 13:00 以后接着更新' :
-                        p === 'pre' ? (auction(S.quotes) ? '集合竞价已出' : '还没开盘') + ' · 9:30 以后每分钟更新' : '已收盘';
+  else if (live) text = trading ? '交易中，名单每分钟、资金和池子每 2 分钟更新' : p === 'lunch' ? '午休 · 13:00 以后接着更新' :
+                        p === 'pre' ? (auction(S.quotes) ? '集合竞价已出' : '还没开盘') + ' · 9:30 开始更新' : '已收盘';
   else if (p === 'pre' || (trading && now.min < 575)) {
     text = (p === 'pre' ? '还没开盘' : '等今天第一分钟的数据') + ' · 先显示 ' + md(latest) + ' 的数据';
   } else if (p === 'closed' || keys.some(k => S[k].day && S[k].at && bj(S[k].at).day === now.day && bj(S[k].at).min >= 575)) {
@@ -43,7 +43,7 @@ function sentLate() {
 }
 
 // 数据链路图：每一路取数的结果；名单过期（电脑端盘后没跑出来）或线上 data.json 解不开也算断
-const LINK_RATE = {flow: '每分钟 2 个请求', pools: '每分钟 3 个请求', quotes: '每分钟 1 个请求'};
+const LINK_RATE = {flow: '每 2 分钟 2 个请求', pools: '每 2 分钟 3 个请求', quotes: '每分钟 1 个请求'};
 function linkState(k) {
   const s = S[k], now = bj(Date.now());
   if (k === 'quotes' && !uniqueRows().length) return ['idle', '名单是空的，没有要取的股票'];
@@ -429,7 +429,7 @@ box.addEventListener('pointerdown', point);
 // 手指离开屏幕后读数留着，鼠标移出才回到最新一分钟
 box.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') { S.hover = -1; tip(-1); } });
 $('refresh').addEventListener('click', () => {
-  S.lock = Date.now() + 60e3;
+  S.lock = Date.now() + EVERY.flow;
   refreshAll();
   if (CFG.online && S.key) reloadData();
 });

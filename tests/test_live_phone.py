@@ -95,6 +95,14 @@ def test_opened_after_0925_waits_for_the_open(tmp_path):
 
 
 @node
+def test_eastmoney_every_two_minutes_quotes_every_minute(tmp_path):
+    x = _run(tmp_path, 'const TIMES = ["09:31:05", "09:32:04", "09:32:05", "09:33:05", "09:34:05"];' + COUNT,
+             at='2026-12-07T09:30:05')
+    assert x == {'open': ALL6, '09:31:05': 'quotes', '09:32:04': '-', '09:32:05': ALL6, '09:33:05': 'quotes',
+                 '09:34:05': ALL6}
+
+
+@node
 def test_next_trading_day_schedule(tmp_path):
     x = _run(tmp_path, '''
       const iso = ms => new Date(ms + 8 * 3600e3).toISOString().slice(0, 19);
@@ -120,7 +128,7 @@ def test_auction_columns_only_between_0925_and_0930(tmp_path):
     assert '<td title="竞价成交 1200万，昨日成交 2.00亿">6.0%</td>' in rows['甲']       # 1.2e7 ÷ 2e8
     assert '<td title="竞价成交 300万">—</td>' in rows['乙']                           # 名单里没有成交额
     assert '腾讯行情 09:25:05（集合竞价）' in auc['note']
-    assert auc['status'] == '集合竞价已出 · 9:30 以后每分钟更新'
+    assert auc['status'] == '集合竞价已出 · 9:30 开始更新'
     assert '竞价高开 1、低开 1' in auc['lines'][0] and auc['lines'][1] == '竞价涨停 0 只，竞价跌停 0 只。'
     assert '<th>涨跌</th>' in opened['body'] and '占昨日成交' not in opened['body']
     assert '集合竞价' not in opened['note'] and '：涨 1、跌 1' in opened['lines'][0]

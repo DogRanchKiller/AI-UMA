@@ -37,7 +37,7 @@ def test_one_late_source_recovers_when_market_open(observations):
 def test_calendar_and_backoff(observations):
     o = observations
     assert o['phases'] == ['pre','pre','pre','am','am','lunch','pm','pm','post','closed']
-    assert o['delays'] == [1,2,4,8,10,10]
+    assert o['delays'] == [2,4,8,16,30,30]                   # 东财资金：2 分钟起翻倍，最慢 30 分钟
     assert o['recovered'] == [0,'']
     assert o['buttonLocks'] == [True,False]
     assert o['hiddenRequests'] == 0

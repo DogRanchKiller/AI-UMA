@@ -98,7 +98,7 @@ def pipeline(status: dict, row: dict | None, themes_ok: bool | None) -> dict:
     return {'kind': 'links', 'nodes': nodes, 'edges': [list(e) for e in EDGES], 'layers': layers}
 
 
-LIVE = (('flow', '东财资金', '每分钟 2 个请求', [-2.2, 0, -0.95]), ('pools', '东财涨停池', '每分钟 3 个请求', [-2.2, 0, 1.5]),
+LIVE = (('flow', '东财资金', '每 2 分钟 2 个请求', [-2.2, 0, -0.95]), ('pools', '东财涨停池', '每 2 分钟 3 个请求', [-2.2, 0, 1.5]),
         ('quotes', '腾讯行情', '每分钟 1 个请求', [2.2, 0, -0.95]), ('list', '电脑端复盘', '名单和情绪对照', [2.2, 0, 1.5]))
 
 
