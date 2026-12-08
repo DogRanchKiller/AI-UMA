@@ -98,7 +98,7 @@ function step(d) {
 }
 
 document.addEventListener('click', e => {
-  if (!DLG || e.target.closest('button[data-sort], button[data-more], button[data-rows], button[data-ind], a, dialog')) return;
+  if (!DLG || e.target.closest('button[data-sort], button[data-more], button[data-rows], button[data-ind], a, dialog, input')) return;
   const el = e.target.closest('[data-code]');
   if (!el || !CARDS[el.dataset.code]) return;
   const scope = el.closest('tbody, .fgrp') || document;

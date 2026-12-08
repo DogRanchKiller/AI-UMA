@@ -49,14 +49,19 @@ def _hist_chart(rows: list[dict]) -> str:
     g = []
     for i, r in enumerate(rows):
         x = i * w + 3
-        zt, dt = r.get('zt') or 0, r.get('dt') or 0
-        hz, hd = zt / peak * (top - 16), dt / peak * (bottom - 6)
+        zt, dt = r.get('zt'), r.get('dt')
+        hz, hd = (zt or 0) / peak * (top - 16), (dt or 0) / peak * (bottom - 6)
         mood = MOOD_CLASS.get(r.get('mood'), 'gray')
-        g.append(f'<g><title>{_e(r["day"])} {_e(r.get("mood") or "")}：涨停 {zt}，'
-                 f'跌停 {report._num(r.get("dt"), "{:.0f}", "没取到")}</title>'
-                 f'<rect class="up" x="{x}" y="{top - hz:.1f}" width="{w - 6}" height="{hz:.1f}" rx="2"/>'
-                 f'<rect class="down" x="{x}" y="{top + 1}" width="{w - 6}" height="{hd:.1f}" rx="2"/>'
-                 f'<text x="{x + (w - 6) / 2}" y="{top - hz - 3:.1f}">{zt}</text>'
+        # 没取到的那天画虚线空框、写「缺」，和真的 0 家分开（手机上没有悬停提示可看）
+        up = (f'<rect class="up" x="{x}" y="{top - hz:.1f}" width="{w - 6}" height="{hz:.1f}" rx="2"/>'
+              f'<text x="{x + (w - 6) / 2}" y="{top - hz - 3:.1f}">{zt}</text>' if zt is not None else
+              f'<rect class="miss" x="{x}" y="{top - 24}" width="{w - 6}" height="24" rx="2"/>'
+              f'<text x="{x + (w - 6) / 2}" y="{top - 27}">缺</text>')
+        down = (f'<rect class="down" x="{x}" y="{top + 1}" width="{w - 6}" height="{hd:.1f}" rx="2"/>' if dt is not None else
+                f'<rect class="miss" x="{x}" y="{top + 1}" width="{w - 6}" height="16" rx="2"/>'
+                f'<text x="{x + (w - 6) / 2}" y="{top + 28}">缺</text>')
+        g.append(f'<g><title>{_e(r["day"])} {_e(r.get("mood") or "")}：涨停 {report._num(zt, "{:.0f}", "没取到")}，'
+                 f'跌停 {report._num(dt, "{:.0f}", "没取到")}</title>{up}{down}'
                  f'<rect class="m {mood}" x="{x}" y="{top + bottom + 4}" width="{w - 6}" height="6" rx="3"/></g>')
     step = max(1, len(rows) // 6)
     labels = ''.join(f'<text class="d" x="{i * w + w / 2}" y="{top + bottom + 24}">{rows[i]["day"][5:]}</text>'
@@ -64,7 +69,9 @@ def _hist_chart(rows: list[dict]) -> str:
     return (f'<div class="panel pad hchart"><svg viewBox="0 0 {width} {top + bottom + 30}" style="max-width:{len(rows) * 40}px" '
             f'role="img" aria-label="每天涨停、跌停家数和情绪"><line x1="0" x2="{width}" y1="{top + .5}" y2="{top + .5}"/>'
             f'{"".join(g)}{labels}</svg><p class="legend"><i class="up"></i>涨停家数<i class="down"></i>跌停家数'
-            '<i class="m"></i>情绪（红偏强、黄一般、绿偏弱）</p></div>')
+            '<i class="m"></i>情绪（红偏强、黄一般、绿偏弱）'
+            + ('<i class="miss"></i>虚线框 = 那天没取到，不是 0 家' if any(r.get('zt') is None or r.get('dt') is None for r in rows) else '')
+            + '</p></div>')
 
 
 SOURCE_KIND = {'rebuilt': '池子重建', 'bars': '日线推算', 'ths': '同花顺池子', 'incomplete': '池子不全'}

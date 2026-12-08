@@ -431,6 +431,7 @@ def test_auction_table_capped_per_list(env, monkeypatch):
     head = (env / '复盘' / '最新.md').read_text(encoding='utf-8').split('**今天情绪')[0]
     assert sum(line.startswith('| 首板 |') for line in head.splitlines()) == 1
     assert '一共 2 只' in head
+    assert '| 昨首板 | 2 | 2 | 0 | 0 | 1 | +0.50% |' in head        # 分档按昨晚全部首板算，不受 SHOW 截断
     assert len(pd.read_csv(env / 'data' / 'daily' / str(nxt) / 'auction_picks.csv')) == 2
 
 

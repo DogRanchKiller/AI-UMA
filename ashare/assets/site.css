@@ -92,6 +92,15 @@ tbody tr.first:first-child>*{border-top:0}
 .days .d small{margin-left:4px;color:var(--text3)}
 .days .n{font-weight:600;white-space:nowrap}
 .days a{margin-left:auto;font-size:14px;white-space:nowrap;padding:4px 2px}
+.kpi.wide{grid-column:span 2}
+.pick-cb{width:18px;height:18px;margin:0 8px 0 0;vertical-align:-3px;accent-color:var(--accent);cursor:pointer}
+.picked{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px;font-size:14px;color:var(--text2)}
+.jump{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:12px 20px 14px;border-top:1px solid var(--line)}
+.jump .k{color:var(--text2);font-size:13px;white-space:nowrap;margin-right:4px}
+.jump button{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:0 14px;border:0;border-radius:999px;
+  background:var(--fill2);color:var(--text);font:inherit;font-size:15px;cursor:pointer}
+.jump button b{font-weight:600;color:var(--accent)}
+.jump button:hover{background:var(--fill)}
 .trend th,.trend td{text-align:center;padding:9px 12px}
 .trend tbody th{text-align:left;color:var(--text2);font-weight:400;font-size:13px;width:96px}
 .trend thead th small{display:block;font-size:12px;color:var(--text3);font-weight:400}
@@ -127,6 +136,8 @@ tbody tr.first:first-child>*{border-top:0}
 th.why,td.why{text-align:left;white-space:normal;min-width:9em;max-width:15em}
 td.why{color:var(--text2);font-size:13px;line-height:1.45}
 td.why span{white-space:nowrap}
+td.why .why-rest{display:none}
+td.why .why-n{margin-left:4px;color:var(--text3);font-size:12px;white-space:nowrap}
 .tag{display:inline-block;padding:2px 8px;border-radius:6px;background:var(--fill);color:var(--text);font-size:12.5px;white-space:nowrap}
 td.trig small{color:var(--text3);font-size:12.5px}
 .auction .tbl{box-shadow:inset 0 0 0 1px rgba(255,159,10,.45)}
@@ -253,6 +264,7 @@ dialog.card::backdrop{background:rgba(0,0,0,.55);-webkit-backdrop-filter:blur(6p
 .legend i{display:inline-block;width:12px;height:3px;border-radius:2px;vertical-align:middle;margin:0 4px 0 10px}
 .legend i:first-child{margin-left:0}
 .legend i.up{background:var(--up);height:8px}.legend i.down{background:var(--down);height:8px}.legend i.m{background:var(--mid);height:6px}
+.legend i.miss{height:8px;border:1px dashed var(--text3);box-sizing:border-box}
 .chips{list-style:none;margin:12px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:6px}
 .chips li{background:var(--fill2);border-radius:999px;padding:3px 10px;font-size:13px;color:var(--text2)}
 .chips li.up{color:var(--up)}.chips li.down{color:var(--down)}
@@ -271,6 +283,7 @@ dialog.card::backdrop{background:rgba(0,0,0,.55);-webkit-backdrop-filter:blur(6p
 .hchart svg{display:block;width:100%;height:auto}
 .hchart line{stroke:var(--line2)}
 .hchart rect.up{fill:var(--up)}.hchart rect.down{fill:var(--down)}
+.hchart rect.miss{fill:none;stroke:var(--text3);stroke-width:1;stroke-dasharray:3 2}
 .hchart rect.m{fill:var(--text3)}.hchart rect.m.up{fill:var(--up)}.hchart rect.m.down{fill:var(--down)}.hchart rect.m.mid{fill:var(--mid)}
 .hchart text{fill:var(--text3);font-size:8px;text-anchor:middle}
 .hist{margin-top:14px}
@@ -299,6 +312,7 @@ dialog.card::backdrop{background:rgba(0,0,0,.55);-webkit-backdrop-filter:blur(6p
 .ptrades td.why{text-align:left;white-space:normal;min-width:14em;max-width:26em;color:var(--text2);font-size:13px}
 .ptrades td.why small{display:block;color:var(--mid);margin-top:2px}
 .ptrades th.why{text-align:left}
+.ptrades td small.fee{display:block;color:var(--text3);font-size:12px;font-weight:400}
 .prules{margin:0;padding:14px 20px 14px 36px;background:var(--panel);border-radius:var(--r);color:var(--text2);font-size:14px;line-height:1.6}
 .prules li+li{margin-top:6px}
 .hist td.name small{margin-left:4px;color:var(--text3)}
@@ -337,6 +351,11 @@ h2{font-size:20px}
 .t5:not(.open) li:nth-child(n+4){display:none}
 .t5 .t5-more{display:inline-block}
 .days{padding:12px 12px}.days ol{gap:4px}.days li{padding:6px 2px;font-size:13px}.days .d small{display:none}
+.jump{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;padding:12px}
+.hero>.jump{order:1}.hero>.kpis{order:2}.hero>.days{order:3}   /* 手机首屏放不下整块：名单入口提到情绪下面 */
+.jump .k{grid-column:1/-1}
+.jump button{min-height:44px;flex-direction:column;justify-content:center;gap:0;padding:4px 2px;border-radius:var(--r2);font-size:14px}
+.jump button b{font-size:17px}
 .trend th,.trend td{padding:7px 4px;font-size:13px}.trend tbody th{white-space:normal;word-break:keep-all;width:4em;padding-left:12px}
 th,td{padding:9px 10px}
 td.name,th.name{position:sticky;left:0;z-index:1;background:var(--panel)}
@@ -346,6 +365,7 @@ td.name,th.name{position:sticky;left:0;z-index:1;background:var(--panel)}
 dialog.card{width:100%;max-width:none;margin:auto 0 0;border-radius:16px 16px 0 0;max-height:92dvh}
 .card-in::before{content:"";display:block;width:36px;height:5px;border-radius:3px;background:rgba(235,235,245,.3);margin:0 auto 10px}
 .list .tbl-rows{overflow:visible;background:none;border-radius:0}
+.pick-cb{width:22px;height:22px;margin-right:10px;vertical-align:-5px}
 .list table.sortable{display:block}
 .list table.sortable thead{display:block}
 .list table.sortable thead tr{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;margin:0 -16px;padding:0 16px 10px}

@@ -73,6 +73,28 @@ async function copyCodes() {
   const box = document.getElementById('l-' + F.tab), msg = document.getElementById('lt-copy');
   const codes = box ? [...box.querySelectorAll('tbody tr')].filter(hit).map(tr => tr.dataset.code.slice(2)) : [];
   if (!codes.length) { msg.textContent = '这张名单没有符合条件的，没复制'; return; }
+  copyText(codes, msg);
+}
+
+// —— 勾选：看完一只顺手勾上，跨名单同一只票一起勾，「复制所选」按勾的先后一次复制。只在这次打开的页面里记着，刷新就没了 ——
+const PICKED = [];
+function syncPicked() {
+  document.querySelectorAll('.pick-cb').forEach(cb => { cb.checked = PICKED.includes(cb.closest('tr').dataset.code); });
+  const bar = document.getElementById('lt-picked');
+  if (!bar) return;
+  bar.hidden = !PICKED.length;
+  document.getElementById('lt-picked-n').textContent = '已选 ' + PICKED.length + ' 只';
+}
+document.addEventListener('change', e => {
+  const cb = e.target.closest('.pick-cb');
+  if (!cb) return;
+  const code = cb.closest('tr').dataset.code, i = PICKED.indexOf(code);
+  if (cb.checked && i < 0) PICKED.push(code);
+  if (!cb.checked && i >= 0) PICKED.splice(i, 1);
+  syncPicked();
+});
+
+async function copyText(codes, msg) {
   const text = codes.join('\n');
   let ok = false;
   try { await navigator.clipboard.writeText(text); ok = true; } catch (err) {
@@ -99,6 +121,8 @@ if (LT) {
     if (t) { F.tab = t.dataset.tab; applyLists(); }
     if (e.target.closest('[data-f=reset]')) { setFilter('ind', ''); setFilter('flow', ''); setFilter('q', ''); }
     if (e.target.closest('[data-f=copy]')) copyCodes();
+    if (e.target.closest('[data-f=copy-picked]')) copyText(PICKED.map(c => c.slice(2)), document.getElementById('lt-copy'));
+    if (e.target.closest('[data-f=clear-picked]')) { PICKED.length = 0; syncPicked(); document.getElementById('lt-copy').textContent = ''; }
   });
   LT.addEventListener('keydown', e => {
     const t = e.target.closest('[role=tab]');
@@ -115,6 +139,13 @@ if (LT) {
 document.addEventListener('click', e => {
   const more = e.target.closest('[data-rows]');
   if (more) { const k = more.closest('.list').dataset.list; OPEN[k] = !OPEN[k]; applyLists(); return; }
+  const jump = e.target.closest('button[data-jump]');
+  if (jump && LT) {
+    F.tab = jump.dataset.jump;
+    applyLists();
+    document.getElementById('lists').scrollIntoView({behavior: 'smooth', block: 'start'});
+    return;
+  }
   const ind = e.target.closest('button[data-ind]');
   if (ind && LT) {
     F.tab = 'all';

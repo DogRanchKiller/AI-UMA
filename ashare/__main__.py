@@ -50,6 +50,12 @@ def main(argv=None) -> int:
         try:
             if args.operation == 'order':
                 print(paper.order(args.file, print))
+                # 锁单以后马上重出模拟页，不然要等第二天收盘结算，当晚页面一直写「还没有单子」
+                try:
+                    paper.settle(print)
+                    daily.refresh_live()
+                except Exception as exc:
+                    print(f'单子已收下，重出模拟页失败：{exc}', file=sys.stderr)
             elif args.operation == 'pack':
                 print(paper.pack())
             else:

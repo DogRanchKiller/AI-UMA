@@ -1110,10 +1110,11 @@ def auction(now: datetime | None = None, *, clock=datetime.now) -> date:
     shown.attrs['excluded_st'] = excluded_st
     previous = json.loads((paths.day_dir(prev) / 'summary.json').read_text(encoding='utf-8'))
     hints = frozen.passed_hints(frozen.load(), previous.get('mood'), set(shown['list']))
-    section = report.auction_section(str(day), shown, hints, total=len(rows))
+    tiers = report.auction_tiers(picks, snap)
+    section = report.auction_section(str(day), shown, hints, total=len(rows), tiers=tiers)
     base = md.read_text(encoding='utf-8')
     title, rest = base.split('\n', 1)
-    auction_html = web.auction_section(str(day), shown, hints, total=len(rows))
+    auction_html = web.auction_section(str(day), shown, hints, total=len(rows), tiers=tiers)
     page = html.read_text(encoding='utf-8').replace(web.AUCTION_SLOT, auction_html, 1)
     _latest('\n'.join([title, '', *section, rest.lstrip('\n')]), page)
     _request_refresh()

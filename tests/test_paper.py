@@ -210,6 +210,8 @@ paths.BARS = paths.DATA / 'bars.csv.gz'
 paper.net.get_json = lambda *args: {'data': {'sh000300': {'day': []}}}
 paths.DAILY = root / 'daily'
 paths.REPORTS = root / 'reports'
+paths.SITE = root / 'site'          # 交单后会重出模拟页、打包线上页：不碰正式的线上副本
+paths.SITE_KEY = root / 'site_key.json'
 paper._now = lambda: datetime.fromisoformat('2026-12-08T18:20:00+08:00')
 ''', encoding='utf-8')
     env = dict(os.environ, PYTHONIOENCODING='gbk', PYTHONPATH=os.pathsep.join(
@@ -222,6 +224,8 @@ paper._now = lambda: datetime.fromisoformat('2026-12-08T18:20:00+08:00')
     (site / rel).write_text(json.dumps(draft(buy())))
     result = subprocess.run([*cmd, 'order', rel], **options)
     assert result.returncode == 0 and '单子收下了' in result.stdout
+    page = (site / 'reports' / '模拟.html').read_text(encoding='utf-8')
+    assert '还没有单子' not in page and '2026-12-08' in page
     repeat = subprocess.run([*cmd, 'order', rel], **options)
     assert repeat.returncode == 1 and '已经交单' in repeat.stderr
 
@@ -637,3 +641,124 @@ def test_pack_without_current_local_day(market, monkeypatch):
     with pytest.raises(daily.Skip, match='缺今天的市场日线'):
         paper.pack()
     assert not (paths.PAPER/'inputs'/DAYS[1]).exists()
+
+
+def test_curve_breaks_at_missing_index_and_names_last_day():
+    from ashare import web_paper
+    days = ['2026-12-09', '2026-12-10', '2026-12-11', '2026-12-14']
+    L = dict(account=dict(capital=20000, end_n=120), days=days, agent=dict(equity=[20000]*4),
+             hs300=[20000, None, 20100, None], shadow={}, verdict={})
+    curve = web_paper._paper_curve(L)
+    assert curve.count('<polyline class="hs300"') == 2 and curve.count('<polyline class="agent"') == 1
+    assert '12-14 缺，这是 12-11 的' in web_paper._paper_kpis(L)
+
+
+def test_history_chart_draws_missing_not_zero():
+    from ashare import web_history
+    rows = [dict(day='2026-12-04', zt=32, dt=None, mood='偏弱'), dict(day='2026-12-07', zt=47, dt=41, mood='一般')]
+    svg = web_history._hist_chart(rows)
+    assert svg.count('<rect class="miss"') == 1 and '跌停 没取到' in svg and '不是 0 家' in svg
+    assert 'class="miss"' not in web_history._hist_chart(rows[1:])
+
+
+def test_trades_pair_with_mechanical_and_show_fees():
+    from ashare import web_paper
+    quotes, leg = [(10, 10, 10, 10), (10, 10.5, 10, 10), (10, 10, 10, 10.1)], buy(max_days=2)
+    agent, mirror = run(quotes, leg, sell=True)['trades'], run(quotes, leg, sell=True, mechanical=True)['trades']
+    assert (agent[0]['pnl'], mirror[0]['pnl']) == (9.47, -0.53)      # agent 10.2 限价卖，机械第 2 天到期按收盘 10.1
+    html = web_paper._paper_trades(agent, mirror)
+    assert '到期' in html and 'agent 多 <span class="up">+10</span> 元' in html and '费 10.53（1.05%）' in html
+    assert '没买到' in web_paper._paper_trades(agent, [dict(mirror[0], buy_price=None, status='没买到：现金不足')])
+    held = run(quotes[:2], leg, sell=True, mechanical=True)['trades']
+    assert '拿着' in web_paper._paper_trades(agent, held) and 'agent 多' not in web_paper._paper_trades(agent, held)
+
+
+def test_zero_settled_days_do_not_show_rank():
+    from ashare import web_paper
+    L = dict(account=dict(capital=20000, end_n=120), days=[], agent={}, shadow=dict(final=[20000]*200),
+             verdict=dict(account=dict(k_min=200, k_max=200, round_trips=0), ranking={}))
+    L['verdict']['account']['text'] = '第 0 / 120 天……200 个替身里有 200 个不低于 A1'
+    html = web_paper._paper_kpis(L)
+    assert '还没有结算日' in html and '200<small' not in html and '200 个不低于' not in html
+
+
+# 下面几条只锁住现有结算口径（12-09 同类项目借鉴 B 部分第 2 条），不改 paper.py。
+FIVE = DAYS + ['2026-12-14']
+
+
+def bars_of(rows, days=FIVE):
+    """rows: 每天 (开, 高, 低, 收)；None 表示那天没有行情。第一天是信号日。"""
+    kept = [(d, r) for d, r in zip(days, rows) if r is not None]
+    op, high, low, close = zip(*(r for _, r in kept))
+    frame = make_bars(A, list(close), opens=list(op), highs=list(high), lows=list(low), days=[d for d, _ in kept])
+    return {(r['date'], A): r for r in frame.to_dict('records')}
+
+
+@pytest.mark.parametrize('base,low,limit,bought', [
+    (1.50, 1.50, 1.50, 1.50),     # 0.3% 阈值 1.4955 四舍五入到 1.50：碰价就成交
+    (1.67, 1.67, 1.67, None),     # 1.66499 → 1.66，要再低一分
+    (1.67, 1.66, 1.67, 1.67),
+])
+def test_cheap_limit_buy_threshold_rounds_to_cent(base, low, limit, bought):
+    lookup = bars_of([(base,)*4, (base + .02, base + .03, low, base + .01)], FIVE[:2])
+    orders = {FIVE[1]: draft(buy(mode='limit', limit_price=limit, stop=round(base*.9, 2)))}
+    t = paper.simulate(orders, lookup, FIVE[1:2], 20000, paper.FEES)['trades'][0]
+    assert t['buy_price'] == bought
+
+
+@pytest.mark.parametrize('price,high,sold', [(1.50, 1.50, True), (1.67, 1.67, False), (1.67, 1.68, True)])
+def test_cheap_limit_sell_threshold_rounds_to_cent(price, high, sold):
+    lookup = bars_of([(price,)*4, (price,)*4, (price - .02, high, price - .02, price - .01)], FIVE[:3])
+    orders = {FIVE[1]: draft(buy(max_price=price, stop=round(price*.9, 2))),
+              FIVE[2]: dict(sells=[dict(code=A, mode='limit', limit_price=price)], stops=[])}
+    t = paper.simulate(orders, lookup, FIVE[1:3], 20000, paper.FEES)['trades'][0]
+    assert (t['sell_price'] == price) == sold
+
+
+def test_open_at_limit_then_opens_open_vs_limit_order():
+    # 开 11.00（涨停价）、最低 10.99：开盘单作废；挂 11.00 的限价单按开盘价 11.00 记账（不证明开盘排得到）
+    lookup = bars_of([(10,)*4, (11, 11, 10.99, 11)], FIVE[:2])
+    run_leg = lambda leg: paper.simulate({FIVE[1]: draft(leg)}, lookup, FIVE[1:2], 20000, paper.FEES)['trades'][0]
+    assert run_leg(buy(max_price=11))['status'] == '没买到：开盘涨停'
+    t = run_leg(buy(mode='limit', limit_price=11, stop=10.4))
+    assert (t['buy_price'], t['status']) == (11, '买到')
+
+
+def test_missing_bar_drops_new_open_sell_but_keeps_pending():
+    # 目标日没有行情：前一晚交的开盘卖单不转待卖，下一天也不卖；原来就待卖的，复牌后照卖
+    flat = (10, 10, 10, 10)
+    lookup = bars_of([flat, flat, None, (10.2, 10.3, 10.1, 10.2)], FIVE[:4])
+    orders = {FIVE[1]: draft(buy()), FIVE[2]: dict(sells=[dict(code=A, mode='open')], stops=[])}
+    result = paper.simulate(orders, lookup, FIVE[1:4], 20000, paper.FEES)
+    assert result['trades'][0]['sell_day'] is None and not result['positions'][0]['pending_sell']
+    assert result['trades'][0]['flags'] == [f'{FIVE[2]} 没有行情，待核']
+    lookup = bars_of([flat, flat, (9, 9, 9, 9), None, (9.1, 9.3, 9.0, 9.2)])
+    result = paper.simulate({FIVE[1]: draft(buy())}, lookup, FIVE[1:], 20000, paper.FEES)
+    t = result['trades'][0]
+    assert (t['sell_day'], t['sell_price'], t['sell_reason']) == (FIVE[4], 9.1, '开盘止损')
+
+
+def test_ex_rights_sell_reconciles_cash():
+    # 10 元买 100 股 → 10 送 10（昨收 5）→ 到期 5 元卖 200 股：毛额 1,000，买费 5.01，卖费 5.51，净亏 10.52
+    lookup = bars_of([(10,)*4, (10,)*4, (5,)*4], FIVE[:3])
+    lookup[(FIVE[2], A)]['preclose'] = 5
+    result = paper.simulate({FIVE[1]: draft(buy(max_days=1))}, lookup, FIVE[1:3], 20000, paper.FEES)
+    t = result['trades'][0]
+    assert (t['shares'], t['buy_fee'], t['sell_price'], t['sell_fee'], t['pnl']) == (100, 5.01, 5, 5.51, -10.52)
+    assert t['flags'] == [f'{FIVE[2]} 除权，按昨收折算'] and t['sell_reason'] == '到期'
+    assert result['daily'][-1]['cash'] == 19989.48
+
+
+def test_prices_after_last_counted_day_change_nothing(market, site, monkeypatch):
+    # 终点以后的行情怎么改，算到终点为止的账户、机械卖法、替身、前 5 榜都不变（终点这里取第 1 个交易日）
+    submit(site, draft(buy(code=B)))
+    config = paths.PAPER / 'account.json'
+    account = json.loads(config.read_text(encoding='utf-8'))
+    config.write_text(json.dumps(dict(account, end_n=1), ensure_ascii=False), encoding='utf-8')
+    clock(monkeypatch, DAYS[2])
+    keys = ('days', 'agent', 'mirror', 'shadow', 'ranking', 'verdict')
+    before = {k: paper.settle()[k] for k in keys}
+    later = market.date == DAYS[2]
+    market.loc[later, ['open', 'high', 'low', 'close']] = [5, 20, 4, 19]
+    after = {k: paper.settle()[k] for k in keys}
+    assert before['days'] == [DAYS[1]] and before == after

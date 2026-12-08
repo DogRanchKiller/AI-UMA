@@ -303,6 +303,13 @@ def test_web_page_sections_escaped_and_colored():
     # 过期提示先藏着，由页面脚本按北京时间判断复盘有没有过期；在竞价表的位置前面
     stale = f'<p class="warn" id="stale" data-day="{r["summary"]["day"]}" hidden></p>'
     assert stale in page and page.index(stale) < page.index(web.AUCTION_SLOT)
+    # 12-09：名单紧跟情绪；情绪块里有名单入口，只数和标签一样；名单行能勾选，梯队行不勾
+    assert page.index('id="mood"') < page.index('id="lists"') < page.index('id="ladder"')
+    n_first = len(r['lists']['first'])
+    assert f'<button type="button" data-jump="first">首板<b>{n_first}</b></button>' in page
+    assert f'data-tab="first" aria-controls="l-first" aria-selected="false">首板<b>{n_first}</b>' in page
+    ladder = page[page.index('<section id="ladder"'):page.index('<section id="fate"')]
+    assert 'class="pick-cb"' in page and 'class="pick-cb"' not in ladder and 'data-f="copy-picked"' in page
 
 
 def test_every_section_has_a_nav_icon():
@@ -325,6 +332,10 @@ def test_web_list_columns_reason_and_trigger():
     out = web._list_table(pull.drop(columns=['reason', 'top_concept']), report.FIRST_COLS, 'y')   # 旧存档没有这两列
     assert '触发价 / 穿价' in out and '<td class="trig" data-k="trigger_price" data-v="15.67">15.67<small> / 15.62</small></td>' in out
     assert '<td class="trig" data-k="trigger_price" data-v="">—</td>' in out and out.count(report.TRIGGER_NOTE) == 1
+    # 超过两段的涨停原因只露前两段，其余收起、title 留全文
+    out = web._list_table(first.assign(reason='芯片+卫星通信+国企+军工'), report.FIRST_COLS, 'z')
+    assert ('<td class="why" title="芯片+卫星通信+国企+军工" data-k="reason" data-v="芯片+卫星通信+国企+军工"><span>芯片+</span><wbr>'
+            '<span>卫星通信+</span><span class="why-rest"><span>国企+</span><span>军工</span></span><small class="why-n">+2</small></td>') in out
 
 
 def test_web_page_without_flow_data():
@@ -353,6 +364,23 @@ def test_web_auction_section():
     assert '<span class="up">+3.20%</span>' in out and '<span class="down">-2.50%</span>' in out
     assert '乙&amp;' in out and '一共 5 只' in out and '高开：次日开盘买' in out
     assert '都没有竞价数据' in web.auction_section('2026-03-02', rows.iloc[:0])
+
+
+def test_auction_tiers_use_whole_last_night_list():
+    # 昨晚：首板 3 只（1 只今早没数据）、二板 1 只（今早戴帽）、四板 1 只；回调名单不分档，同一代码只算一次
+    prev = pd.DataFrame({'list': ['first', 'first', 'first', 'ladder', 'ladder', 'pullback', 'ladder'],
+                         'code': ['a1', 'a2', 'a3', 'b1', 'c1', 'd1', 'c1'],
+                         'boards': [None, None, None, 2, 4, None, 4]})
+    snap = pd.DataFrame({'code': ['a1', 'a2', 'b1', 'c1', 'd1'], 'name': ['甲', '乙', '*ST丙', '丁', '戊'],
+                         'pct': [3.0, -1.0, 5.0, 0.0, 2.0], 'amount': [1e7] * 5})
+    tiers = report.auction_tiers(prev, snap)
+    assert [(t['tier'], t['n'], t['valid'], t['st'], t['missing'], t['up'], t['median']) for t in tiers] == [
+        ('昨首板', 3, 2, 0, 1, 1, 1.0), ('昨二板', 1, 0, 1, 0, 0, None), ('昨三板及以上', 1, 1, 0, 0, 0, 0.0)]
+    rows = pd.DataFrame(columns=['list', 'code', 'name', 'pct', 'amount', 'ratio', 'label'])
+    md, html = '\n'.join(report.auction_section(DAY, rows, tiers=tiers)), web.auction_section(DAY, rows, tiers=tiers)
+    assert '| 昨首板 | 3 | 2 | 0 | 1 | 1 | +1.00% |' in md and '| 昨二板 | 1 | 0 | 1 | 0 | 0 | — |' in md
+    assert '竞价涨幅中位数' in html and html.startswith('<section id="auction"') and report.TIER_NOTE in md
+    assert '竞价涨幅中位数' not in '\n'.join(report.auction_section(DAY, rows))
 
 
 def test_live_page_is_self_contained_and_main_board_only():

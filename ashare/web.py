@@ -42,8 +42,8 @@ LOCAL_PAGES = set()   # 只在本机的栏目：线上版不放，放进线上 i
 # viewport-fit=cover：iPhone 上页面铺到刘海和底部横条下面，靠 CSS 的 env(safe-area-inset-*) 让开
 VIEWPORT = '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">'
 # 各页侧边栏「本页」里的小节：(锚点, 名字)。页面里没有的那节（比如还没插进来的今早竞价）由 NAV_SCRIPT 藏起来
-RECAP_TOC = (('auction', '今早竞价'), ('mood', '今天情绪'), ('ladder', '连板梯队'), ('fate', '昨天涨停的今天去哪了'),
-             ('hot', '热点和主力资金'), ('lists', '明天可以看的'), ('trend', '近几个交易日'),
+RECAP_TOC = (('auction', '今早竞价'), ('mood', '今天情绪'), ('lists', '明天可以看的'), ('ladder', '连板梯队'),
+             ('fate', '昨天涨停的今天去哪了'), ('hot', '热点和主力资金'), ('trend', '近几个交易日'),
              ('rules', '今天这种情绪下的做法'), ('track', '这些名单以前怎么样'), ('notes', '说明'))
 # 线上版把这些页面用 srcdoc 放进铺满窗口的 iframe：页面自己认出来，藏起只在本机能打开的链接；
 # 栏目链接（data-v）改成切换外层的 #v=栏目；srcdoc 里的 #锚点 会按外层网址跳（iframe 里又载入一遍外层页），所以改成页内滚动
@@ -115,7 +115,7 @@ def _head(cols) -> str:
     return ''.join(f'<th scope="col" class="{ALIGN.get(key, "")}">{_e(title)}</th>' for title, key, _ in cols)
 
 
-def _cells(r, cols, main=None) -> str:
+def _cells(r, cols, main=None, pick=False) -> str:
     """一行的格子。data-v 是排序用的原值（名单表点表头排序，见 SCRIPT）。旧存档缺的列（涨停原因等）当空。
     main：名单表手机上一行右边显示的两列（MOBILE_MAIN），给格子写 data-k（列键）、data-m（第几项）、data-l（短标签），
     只给样式用；不传时不写。"""
@@ -134,9 +134,14 @@ def _cells(r, cols, main=None) -> str:
         cls = _sign(v) if key in SIGNED else ALIGN.get(key, '')
         attr = f' class="{cls}"' if cls else ''
         if key == 'reason':
-            # 「芯片+卫星通信+国企」只在加号后换行，不把一个词拆到两行
-            parts = re.split(r'(?<=\+)', v) if isinstance(v, str) else []
-            text = '<wbr>'.join(f'<span>{_e(p)}</span>' for p in parts if p)
+            # 「芯片+卫星通信+国企」只在加号后换行，不把一个词拆到两行；超过两段时表格里只露前两段，
+            # 其余收进 .why-rest（悬停看 title，手机点开个股卡看全文），一行省下两三行高
+            parts = [p for p in re.split(r'(?<=\+)', v) if p] if isinstance(v, str) else []
+            text = '<wbr>'.join(f'<span>{_e(p)}</span>' for p in parts[:2])
+            if len(parts) > 2:
+                text += (f'<span class="why-rest">{"".join(f"<span>{_e(p)}</span>" for p in parts[2:])}</span>'
+                         f'<small class="why-n">+{len(parts) - 2}</small>')
+                attr += f' title="{_e(v)}"'
         elif key == 'top_concept':
             text = f'<span class="tag">{_e(v)}</span>' if isinstance(v, str) and v else ''
         elif key == 'trigger_price':
@@ -144,6 +149,9 @@ def _cells(r, cols, main=None) -> str:
             text = f'{report._num(v)}<small> / {report._num(r.get("trigger_cut"))}</small>' if pd.notna(v) else '—'
         else:
             text = _e(fn(r))
+        if pick and key == 'name':
+            # 名单行的勾选框：只在这页里记着，跨名单同一只票一起勾上，「复制所选」用（recap.js 的 PICKED）
+            text = f'<input type="checkbox" class="pick-cb" aria-label="选中{_e(v)}">{text}'
         out.append(f'<td{attr}{mark} data-v="{raw}">{text}</td>')
     return ''.join(out)
 
@@ -187,7 +195,7 @@ def _list_table(df: pd.DataFrame, cols, lid: str) -> str:
     """名单表：一个 tbody，前 report.SHOW 行之外先藏起来；筛选、排序、展开由 SCRIPT 管。"""
     cols = _shown(df, cols)
     main = MOBILE_MAIN.get(lid, ())
-    rows = ''.join(f'<tr{_row_attrs(r)}{" hidden" if i >= report.SHOW else ""}>{_cells(r, cols, main)}</tr>'
+    rows = ''.join(f'<tr{_row_attrs(r)}{" hidden" if i >= report.SHOW else ""}>{_cells(r, cols, main, pick=True)}</tr>'
                    for i, (_, r) in enumerate(df.iterrows()))
     rest = max(0, len(df) - report.SHOW)
     button = (f'<button type="button" class="more" data-rows="{lid}">展开其余 {rest} 只</button>' if rest else '')
@@ -226,7 +234,7 @@ def _days(rows: list[dict], today: str) -> str:
             '<a href="#trend">明细</a></div>')
 
 
-def _hero(s: dict, ladder: pd.DataFrame, trend: list[dict]) -> str:
+def _hero(s: dict, ladder: pd.DataFrame, trend: list[dict], lists: dict | None = None) -> str:
     """情绪和它的两个依据放左边，其余当天的数放右边，底下一条近几日的情绪。"""
     cls = MOOD_CLASS.get(s['mood'], '')
     basis = []
@@ -259,17 +267,30 @@ def _hero(s: dict, ladder: pd.DataFrame, trend: list[dict]) -> str:
     zb = f"炸板 {s['zb']} 家" if s.get('zb') is not None else '炸板家数没取到'
     dt = (f'<span class="down">{s["dt"]}</span>', '') if s.get('dt') is not None else ('—', '没取到')
     amount = report.amount_text(s, trend)
+    updown = ('上涨 / 下跌', f'<span class="up">{s["up"]}</span> / <span class="down">{s["down"]}</span>'
+              if s.get('up') is not None and s.get('down') is not None else '—', amount)
     kpis = [('涨停', f'<span class="up">{s["zt"]}</span>', zb),
             ('跌停', *dt),
             ('晋级率', report._rate(s.get('y_promote')), f"首板晋级 {report._rate(s.get('y_first_promote'))}"),
-            ('最高板', f"{s['top_boards']} 板" if s['top_boards'] else '—', '、'.join(top) or '今天没有连板'),
-            ('主力净额', net, split),
-            ('上涨 / 下跌', f'<span class="up">{s["up"]}</span> / <span class="down">{s["down"]}</span>'
-             if s.get('up') is not None and s.get('down') is not None else '—', amount)]
-    cells = ''.join(f'<div class="kpi"><span class="k">{k}</span><b>{v}</b><small>{_e(sub)}</small></div>'
-                    for k, v, sub in kpis)
+            ('最高板', f"{s['top_boards']} 板" if s['top_boards'] else '—', '、'.join(top) or '今天没有连板')]
+    if s.get('net_main') is None:
+        # 没有主力合计时不占一整格放大号「—」：并到上涨 / 下跌那格的小字里，字一个不少
+        kpis.append((updown[0], updown[1], f'{amount}；主力净额 —，{split}', 'wide'))
+    else:
+        kpis += [('主力净额', net, split), updown]
+    cells = ''.join(f'<div class="kpi{" " + k[3] if len(k) > 3 else ""}"><span class="k">{k[0]}</span><b>{k[1]}</b>'
+                    f'<small>{_e(k[2])}</small></div>' for k in kpis)
     return (f'<section id="mood" class="hero panel" aria-label="今天情绪">{mood}<div class="kpis">{cells}</div>'
-            f'{_days(trend, s["day"])}</section>')
+            f'{_days(trend, s["day"])}{_jump(lists)}</section>')
+
+
+def _jump(lists: dict | None) -> str:
+    """首屏一排名单入口：点哪张就切到那张名单、滚过去（recap.js 的 data-jump）。只数和名单标签上的一样。"""
+    if not lists:
+        return ''
+    items = ''.join(f'<button type="button" data-jump="{key}">{name}<b>{len(lists[key])}</b></button>'
+                    for key, name in TAGS.items() if lists.get(key) is not None)
+    return f'<nav class="jump" aria-label="明天可以看的名单"><span class="k">明天可以看的</span>{items}</nav>'
 
 
 def _trend(rows: list[dict]) -> str:
@@ -390,6 +411,9 @@ def _lists(lists: dict) -> str:
              '<label class="q"><span class="sr">名称或代码</span><input type="search" data-f="q" placeholder="名称或代码" '
              'autocomplete="off"></label><button type="button" class="more" data-f="reset" hidden>清除筛选</button>'
              '<button type="button" class="more" data-f="copy">复制代码</button></div>'
+             '<div class="picked" id="lt-picked" hidden><span id="lt-picked-n"></span>'
+             '<button type="button" class="more" data-f="copy-picked">复制所选</button>'
+             '<button type="button" class="more" data-f="clear-picked">清空</button></div>'
              '<p class="cnt" id="lt-cnt" aria-live="polite"></p><p class="cnt" id="lt-copy" aria-live="polite"></p></div>')
     out = [tools]
     for key, name, cols, df in boxes:
@@ -602,9 +626,22 @@ def _footer(generated: datetime) -> str:
     return f'<footer id="notes"><h2>说明</h2><ul>{items}<li>生成时间 {generated:%m-%d %H:%M}。</li></ul></footer>'
 
 
-def auction_section(day: str, rows: pd.DataFrame, hints: dict | None = None, total: int | None = None) -> str:
-    """rows：昨晚名单在今早竞价的表现（list, name, code, pct, amount, ratio, label）；total：截断前一共几只。"""
-    head = f'<h2>今早竞价<small>{_e(report._day(day))} 9:25 · 昨晚的名单今早怎么开</small></h2>'
+def _auction_tiers(tiers: list[dict]) -> str:
+    if not tiers:
+        return ''
+    cols = ''.join(f'<th scope="col"{c}>{t}</th>' for t, c in (('昨晚几板', ' class="name"'), ('只数', ''), ('今早有竞价', ''),
+                   ('ST 排除', ''), ('没有数据', ''), ('高开', ''), ('竞价涨幅中位数', '')))
+    trs = ''.join(f'<tr><td class="name">{_e(t["tier"])}</td><td>{t["n"]}</td><td>{t["valid"]}</td><td>{t["st"]}</td>'
+                  f'<td>{t["missing"]}</td><td>{t["up"]}</td><td>{_signed(t["median"], report._pctv)}</td></tr>' for t in tiers)
+    return _frame(cols, trs) + f'<p class="note">{_e(report.TIER_NOTE)}</p>'
+
+
+def auction_section(day: str, rows: pd.DataFrame, hints: dict | None = None, total: int | None = None,
+                    tiers: list[dict] | None = None) -> str:
+    """rows：昨晚名单在今早竞价的表现（list, name, code, pct, amount, ratio, label）；total：截断前一共几只；
+    tiers：report.auction_tiers 的结果。"""
+    head = (f'<h2>今早竞价<small>{_e(report._day(day))} 9:25 · 昨晚的名单今早怎么开</small></h2>'
+            + _auction_tiers(tiers or []))
     st = report.st_note(rows.attrs.get('excluded_st', 0))
     if rows.empty:
         return (f'<section id="auction" class="auction">{head}'
@@ -651,11 +688,12 @@ def page(s: dict, trend: list[dict], lists: dict, track_summary, generated: date
             f'<p class="warn" id="stale" data-day="{s["day"]}" hidden></p>',
             AUCTION_SLOT,
             f'<p class="warn">注意：{_e(s["source"])}。</p>' if s.get('source') else '',
-            _hero(s, ladder, trend),
+            _hero(s, ladder, trend, lists),
+            # 用户盘后要做的决定是「明天看哪几只」，名单紧跟情绪（MD 的顺序另有一套，内容一样）
+            _section('lists', '明天可以看的', flow_note + _lists(lists), '名单只是把几千只缩到几十只，不是买入理由；点一行看走势'),
             _section('ladder', '连板梯队', _ladder(ladder), tiers),
             _section('fate', '昨天涨停的今天去哪了', _fate(s, fate), y_note),
             _section('hot', '热点和主力资金', _hot(s) + _theme5(theme5) + _ind5(ind5)),
-            _section('lists', '明天可以看的', flow_note + _lists(lists), '名单只是把几千只缩到几十只，不是买入理由；点一行看走势'),
             _section('trend', '近几个交易日',
                      viz.block('trend-3d', viz.bars(trend), '近几个交易日的涨停、炸板、跌停家数，立体柱子') + _trend(trend),
                      '情绪在升温还是退潮'),

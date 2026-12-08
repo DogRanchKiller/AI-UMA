@@ -59,8 +59,24 @@ def _paper_curve(L: dict) -> str:
         band = [f'{x(i):.1f},{y(v):.1f}' for i, v in enumerate(p95)] + [f'{x(i):.1f},{y(v):.1f}' for i, v in reversed(list(enumerate(p5)))]
         g.append(f'<polygon class="band" points="{" ".join(band)}"/>')
     for key in ('p50', 'hs300', 'mirror', 'agent'):
-        if series[key]:
-            g.append(f'<polyline class="{key}" points="{pts(series[key])}"/>')
+        s = series[key] or []
+        # 缺值的日子断开画，不把前后两天直接连成一条线
+        runs, run = [], []
+        for i, v in enumerate(s):
+            if v is None:
+                runs, run = runs + [run] * bool(run), []
+            else:
+                run.append((i, v))
+        runs += [run] * bool(run)
+        for seg in runs:
+            if len(runs) == 1 and len(seg) == len(s):
+                g.append(f'<polyline class="{key}" points="{pts(s)}"/>')
+            else:
+                p = ' '.join(f'{x(i):.1f},{y(v):.1f}' for i, v in seg)
+                if len(seg) == 1:
+                    (i, v), = seg
+                    p = f'{x(i) - 6:.1f},{y(v):.1f} {x(i) + 6:.1f},{y(v):.1f}'
+                g.append(f'<polyline class="{key}" points="{p}"/>')
     ticks = ''.join(f'<span class="ya {c}" style="top:{y(v) / H * 100:.1f}%">{_yuan(v)}</span>'
                     for v, c in ((hi, 't'), (cap, ''), (lo, 'b')) if v == cap or abs(y(v) - y(cap)) > H * .12)
     xs = f'<span>{days[0][5:]}</span>' + (f'<span>{days[-1][5:]}</span>' if n > 1 else '')
@@ -71,6 +87,15 @@ def _paper_curve(L: dict) -> str:
             f'<p class="xa{" one" if n == 1 else ""}">{xs}</p><p class="legend">{legend}</p></div>'
             '<p class="note">5%–95% 的带是 200 个随机替身的分布，不是未来收益的范围。'
             + ('沪深 300 这次没取到。' if not series['hs300'] else '') + '</p>')
+
+
+def _hs_asof(L: dict) -> str:
+    """最后一个结算日沪深 300 缺值时，说明显示的是哪天的数。"""
+    hs, days = L.get('hs300') or [], L.get('days') or []
+    if not hs or hs[-1] is not None or len(hs) != len(days):
+        return ''
+    last = max((i for i, v in enumerate(hs) if v is not None), default=None)
+    return f'；{days[-1][5:]} 缺，这是 {days[last][5:]} 的' if last is not None else ''
 
 
 def _paper_kpis(L: dict) -> str:
@@ -84,7 +109,10 @@ def _paper_kpis(L: dict) -> str:
     mirror, hs = _last((L.get('mirror') or {}).get('equity')), _last(L.get('hs300'))
     total = len((L.get('shadow') or {}).get('final') or [])
     lo, hi, est = va.get('k_min'), va.get('k_max'), va.get('k_est')
-    if lo is not None:
+    if not L.get('days'):
+        # 一天都没结算时 200 个替身和 A1 都还是本金，「200 / 200 不低于它」是平手，不是输
+        k, k_note = '—', '还没有结算日，大家都还是本金'
+    elif lo is not None:
         k, k_note = (f'{lo}' if lo == hi else f'{lo}–{hi}'), '有待核的替身时给区间' if lo != hi else '名次只作描述，不是检验'
     else:
         k, k_note = ('—', '还没结算') if est is None else (f'约 {est}', 'A1 有待核，按暂估净值数的，名次定不了')
@@ -104,10 +132,14 @@ def _paper_kpis(L: dict) -> str:
         kpi('进度', f'{n}<small class="of"> / {end} 天</small>', f'完整买卖 {va.get("round_trips", 0)} 笔'),
         kpi('同样的票、机械卖法', _yuan(mirror), '盈亏 ' + (_yuan(mirror - cap, True) if mirror is not None else '—'),
             _sign(None if mirror is None else mirror - cap)),
-        kpi('沪深 300 同期', _yuan(hs), '折成 2 万本金，只作背景' if hs is not None else '没取到或还没开始',
+        kpi('沪深 300 同期', _yuan(hs), ('折成 2 万本金，只作背景' + _hs_asof(L)) if hs is not None else '没取到或还没开始',
             _sign(None if hs is None else hs - cap)),
     ]
     lines = [t for t in (va.get('text'), vr.get('text') and '挑票：' + vr['text']) if t] or ['还没开始。']
+    if not n:
+        # 判词里的替身名次在第 0 天只是大家同起点，页面上不提，免得读成输给全部替身
+        lines = [f'还没有结算日（已结算 0 / {end} 天）：第一张单的目标日收盘以后才有结果。'
+                 + (f'{L["blocked"]["day"]} 起未核：{L["blocked"]["reason"]}。' if L.get('blocked') else '')]
     return ('<div class="panel hero">' + ''.join(f'<p class="verdict">{_e(t)}</p>' for t in lines)
             + f'<div class="kpis">{"".join(items)}</div></div>')
 
@@ -188,32 +220,71 @@ def _paper_positions(ps: list) -> str:
             f'<tbody>{rows}</tbody></table></div>')
 
 
-def _paper_trades(ts: list) -> str:
+def _fees_note(t: dict) -> str:
+    """一笔买卖闭合后的往返费用和它占买入金额的比例；还拿着就只写已收的买费。"""
+    if t.get('buy_fee') is None:
+        return ''
+    cost = (t.get('buy_price') or 0) * (t.get('shares') or 0)
+    fee = t['buy_fee'] + (t.get('sell_fee') or 0)
+    if t.get('sell_day') is None:
+        return f'买费 {fee:,.2f}'
+    return f'费 {fee:,.2f}' + (f'（{fee / cost * 100:.2f}%）' if cost else '')
+
+
+def _mirror_cell(t: dict, m: dict | None) -> str:
+    """同一张买单按机械卖法（只看止损和到期）走的结果：两边同价同量买进、都卖了、都没待核，才写差多少。"""
+    from .web import _e, _signed
+
+    if t.get('buy_price') is None:
+        return '—'
+    if not m or m.get('buy_price') is None:
+        why = (m or {}).get('status', '').partition('：')[2]
+        return '没买到' + (f'<small>{_e(why)}，前面的单占了名额或现金</small>' if why else '')
+    if (m['buy_price'], m.get('shares')) != (t['buy_price'], t.get('shares')):
+        return '买得不一样<small>不比</small>'
+    if m.get('sell_day') is None:
+        return '拿着'
+    sell = f'{_e(m["sell_day"][5:])} {_px(m.get("sell_price"))}<small>{_e(m.get("sell_reason") or "")}</small>'
+    if t.get('sell_day') is None or t.get('flags') or m.get('flags'):
+        return sell
+    diff = t['pnl'] - m['pnl']
+    return sell + f'<small>agent 多 {_signed(diff, lambda v: f"{v:+,.0f}")} 元</small>'
+
+
+def _paper_trades(ts: list, mirror: list | None = None) -> str:
     from .web import _e, _signed
 
     if not ts:
         return '<p class="empty">还没有交易。</p>'
+    by_leg = {(m.get('leg_id'), m.get('code')): m for m in mirror or []}
     rows = []
     for t in reversed(ts):
         bought = t.get('buy_price') is not None
         pnl = t.get('pnl')
         sell = (f'{_e((t.get("sell_day") or "")[5:])} {_px(t.get("sell_price"))}<small>{_e(t.get("sell_reason") or "")}</small>'
                 if t.get('sell_day') else ('拿着' if bought else '—'))
+        fees = _fees_note(t)
         head, _, why = (t.get('status') or '').partition('：')
         rows.append(
             f'<tr><td class="name">{_e(t.get("name") or "")}<small>{_e(t.get("code", ""))}</small></td>'
             f'<td class="code">{_e((t.get("signal_day") or "")[5:])} → {_e((t.get("target_day") or "")[5:])}</td>'
             f'<td class="ind">{_e(head)}{f"<small>{_e(why)}</small>" if why else ""}</td>'
             f'<td>{(_px(t.get("buy_price")) + " × " + _yuan(t.get("shares"))) if bought else "—"}</td>'
-            f'<td class="sell">{sell}</td><td>{_signed(pnl, lambda v: f"{v:+,.0f}") if pnl is not None else "—"}</td>'
+            f'<td class="sell">{sell}</td><td>{_signed(pnl, lambda v: f"{v:+,.0f}") if pnl is not None else "—"}'
+            + (f'<small class="fee">{_e(fees)}</small>' if fees else '') + '</td>'
+            f'<td class="sell">{_mirror_cell(t, by_leg.get((t.get("leg_id"), t.get("code"))))}</td>'
             f'<td>{_yuan(t.get("planned_risk"))}</td>'
             f'<td class="why">{_e(t.get("reason") or "")}'
             + (f'<small>{_e("；".join(t.get("flags") or []))}</small>' if t.get('flags') else '') + '</td></tr>')
     return ('<div class="tbl ptrades"><table><thead><tr><th class="name">票</th><th class="code">下单 → 执行</th>'
-            '<th class="ind">结果</th><th>买入</th><th>卖出</th><th>盈亏（扣费）</th><th>计划风险</th><th class="why">理由</th></tr></thead>'
+            '<th class="ind">结果</th><th>买入</th><th>卖出</th><th>盈亏（扣费）</th><th class="sell">同一笔按机械卖法</th>'
+            '<th>计划风险</th><th class="why">理由</th></tr></thead>'
             f'<tbody>{"".join(rows)}</tbody></table></div>'
             '<p class="note">计划风险 = (最坏买价 − 止损) × 股数 + 预计双边费用，不能超过下单时总资产的 2%。'
-            '跳空低开、跌停卖不掉时，实际亏损会超过计划风险。</p>')
+            '跳空低开、跌停卖不掉时，实际亏损会超过计划风险。「费」是这笔买卖两边的手续费、印花税、过户费合计和它占买入金额的比例。'
+            '「同一笔按机械卖法」是同一张买单只按止损和到期卖出的结果：两边同价同量买进、都卖了、都没待核时，'
+            '才写 agent 比它多赚或少亏多少；只有一边买到，多半是前面的单占了名额或现金，这种不比。'
+            '这一列只说明这一笔卖得怎样，不是检验，挑票看「前 5 榜」。</p>')
 
 
 def _paper_orders(L: dict) -> str:
@@ -306,7 +377,8 @@ def paper_page(L: dict | None, generated: datetime) -> str:
             _section('p-rank', '前 5 榜', _paper_rank(dict((L.get('verdict') or {}).get('ranking') or {}, **(
                 L.get('ranking') or {})), acc.get('ranking'))),
             _section('p-pos', '当前持仓', _paper_positions((L.get('agent') or {}).get('positions') or [])),
-            _section('p-trades', '每一笔', _paper_trades((L.get('agent') or {}).get('trades') or [])),
+            _section('p-trades', '每一笔', _paper_trades((L.get('agent') or {}).get('trades') or [],
+                                                       (L.get('mirror') or {}).get('trades') or [])),
             _section('p-orders', '下单记录', _paper_orders(L)),
             _section('p-rules', '规矩和判定', _paper_rules(acc), '12-08 登记，之后不改')]
     # 窄屏栏目条横向滚动，「模拟」排在最后会被挤出去，把它滚进来

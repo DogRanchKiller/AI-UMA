@@ -5,7 +5,7 @@ from datetime import date, datetime
 
 import pandas as pd
 
-from . import frozen, recap, rules, track
+from . import board, frozen, recap, rules, track
 from .patterns import PATTERNS
 
 WEEK = '一二三四五六日'
@@ -237,9 +237,46 @@ def sample_note(summary: pd.DataFrame) -> str:
             '（单位均为百分点）分别为' + '、'.join(items) + '。平均差在误差范围内，仍难分清是不是运气。')
 
 
-def auction_section(day: str, rows: pd.DataFrame, hints: dict | None = None, total: int | None = None) -> list[str]:
-    """rows：昨晚名单在今早竞价的表现（list, name, code, pct, amount, ratio, label）；total：截断前一共几只。"""
-    out = [f'## 今早竞价（{_day(day)} 9:25，昨晚名单）', '']
+AUCTION_TIERS = (('昨首板', 1, 1), ('昨二板', 2, 2), ('昨三板及以上', 3, 99))
+TIER_NOTE = ('分母是昨晚这一档的全部股票（不只是下表列出的前 15 只）；「没有数据」是今早没取到竞价，不当成平开。'
+             '高开指竞价涨幅大于 0。只描述今早开得怎样，不说明能不能买。')
+
+
+def auction_tiers(prev: pd.DataFrame, snap: pd.DataFrame) -> list[dict]:
+    """昨晚首板、连板名单按板数分档，今早竞价开得怎样。prev：昨晚 picks 里 first、ladder 的行；snap：今早竞价快照。"""
+    prev = prev[prev['list'].isin(['first', 'ladder'])].drop_duplicates('code')
+    if prev.empty:
+        return []
+    boards = pd.to_numeric(prev['boards'], errors='coerce').where(prev['list'].eq('ladder'), 1)
+    today = prev[['code']].assign(boards=boards.values).merge(snap[['code', 'name', 'pct', 'amount']], on='code', how='left')
+    st = today['name'].notna() & ~today['name'].map(lambda n: bool(board.tradable_name(n)) if isinstance(n, str) else True)
+    valid = today['pct'].notna() & ~st
+    out = []
+    for label, lo, hi in AUCTION_TIERS:
+        m = today['boards'].between(lo, hi)
+        if not m.any():
+            continue
+        pct = today.loc[m & valid, 'pct']
+        out.append(dict(tier=label, n=int(m.sum()), valid=int(len(pct)), st=int((m & st).sum()),
+                        missing=int((m & ~valid & ~st).sum()), up=int((pct > 0).sum()),
+                        median=float(pct.median()) if len(pct) else None))
+    return out
+
+
+def _tier_lines(tiers: list[dict]) -> list[str]:
+    if not tiers:
+        return []
+    out = ['| 昨晚几板 | 只数 | 今早有竞价 | ST 排除 | 没有数据 | 高开 | 竞价涨幅中位数 |', '|---|---|---|---|---|---|---|']
+    out += [f"| {t['tier']} | {t['n']} | {t['valid']} | {t['st']} | {t['missing']} | {t['up']} | {_pctv(t['median'])} |"
+            for t in tiers]
+    return out + ['', TIER_NOTE, '']
+
+
+def auction_section(day: str, rows: pd.DataFrame, hints: dict | None = None, total: int | None = None,
+                    tiers: list[dict] | None = None) -> list[str]:
+    """rows：昨晚名单在今早竞价的表现（list, name, code, pct, amount, ratio, label）；total：截断前一共几只；
+    tiers：auction_tiers 的结果，昨晚首板、二板、三板以上各档今早开得怎样。"""
+    out = [f'## 今早竞价（{_day(day)} 9:25，昨晚名单）', '', *_tier_lines(tiers or [])]
     st = st_note(rows.attrs.get('excluded_st', 0))
     if rows.empty:
         return out + [st or '昨晚名单里的股票今早都没有竞价数据。', frozen.NO_PASS if not hints else '', '']
