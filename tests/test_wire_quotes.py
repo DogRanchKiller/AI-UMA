@@ -36,3 +36,10 @@ def test_qq_missing_code_is_not_an_error(qq):
     replies, batches, waits = qq
     replies.extend([(200, line('sh600001') + 'v_pv_none_match="1";')])
     assert sources.snapshot_qq(['sh600001', 'sh600002']).code.tolist() == ['sh600001'] and len(batches) == 1
+
+
+def test_qq_date_without_timestamp_is_not_a_quote(qq):
+    replies, batches, _ = qq
+    reply = line('sh600001').replace('20261204150000', '20261204broken') + line('sh600002')
+    replies.append((200, reply))
+    assert sources.snapshot_qq(['sh600001', 'sh600002']).code.tolist() == ['sh600002'] and len(batches) == 1

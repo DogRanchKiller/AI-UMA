@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import pandas as pd
 
-from . import assets, frozen, report, rules, viz
+from . import assets, frozen, relay, report, rules, viz
 # 既有调用方从 web 取这些入口；各页在调用时才取公共外壳。
 from .web_doc import DOC_NOTE, NUMERIC_CELL, SIGNED_PCT, _md_cell, doc_page, md_html
 from .web_history import (HISTORY_TOC, SOURCE_KIND, STATUS_TASKS, STATUS_TEXT, _hist_chart,
@@ -43,7 +43,7 @@ LOCAL_PAGES = set()   # 只在本机的栏目：线上版不放，放进线上 i
 VIEWPORT = '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">'
 # 各页侧边栏「本页」里的小节：(锚点, 名字)。页面里没有的那节（比如还没插进来的今早竞价）由 NAV_SCRIPT 藏起来
 RECAP_TOC = (('auction', '今早竞价'), ('mood', '今天情绪'), ('lists', '明天可以看的'), ('ladder', '连板梯队'),
-             ('fate', '昨天涨停的今天去哪了'), ('hot', '热点和主力资金'), ('trend', '近几个交易日'),
+             ('fate', '昨天涨停的今天去哪了'), ('relay', '接力'), ('hot', '热点和主力资金'), ('trend', '近几个交易日'),
              ('rules', '今天这种情绪下的做法'), ('track', '这些名单以前怎么样'), ('notes', '说明'))
 # 线上版把这些页面用 srcdoc 放进铺满窗口的 iframe：页面自己认出来，藏起只在本机能打开的链接；
 # 栏目链接（data-v）改成切换外层的 #v=栏目；srcdoc 里的 #锚点 会按外层网址跳（iframe 里又载入一遍外层页），所以改成页内滚动
@@ -149,9 +149,11 @@ def _cells(r, cols, main=None, pick=False) -> str:
             text = f'{report._num(v)}<small> / {report._num(r.get("trigger_cut"))}</small>' if pd.notna(v) else '—'
         else:
             text = _e(fn(r))
-        if pick and key == 'name':
-            # 名单行的勾选框：只在这页里记着，跨名单同一只票一起勾上，「复制所选」用（recap.js 的 PICKED）
-            text = f'<input type="checkbox" class="pick-cb" aria-label="选中{_e(v)}">{text}'
+        if key == 'name' and main is not None:
+            text = f'<button type="button" class="stock-name" aria-haspopup="dialog" aria-label="查看{_e(v)}的走势">{text}</button>'
+            if pick:
+                text = (f'<label class="pick-hit"><input type="checkbox" class="pick-cb" aria-label="选中{_e(v)}"></label>'
+                        + text)
         out.append(f'<td{attr}{mark} data-v="{raw}">{text}</td>')
     return ''.join(out)
 
@@ -198,9 +200,10 @@ def _list_table(df: pd.DataFrame, cols, lid: str) -> str:
     rows = ''.join(f'<tr{_row_attrs(r)}{" hidden" if i >= report.SHOW else ""}>{_cells(r, cols, main, pick=True)}</tr>'
                    for i, (_, r) in enumerate(df.iterrows()))
     rest = max(0, len(df) - report.SHOW)
-    button = (f'<button type="button" class="more" data-rows="{lid}">展开其余 {rest} 只</button>' if rest else '')
+    button = (f'<button type="button" class="more" aria-controls="rows-{lid}" aria-expanded="false" data-rows="{lid}">'
+              f'展开其余 {rest} 只</button>' if rest else '')
     return (f'<div class="tbl tbl-rows"><table class="sortable"><thead><tr>{_sort_head(cols)}</tr></thead>'
-            f'<tbody>{rows}</tbody></table></div><p class="empty" data-none hidden>没有符合条件的。</p>{button}'
+            f'<tbody id="rows-{lid}">{rows}</tbody></table></div><p class="empty" data-none hidden>没有符合条件的。</p>{button}'
             + _trigger_note(cols))
 
 
@@ -338,7 +341,36 @@ def _ladder(df: pd.DataFrame) -> str:
         return ''.join(out)
     head = '<th scope="col" class="tier">几板</th>' + _head(cols)
     cont = bool(rest) and rest[0][0] == shown[-1][0]
-    return f'<div class="ladder-tbl">{_frame(head, tiers(shown), tiers(rest, cont), len(rest), "ladder-more")}</div>{_trigger_note(cols)}'
+    return (f'<div class="ladder-tbl">{_frame(head, tiers(shown), tiers(rest, cont), len(rest), "ladder-more")}</div>'
+            + _ladder_chips(df, top) + _trigger_note(cols))
+
+
+def _ladder_chips(df: pd.DataFrame, top: int) -> str:
+    """手机上的梯队：一层一行，这一层的票做成胶囊（名称 + 首封，炸过又封住的写「回封」），点开个股卡看全部字段。
+    电脑上不显示（还是上面的表）。同一份数据，不另取。"""
+    def chip(r):
+        seal = r.get('first_seal')
+        seal = seal if isinstance(seal, str) and seal else ''
+        again = '回封' if pd.notna(r.get('breaks')) and r.get('breaks') > 0 else ''
+        small = ' · '.join(x for x in (seal, again) if x)
+        return (f'<button type="button" class="chip" data-code="{_e(r["code"])}">{_e(r["name"])}'
+                + (f'<small>{_e(small)}</small>' if small else '') + '</button>')
+    shown, rest, count = [], [], 0
+    for b, group in df.groupby(df['boards'].astype(int), sort=False):
+        row = (f'<div class="lrow{" peak" if b == top else ""}"><span class="lv"><b>{b}</b>板<small>{len(group)} 家</small>'
+               f'</span><span class="lchips">{"".join(chip(r) for _, r in group.iterrows())}</span></div>')
+        # 和电脑表一样大约先列 SHOW 只：一层不拆开，凑满以后的层先收起
+        (shown if count < report.SHOW else rest).append(row)
+        count += len(group)
+    more = ''
+    if rest:
+        n = sum(1 for r in rest for _ in re.finditer('class="chip"', r))
+        label = f'展开其余 {n} 只'
+        more = (f'<div id="ladder-chips-more" hidden>{"".join(rest)}</div></div><button type="button" class="more" '
+                f'data-more="ladder-chips-more" data-label="{label}" aria-controls="ladder-chips-more" aria-expanded="false">'
+                f'{label}</button>')
+    return (f'<div class="ladder-chips" aria-label="连板梯队（按几板分行）">{"".join(shown)}'
+            + (more if rest else '</div>'))
 
 
 def _flows(inflow, outflow) -> str:
@@ -349,7 +381,8 @@ def _flows(inflow, outflow) -> str:
                        f'style="width:{abs(v or 0) / peak * 100:.0f}%"></i></span>{_signed(v, lambda x: f"{x:+.1f}亿")}</li>'
                        for k, v in items)
         return f'<div><h3>{title}</h3><ul class="flow">{rows}</ul></div>'
-    return f'<div class="flows">{col(inflow, "主力净流入最多")}{col(outflow, "主力净流出最多")}</div>'
+    groups = ((inflow, '主力净流入最多'), (outflow, '主力净流出最多'))
+    return '<div class="flows">' + ''.join(col(items, title) for items, title in groups if items) + '</div>'
 
 
 def _hot(s: dict) -> str:
@@ -358,8 +391,8 @@ def _hot(s: dict) -> str:
         items = ''.join(f'<li><b>{_e(h["industry"])}</b><span class="n">{h["zt"]} 家</span>'
                         f'<span class="names">{_e("、".join(h["names"]))}</span></li>' for h in s['hot'])
         parts.append(f'<div><h3>涨停 ≥2 家的行业</h3><ul class="hot">{items}</ul></div>')
-    if s.get('flow_in'):
-        parts.append(_flows(s['flow_in'], s['flow_out']))
+    if s.get('flow_in') or s.get('flow_out'):
+        parts.append(_flows(s.get('flow_in') or [], s.get('flow_out') or []))
     return f'<div class="panel pad two">{"".join(parts)}</div>' if parts else ''
 
 
@@ -396,7 +429,7 @@ def _merged(lists: dict) -> pd.DataFrame:
 def _lists(lists: dict) -> str:
     merged = _merged(lists)
     boxes = [('all', '全部', ALL_COLS, merged)] + [(key, TAGS[key], LIST_COLS[key], lists[key]) for key in TAGS]
-    tabs = ''.join(f'<button type="button" role="tab" id="t-{key}" data-tab="{key}" aria-controls="l-{key}" '
+    tabs = ''.join(f'<button type="button" role="tab" id="t-{key}" tabindex="{0 if key == "all" else -1}" data-tab="{key}" aria-controls="l-{key}" '
                    f'aria-selected="{"true" if key == "all" else "false"}">{name}<b>{len(df)}</b></button>'
                    for key, name, _, df in boxes)
     inds = merged['industry'].dropna()
@@ -470,6 +503,60 @@ def _fate(s: dict, fate: pd.DataFrame | None) -> str:
             grp.append(f'<div class="fgrp"><h4>昨天{LEVELS.get(level, "涨停、板数不明")}（{len(part)} 只）</h4>{"".join(lines)}</div>')
         out.append(f'<details class="fate-det"><summary>逐只看（点名称看走势）</summary>{"".join(grp)}</details>')
     return ''.join(out)
+
+
+def relay_section(rel: dict | None) -> str:
+    """晚间补充段「接力」，只进最新版（见 relay.py）；内容和 report.relay_section 一样。"""
+    parts = report.relay_parts(rel)
+    if not parts or not (parts['rows'] or parts['ladder'] or parts['broken_title'] or parts['facts']):
+        return ''
+    out = []
+    # 手机上只留「昨天、封住/只数、封住/摸到」三列，只数和近 5 日放进格子里的小字（auc-wide / auc-compact）
+    wide = (False, True, True, True, False, False, True, True)
+    if parts['rows']:
+        head = ''.join(f'<th scope="col" class="{"name" if i == 0 else ("auc-wide" if wide[i] else "")}">{_e(h)}</th>'
+                       for i, h in enumerate(report.RELAY_HEAD))
+        def share(today, window):
+            # 「10/85（12%）」：手机上大字只放 12%，分数和近 5 日放小字
+            m = re.fullmatch(r'(\d+/\d+)（(\d+%)）', today)
+            main, frac = (m[2], m[1] + ' · ') if m else (today, '')
+            w = re.fullmatch(r'\d+/\d+（(\d+%)）', window)
+            return (f'<td><span class="auc-wide">{_e(today)}</span><span class="rl-main">{_e(main)}</span>'
+                    f'<small class="auc-compact">{_e(frac)}5 日 {_e(w[1] if w else window)}</small></td>')
+        trs = []
+        for tier, n, touched, sealed, r1, r2, w1, w2 in parts['rows']:
+            trs.append(f'<tr><th scope="row" class="name">{_e(tier)}<small class="auc-compact">'
+                       f'{_e(f"{n} 只 · 摸到 {touched}")}</small></th>'
+                       + ''.join(f'<td class="auc-wide">{_e(c)}</td>' for c in (n, touched, sealed))
+                       + share(r1, w1) + share(r2, w2)
+                       + ''.join(f'<td class="auc-wide">{_e(c)}</td>' for c in (w1, w2)) + '</tr>')
+        out.append(f'<div class="tbl relay"><table><thead><tr>{head}</tr></thead><tbody>{"".join(trs)}</tbody></table></div>')
+    if parts['notes']:
+        out.append(f'<p class="note">{_e("".join(parts["notes"]))}</p>')
+    if parts['facts']:
+        out.append(f'<p>{_e("".join(parts["facts"]))}</p>')
+    if parts['ladder']:
+        out.append(f'<p>{_e(parts["ladder"])}</p>')
+    if parts['broken_title']:
+        out.append(f'<h3>{_e(parts["broken_title"])}</h3>')
+        if parts['broken']:
+            wide = (False, True, False, False, False, True)
+            head = ''.join(f'<th scope="col" class="{"name" if i == 0 else ("auc-wide" if wide[i] else "")}">{_e(h)}</th>'
+                           for i, h in enumerate(report.BROKEN_HEAD))
+
+            def pct(c):
+                return _signed(float(c.rstrip('%')), report._pctv) if c.endswith('%') else _e(c)
+            trs = ''.join(
+                f'<tr><td class="name">{_e(name)}<small class="auc-compact">{_e(code)}</small></td>'
+                f'<td class="auc-wide">{_e(code)}</td><td>{pct(d)}</td><td>{pct(auc)}</td>'
+                f'<td>{pct(close)}<small class="auc-compact">{"封住" if sealed == "封住" else ""}</small></td>'
+                f'<td class="auc-wide">{_e(sealed)}</td></tr>'
+                for name, code, d, auc, close, sealed in parts['broken'])
+            out.append(f'<div class="tbl relay"><table><thead><tr>{head}</tr></thead><tbody>{trs}</tbody></table></div>'
+                       f'<p class="note">{_e(report.BROKEN_NOTE)}</p>')
+        if parts['broken_note']:
+            out.append(f'<p class="note">{_e(parts["broken_note"])}</p>')
+    return _section('relay', '接力', ''.join(out), '昨天的板今天怎样')
 
 
 def _theme5(t5: dict | None) -> str:
@@ -629,40 +716,63 @@ def _footer(generated: datetime) -> str:
 def _auction_tiers(tiers: list[dict]) -> str:
     if not tiers:
         return ''
-    cols = ''.join(f'<th scope="col"{c}>{t}</th>' for t, c in (('昨晚几板', ' class="name"'), ('只数', ''), ('今早有竞价', ''),
-                   ('ST 排除', ''), ('没有数据', ''), ('高开', ''), ('竞价涨幅中位数', '')))
-    trs = ''.join(f'<tr><td class="name">{_e(t["tier"])}</td><td>{t["n"]}</td><td>{t["valid"]}</td><td>{t["st"]}</td>'
-                  f'<td>{t["missing"]}</td><td>{t["up"]}</td><td>{_signed(t["median"], report._pctv)}</td></tr>' for t in tiers)
-    return _frame(cols, trs) + f'<p class="note">{_e(report.TIER_NOTE)}</p>'
+    cols = ('<th scope="col" class="name">昨晚几板</th><th scope="col" class="auc-wide">只数</th>'
+            '<th scope="col" class="auc-wide">今早有竞价</th><th scope="col" class="auc-wide">ST 排除</th>'
+            '<th scope="col" class="auc-wide">其余不可比</th><th scope="col">涨幅&gt;0</th>'
+            '<th scope="col"><span class="auc-wide">开在涨停价</span><span class="auc-compact">涨停价开</span></th>'
+            '<th scope="col"><span class="auc-wide">竞价涨幅中位数</span><span class="auc-compact">涨幅中位数</span></th>')
+    trs = []
+    for t in tiers:
+        coverage = f'有竞价 {t["valid"]}/{t["n"]}'
+        missing = f'ST 排除 {t["st"]} · 其余不可比 {t["missing"]}' if t['st'] or t['missing'] else ''
+        detail = f'<small class="auc-compact">{missing}</small>' if missing else ''
+        counts = ''.join(f'<td class="auc-wide">{t[key]}</td>' for key in ('n', 'valid', 'st', 'missing'))
+        trs.append(f'<tr><td class="name">{_e(t["tier"])}<small class="auc-compact">{coverage}</small>{detail}</td>'
+                   f'{counts}<td>{t["up"]}</td><td>{_e(report.limit_cell(t))}</td>'
+                   f'<td>{_signed(t["median"], report._pctv)}</td></tr>')
+    return f'<div class="auc-tiers">{_frame(cols, "".join(trs))}</div><p class="note">{_e(report.TIER_NOTE)}</p>'
 
 
 def auction_section(day: str, rows: pd.DataFrame, hints: dict | None = None, total: int | None = None,
-                    tiers: list[dict] | None = None) -> str:
-    """rows：昨晚名单在今早竞价的表现（list, name, code, pct, amount, ratio, label）；total：截断前一共几只；
-    tiers：report.auction_tiers 的结果。"""
+                    tiers: list[dict] | None = None, cover: dict | None = None) -> str:
+    """竞价全量按昨晚名单分表、各自折叠；旧调用只传截断行和 total 时保留 CSV 提示。cover 见 report.cover_text。"""
     head = (f'<h2>今早竞价<small>{_e(report._day(day))} 9:25 · 昨晚的名单今早怎么开</small></h2>'
             + _auction_tiers(tiers or []))
     st = report.st_note(rows.attrs.get('excluded_st', 0))
+    if cover:
+        head += ('<p class="note">名单覆盖：' + _e('；'.join(f'{report.LIST_TITLES.get(k, k)} {report.cover_text(c)}'
+                                                         for k, c in cover.items()))
+                 + '。没有可用报价的可能是停牌，也可能是没取到，不当成平开。</p>') if rows.empty else ''
     if rows.empty:
         return (f'<section id="auction" class="auction">{head}'
                 f'<p class="empty">{_e(st or "昨晚名单里的股票今早都没有竞价数据。")}</p>'
                 + ('' if hints else f'<p class="note">{_no_pass()}</p>') + '</section>')
-    trs = []
-    for key, group in groupby(rows.to_dict('records'), key=lambda r: r['list']):
-        group = list(group)
-        for i, r in enumerate(group):
-            lead = (f'<th scope="rowgroup" rowspan="{len(group)}" class="tier">'
-                    f'{_e(report.LIST_TITLES.get(key, key))}</th>') if i == 0 else ''
-            ratio = r['ratio'] * 100 if pd.notna(r['ratio']) else None
-            label = f'<span class="pill {GAP_CLASS.get(r["label"], "")}">{_e(r["label"])}</span>' if r['label'] else '—'
-            cells = (f'<td class="name">{_e(r["name"])}</td><td class="code">{_e(r["code"][2:])}</td>'
-                     f'<td>{_signed(r["pct"], report._pctv)}</td><td>{report._amt(r["amount"])}</td>'
-                     f'<td>{report._num(ratio, "{:.1f}%")}</td><td class="c">{label}</td>')
-            trs.append(f'<tr class="first">{lead}{cells}</tr>' if i == 0 else f'<tr>{cells}</tr>')
-    cols = ('<th scope="col" class="tier">名单</th><th scope="col" class="name">名称</th><th scope="col" class="code">代码</th>'
+    cols = ('<th scope="col" class="name">名称</th><th scope="col" class="code auc-wide">代码</th>'
             '<th scope="col">竞价涨幅</th><th scope="col">竞价成交</th><th scope="col">占昨日成交</th>'
-            '<th scope="col" class="c">开盘</th>')
-    out = [head, _frame(cols, ''.join(trs))]
+            '<th scope="col" class="c auc-wide">涨幅分档</th>')
+    out = [head]
+    for key, group in rows.groupby('list', sort=False):
+        trs = []
+        for r in group.itertuples():
+            code = _e(r.code[2:])
+            label = _e(r.label) if isinstance(r.label, str) and r.label else '—'
+            limit = '<small class="auc-limit">涨停价</small>' if getattr(r, 'at_limit', False) == True else ''  # noqa: E712
+            ratio = report._num(r.ratio * 100, '{:.1f}%') if pd.notna(r.ratio) else '—'
+            trs.append(f'<tr><td class="name">{_e(r.name)}{limit}<small class="auc-picked" data-auction-code="{_e(r.code)}" hidden>已选</small>'
+                       f'<small class="auc-compact">{code}</small></td><td class="code auc-wide">{code}</td>'
+                       f'<td>{_signed(r.pct, report._pctv)}<small class="auc-compact">{label}</small></td>'
+                       f'<td>{report.auction_amount(r.amount)}</td><td>{ratio}</td><td class="c auc-wide">'
+                       f'<span class="pill {GAP_CLASS.get(label, "")}">{label}</span></td></tr>')
+        table = _frame(cols, ''.join(trs[:report.SHOW]), ''.join(trs[report.SHOW:]), max(0, len(trs) - report.SHOW),
+                       f'auction-more-{_e(key)}')
+        count = report.cover_text(cover[key]) if cover and key in cover else f'{len(trs)} 只'
+        out.append(f'<div class="auction-group"><h3>{_e(report.LIST_TITLES.get(key, key))}<small>{_e(count)}</small></h3>{table}</div>')
+    empty = [f'{report.LIST_TITLES.get(k, k)} {report.cover_text(c)}' for k, c in (cover or {}).items()
+             if k not in set(rows['list'])]
+    if empty:
+        out.append(f'<p class="note">{_e("；".join(empty))}。</p>')
+    if cover and any(c['n'] - c['shown'] - c['st'] > 0 for c in cover.values()):
+        out.append('<p class="note">没有可用报价的可能是停牌，也可能是没取到，不当成平开。</p>')
     if total and total > len(rows):
         out.append(f'<p class="note">每张名单只列前 {report.SHOW} 只，顺序和昨晚一样；一共 {total} 只，'
                    '全部见 data/daily/当天目录/auction_picks.csv。</p>')
@@ -693,6 +803,7 @@ def page(s: dict, trend: list[dict], lists: dict, track_summary, generated: date
             _section('lists', '明天可以看的', flow_note + _lists(lists), '名单只是把几千只缩到几十只，不是买入理由；点一行看走势'),
             _section('ladder', '连板梯队', _ladder(ladder), tiers),
             _section('fate', '昨天涨停的今天去哪了', _fate(s, fate), y_note),
+            relay.SLOT,   # 晚间补充段只进最新版，日期版留空位（见 relay.py）
             _section('hot', '热点和主力资金', _hot(s) + _theme5(theme5) + _ind5(ind5)),
             _section('trend', '近几个交易日',
                      viz.block('trend-3d', viz.bars(trend), '近几个交易日的涨停、炸板、跌停家数，立体柱子') + _trend(trend),

@@ -44,8 +44,29 @@ def test_build_without_pools_falls_back_to_bars():
     assert r['lists']['first']['net_main'].iloc[0] == 3e7
     assert s['up'] == 2 and s['down'] == 2                              # *ST 不算
     assert s['net_main'] == round((3e7 + 5e7 - 2e7 - 1e7) / 1e8, 2)
-    assert s['flow_in'] == [('电力', 0.8), ('银行', -0.3)]
-    assert s['flow_out'] == [('银行', -0.3), ('电力', 0.8)]
+    assert s['flow_in'] == [('电力', 0.8)]
+    assert s['flow_out'] == [('银行', -0.3)]
+
+
+def test_outflows_only_are_still_shown_in_both_reports():
+    snap = _snap().assign(net_main=[-1e7, -1e7, 0., 0., 0.])
+    r = recap.build(DAY, _market(), {}, snap, info=INFO)
+    s = r['summary']
+    assert s['flow_in'] == [] and s['flow_out'] == [('电力', -.2)]
+    for render in (report.daily, web.page):
+        text = render(s, [s], r['lists'], None, datetime(2026, 3, 2))
+        assert '主力净流出最多' in text and '主力净流入最多' not in text
+
+
+def test_pool_totals_ladder_and_lists_use_same_day_names():
+    pool = INFO.iloc[:3].assign(boards=[7, 2, 1])
+    empty = pool.iloc[:0]
+    # 第 1 只今天戴帽；第 3 只池中还是 ST 旧名，当天快照已摘帽。
+    snap = _snap().assign(name=['*ST甲', '乙', '丙', '丁', '戊'])
+    r = recap.build(DAY, _market(), dict(zt=pool, zb=pool.iloc[:1], dt=empty), snap, info=INFO)
+    s = r['summary']
+    assert (s['zt'], s['zb'], s['dt'], s['top_boards'], s['ladder']) == (2, 0, 0, 2, {1: 1, 2: 1})
+    assert r['lists']['first'].name.tolist() == ['丙'] and r['lists']['ladder'].name.tolist() == ['乙']
 
 
 def test_bar_fallback_uses_known_names_and_keeps_unknown_codes():
@@ -360,7 +381,7 @@ def test_web_auction_section():
                          'name': ['甲', '乙&', '丁'], 'pct': [3.2, -2.5, 0.0], 'amount': [2e7, 1e7, 5e6],
                          'ratio': [0.05, np.nan, 0.01], 'label': ['高开', '低开', '平开']})
     out = web.auction_section('2026-03-02', rows, {'first': ['高开：次日开盘买']}, total=5)
-    assert out.count('rowspan="2"') == 1 and '涨停后回调' in out          # 同一名单并成一格
+    assert out.count('class="auction-group"') == 2 and '<h3>首板<small>2 只' in out and '涨停后回调' in out
     assert '<span class="up">+3.20%</span>' in out and '<span class="down">-2.50%</span>' in out
     assert '乙&amp;' in out and '一共 5 只' in out and '高开：次日开盘买' in out
     assert '都没有竞价数据' in web.auction_section('2026-03-02', rows.iloc[:0])
@@ -378,9 +399,51 @@ def test_auction_tiers_use_whole_last_night_list():
         ('昨首板', 3, 2, 0, 1, 1, 1.0), ('昨二板', 1, 0, 1, 0, 0, None), ('昨三板及以上', 1, 1, 0, 0, 0, 0.0)]
     rows = pd.DataFrame(columns=['list', 'code', 'name', 'pct', 'amount', 'ratio', 'label'])
     md, html = '\n'.join(report.auction_section(DAY, rows, tiers=tiers)), web.auction_section(DAY, rows, tiers=tiers)
-    assert '| 昨首板 | 3 | 2 | 0 | 1 | 1 | +1.00% |' in md and '| 昨二板 | 1 | 0 | 1 | 0 | 0 | — |' in md
+    assert '| 昨首板 | 3 | 2 | 0 | 1 | 1 | — | +1.00% |' in md and '| 昨二板 | 1 | 0 | 1 | 0 | 0 | — | — |' in md
     assert '竞价涨幅中位数' in html and html.startswith('<section id="auction"') and report.TIER_NOTE in md
+    assert '涨幅>0' in md and '涨幅&gt;0' in html and '开在涨停价' in html
     assert '竞价涨幅中位数' not in '\n'.join(report.auction_section(DAY, rows))
+
+
+def test_auction_tier_counts_limit_price_open_by_cent_not_by_ten_percent():
+    # 昨收 7.73 的涨停价是 8.50（+9.96%）；8.49 差一分不算；ST 不进分档
+    prev = pd.DataFrame({'list': ['first'] * 3, 'code': list('abc'), 'boards': [1] * 3})
+    snap = pd.DataFrame({'code': list('abc'), 'name': ['甲', '乙', '*ST丙'], 'pct': [9.96, 9.83, 5.0],
+                         'close': [8.50, 8.49, 8.12], 'preclose': [7.73, 7.73, 7.73]})
+    [tier] = report.auction_tiers(prev, snap)
+    assert (tier['valid'], tier['up'], tier['limit']) == (2, 2, 1)
+    assert '| 昨首板 | 3 | 2 | 1 | 0 | 2 | 1 | +9.89% |' in '\n'.join(report.auction_section(DAY, pd.DataFrame(
+        columns=['list', 'code', 'name', 'pct', 'amount', 'ratio', 'label']), tiers=[tier]))
+    # 高过涨停价一分的是坏数不算；缺昨收、昨收无穷的不可核，不报 0、也不让整份竞价失败
+    snap = pd.DataFrame({'code': list('abc'), 'name': ['甲', '乙', '丙'], 'pct': [10.09, 10.0, 10.0],
+                         'close': [8.51, 8.50, np.inf], 'preclose': [7.73, np.nan, np.inf]})
+    [tier] = report.auction_tiers(prev, snap)
+    assert (tier['valid'], tier['limit'], tier['limit_n'], report.limit_cell(tier)) == (3, 0, 1, '0（1 只可核）')
+    [tier] = report.auction_tiers(prev, snap.assign(preclose=np.nan))
+    assert tier['limit'] is None and report.limit_cell(tier) == '—'
+
+
+def test_phone_ladder_chips_skip_missing_seal_and_fold_after_show():
+    n = report.SHOW + 5
+    df = pd.DataFrame({'code': [f'sh60{i:04d}' for i in range(n)], 'name': [f'股{i}' for i in range(n)],
+                       'boards': [3] * 2 + [2] * (n - 2), 'first_seal': ['09:25', np.nan] + ['10:00'] * (n - 2),
+                       'breaks': [1, np.nan] + [0] * (n - 2)})
+    chips = web._ladder_chips(df, 3)
+    assert 'nan' not in chips and '09:25 · 回封' in chips and chips.count('class="chip"') == n
+    # 3 板 2 只先列，2 板那层不拆开整层先列（凑满 SHOW 以前开始的层）；这里 2 板一层就超过 SHOW，所以不收起
+    assert 'ladder-chips-more' not in chips
+    df2 = pd.concat([df, df.assign(code=df.code + 'x', boards=1)], ignore_index=True)
+    chips2 = web._ladder_chips(df2, 3)
+    shown, hidden = chips2.split('<div id="ladder-chips-more" hidden>')
+    assert shown.count('class="chip"') == n and f'展开其余 {n} 只' in hidden
+
+
+def test_auction_tier_does_not_call_delisting_st_or_count_infinity():
+    prev = pd.DataFrame({'list': ['first']*5, 'code': list('abcde'), 'boards': [1]*5})
+    snap = pd.DataFrame({'code': list('abcde'), 'name': ['*ST甲', '乙退', None, '丁', '戊'],
+                         'pct': [1, 2, 3, np.inf, 0]})
+    assert report.auction_tiers(prev, snap) == [dict(tier='昨首板', n=5, valid=1, st=1, missing=3, up=0, limit=None,
+                                                     limit_n=0, median=0)]
 
 
 def test_live_page_is_self_contained_and_main_board_only():

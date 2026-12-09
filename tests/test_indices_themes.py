@@ -13,7 +13,7 @@ QUOTES = [dict(code='sh000001', name='上证', close=3600.62, pct=-0.50),
           dict(code='sz399006', name='创业板指', close=2301.07, pct=-2.25)]
 
 
-@pytest.mark.parametrize('problem', [None, 'date', 'missing', 'short', 'number', 'nan'])
+@pytest.mark.parametrize('problem', [None, 'date', 'missing', 'short', 'number', 'nan', 'zero_price'])
 def test_index_quotes_single_complete_batch(qq, monkeypatch, problem):
     replies, batches, _ = qq
     logs = []
@@ -34,6 +34,8 @@ def test_index_quotes_single_complete_batch(qq, monkeypatch, problem):
                 fields[31] = '--'
             if problem == 'nan':
                 fields[32] = 'NaN'
+            if problem == 'zero_price':
+                fields[3] = '0'
         lines.append(f'v_{q["code"]}="{"~".join(fields)}";')
     replies.append((200, '\n'.join(lines)))
     assert sources.index_quotes(date(2026, 12, 7)) == (None if problem else QUOTES)

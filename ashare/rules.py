@@ -172,7 +172,7 @@ def sell(M: dict, b0: int, px: np.ndarray, exit: str, stop: float) -> tuple[np.n
         alive &= M['ok'][:, t]                     # 后面没有行情了：结果待定
         can = alive & ~M['locked'][:, t]           # 跌停封死卖不出，顺延
         o, l, c = M['o'][:, t], M['l'][:, t], M['c'][:, t]
-        level = np.where(l <= stop_px, stop_px, -np.inf)
+        level = np.where(l <= stop_px * (1 + 1e-9), stop_px, -np.inf)   # 恰好碰到止损价也算（浮点误差）
         if exit in ('prevlow', 'combo'):
             prev_low = M['l'][:, t - 1]
             level = np.maximum(level, np.where(l < prev_low * (1 - 1e-6), prev_low, -np.inf))
@@ -261,11 +261,14 @@ def _judge(res: pd.DataFrame) -> pd.DataFrame:
     queue = (res['entry'] == 'close') & res['setup'].isin(LIMIT_SETUPS)
     res['sure'] = ~(res['entry'].isin(['board', 'hit']) | queue)
     close = res['entry'].eq('close')
-    res['why'] = np.select([queue, close], ['尾盘排板，成交没保证，只作对照', '收盘后才确认，只作事后对照'], '')
+    # 按最终竞价涨幅分组、再按同一个开盘价买：开盘买要在竞价前挂单，看到档位再买做不到（见 render 里的说明），只作事后对照
+    gap_open = res['kind'].eq('gap') & res['entry'].eq('open')
+    res['why'] = np.select([queue, close, gap_open], ['尾盘排板，成交没保证，只作对照', '收盘后才确认，只作事后对照',
+                                                     '按最终开盘高低分组又按开盘价买，只作事后对照'], '')
     res['positive'] = ((res['early'] > 0) & (res['late'] > 0) & (res['early_days'] >= MIN_DAYS)
                        & (res['late_days'] >= MIN_DAYS) & (res['t'] >= MIN_T) & (res['trade_mean'] > 0)
                        & (res['early_trim'] > 0) & (res['late_trim'] > 0))
-    res['stable'] = (res['positive'] & ~close & (res['setup'] != 'all') & ~res['kind'].isin(INFO_KINDS)
+    res['stable'] = (res['positive'] & ~close & ~gap_open & (res['setup'] != 'all') & ~res['kind'].isin(INFO_KINDS)
                      & (res['paired_early_days'] >= MIN_DAYS) & (res['paired_late_days'] >= MIN_DAYS)
                      & (res['paired_early'] > res['base_early']) & (res['paired_late'] > res['base_late']))
     for col in ('score', 'mean', 'early', 'late', 'early_trim', 'late_trim', 'trade_mean', 'win', 'trig',
@@ -483,9 +486,21 @@ def _sealed(part: pd.DataFrame, top: pd.DataFrame) -> list[str]:
 
 
 def render(res: pd.DataFrame, span: tuple[str, str], generated: datetime, top: int = 3) -> str:
+    # 只作对照、不参与筛选的：尾盘买（收盘后才确认）、事后按封住/炸开分组、按最终开盘高低分组又按开盘价买。
+    # 旧的 rules.csv 是按以前的判定算的，这里展示时把对照行的「待验证」去掉，首段和下面的表口径一致
+    is_control = (res['entry'].eq('close') | res['kind'].isin(INFO_KINDS)
+                  | (res['kind'].eq('gap') & res['entry'].eq('open')))
+    res = res.assign(stable=res['stable'].astype(bool) & ~is_control)
     tested = res[res['setup'] != 'all']
+    control = is_control[tested.index]
+    screened, passed = int((~control).sum()), int(tested['stable'].sum())
+    verdict = (f'结论：一共算了 {len(tested)} 个组合，其中 {int(control.sum())} 个只作对照（尾盘买、事后分组），'
+               f'进入筛选的 {screened} 个里 {passed} 个达到「待验证」。'
+               + ('没有一种做法在保守口径下站得住，名单只是缩小范围，不是买入理由。' if not passed
+                  else '待验证只是「历史上没被推翻」，不是买入理由。'))
     L = ['# 规则实验：不同情况下，哪种买法、卖法待验证（沪深主板）', '',
          f'数据：{span[0]} 到 {span[1]} 的日线。生成于 {generated:%Y-%m-%d %H:%M}。', '',
+         verdict, '',
          '不再只用一种固定的买卖规则：把你说过的几种买入时间、几种卖出信号全部组合起来，'
          '按不同情况分开，找出待验证的做法。' + VALIDATION_NOTE, '',
          '## 怎么算的', '',
@@ -511,7 +526,9 @@ def render(res: pd.DataFrame, span: tuple[str, str], generated: datetime, top: i
          '表中名单收益列用全部已结算日，对照列用配对日，两边在配对日的数字见 rules.csv。当天打板的对照也用前一天情绪、当天碰板才买。',
          f'- 「待验证」：2019–2022 和 2023–2026 两段分开看都赚钱，两段都好过「随便买一只用同样做法」，'
          f'每段至少 {MIN_DAYS} 个交易日，全期 t 值 ≥ {MIN_T:.0f}（按天算，粗略说就是不太像运气）；'
-         f'按笔平均也赚钱；去掉最好的 {TRIM * 100:.0f}% 的交易日以后两段仍然赚钱（不是靠一两只暴涨股撑起来的）。',
+         f'按笔平均也赚钱；去掉最好的 {TRIM * 100:.0f}% 的交易日以后两段仍然赚钱（不是靠一两只暴涨股撑起来的）。'
+         '两段按信号日期切：2022 年最后几天的信号要到 2023 年才卖出，所以这不是「只用当时已经知道的结果往前推」；'
+         '那种前推在「相似日」一节和冻结后的逐日记账里另做。',
          f'- 一共试了 {len(tested)} 个组合（名单 × 情况 × 买法 × 卖法 × 止损），待验证 {int(tested["stable"].sum())} 个。'
          '试得多总会碰上几个碰巧好看的；两段分开验证能挡掉大部分，挡不掉全部。待验证的意思只是「历史上没被推翻」。', '',
          '## 这里检验不了的', '',

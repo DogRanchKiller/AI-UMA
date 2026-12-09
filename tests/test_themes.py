@@ -59,6 +59,22 @@ def test_fetch_returns_none_when_api_answers_another_day(api, monkeypatch):
     assert not themes.record(date(2026, 12, 5), print) and not themes.have(date(2026, 12, 5))
 
 
+@pytest.mark.parametrize('members', [None, 'absent', []])
+def test_missing_concept_members_distinct_from_empty(api, monkeypatch, members):
+    item = dict(BLOCKS[0]); item.pop('stock_list')
+    if members != 'absent':
+        item['stock_list'] = members
+    original = themes._get
+    monkeypatch.setattr(themes, '_get', lambda ep, params: [item] if ep == 'block_top' else original(ep, params))
+    if members == []:
+        _, blocks = themes.fetch(DAY)
+        assert blocks.iloc[0].up_main == 0
+    else:
+        with pytest.raises(themes.ThemeError, match='成分'):
+            themes.record(DAY, print)
+        assert not themes.have(DAY)
+
+
 def test_fetch_rejects_incomplete_pool(api, monkeypatch):
     monkeypatch.setattr(themes.net, 'get_json', lambda url, params: {
         'status_code': 0, 'data': {'date': params['date'], 'page': {'total': 3}, 'info': STOCKS[:2]}})

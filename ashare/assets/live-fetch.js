@@ -68,10 +68,11 @@ async function loadFlow() {
   const part = async pair => {
     const j = await get(FLOW_API + '?lmt=0&klt=1&secid=' + pair[0] + '&secid2=' + pair[1] +
       '&fields1=f1,f2,f3,f7&fields2=f51,f52,f53,f54,f55,f56&ut=' + FLOW_UT + '&_=' + Date.now());
-    return (j && j.data && Array.isArray(j.data.klines)) ? j.data.klines : [];
+    if (!j || (j.rc !== undefined && j.rc !== 0) || !Array.isArray(j.data?.klines)) throw new Error('flow-bad');
+    return j.data.klines;
   };
   const all = await part(ALL), growth = await part(GROWTH), rows = combine(all, growth);
-  if (all.length && !rows.length) throw new Error('mismatch');
+  if ((all.length || growth.length) && !rows.length) throw new Error('mismatch');
   return {rows, day: rows.length ? rows[rows.length - 1].day : ''};
 }
 
@@ -143,30 +144,31 @@ function uniqueRows() {
 // 腾讯一个请求取全部名单股，GBK 编码。字段：3 现价 4 昨收 5 开盘 6 量（手）9/10 买一价/量 19/20 卖一价/量
 // 30 时间 32 涨幅% 33/34 最高/最低 47/48 涨停价/跌停价 49 量比
 async function loadQuotes() {
-  const codes = [...new Set(allRows().map(r => r.code))];
-  if (!codes.length) return {data: null, day: '', gone: new Set()};
-  const text = await get(QQ + codes.concat(INDEX.map(x => x[0])).join(','), true), q = new Map(), idx = new Map();
+  const codes = new Set(allRows().map(r => r.code));
+  if (!codes.size) return {data: null, day: '', gone: new Set(), idx: new Map()};
+  const text = await get(QQ + [...codes, ...INDEX.map(x => x[0])].join(','), true), q = new Map(), idx = new Map();
   for (const line of text.split(';')) {
     const i = line.indexOf('="');
     if (i < 0) continue;
     // 空字段留成缺值，不当成 0
     const v = line.slice(i + 2).split('~'), n = k => v[k] === '' ? NaN : Number(v[k]);
     const key = line.slice(0, i).trim().replace(/^v_/, '');
+    if (v[2] !== key.slice(2) || !/^\d{14}$/.test(v[30] || '')) continue;
     // 35 是「价格（点数）/量/成交额（元）」；37 是约整的万元，不用
     const a = String(v[35] || '').split('/')[2], amount = a && a.trim() ? Number(a) : NaN;
     if (INDEX.some(x => x[0] === key)) {
       const price = n(3);
-      if (/^\d{14}$/.test(v[30] || '') && Number.isFinite(price)) idx.set(key, {price, pct: n(32), time: v[30], amount});
+      if (Number.isFinite(price) && price > 0) idx.set(key, {price, pct: n(32), time: v[30], amount});
       continue;
     }
-    if (v.length < 50 || !v[2]) continue;
-    q.set(line.slice(0, i).trim().replace(/^v_/, ''), {name: clean(v[1]), price: n(3), pre: n(4), open: n(5), vol: n(6),
+    if (v.length < 50 || !codes.has(key)) continue;
+    q.set(key, {name: clean(v[1]), price: n(3), pre: n(4), open: n(5), vol: n(6),
       bid: n(9), bidVol: n(10), askVol: n(20), time: v[30], pct: n(32), high: n(33), low: n(34), up: n(47), down: n(48),
       vr: n(49), amount});
   }
   if (!q.size) throw new Error('empty');
   let day = '';
-  for (const r of q.values()) if (/^\d{14}$/.test(r.time) && r.time.slice(0, 8) > day) day = r.time.slice(0, 8);
+  for (const r of q.values()) if (r.time.slice(0, 8) > day) day = r.time.slice(0, 8);
   // 只留最新那天的报价，日期更早的（比如停牌前的）当作没给；今天改名成 ST 的记下来，名单里不再算它
   const gone = new Set();
   for (const [c, r] of q) {
@@ -224,6 +226,7 @@ function why(e, k) {
   if (e && /^HTTP /.test(e.message)) return host + '返回 ' + e.message;
   if (e instanceof SyntaxError) return host + '返回的不是数据，可能改了接口';
   if (e && e.message === 'mismatch') return '两次取到的数对不上，算不出主板';
+  if (e && e.message === 'flow-bad') return '东财资金回包失败或缺少分时数据';
   if (e && /^dirty /.test(e.message)) return '东财这次给的' + e.message.slice(6) + '不完整（有重复或漏掉的票）';
   if (e && /^broken /.test(e.message)) return '东财这次给的' + e.message.slice(7) + '缺总数、名单或日期';
   if (e && /^nodata/.test(e.message)) return '东财没有返回' + (e.message.slice(7) || '涨停池');

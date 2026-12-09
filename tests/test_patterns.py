@@ -145,6 +145,14 @@ def test_outcome_stop_loss_and_gap_down_below_stop():
     assert r['rule'] == pytest.approx(9.1 / 10 - 1 - patterns.COST)
 
 
+def test_outcome_stop_loss_exactly_at_minus_seven():
+    # 10 × 0.93 在浮点里是 9.2999…，最低价正好 9.30 以前不算止损（sh600601 12-02 的实例），用户 12-10 同意改成算
+    _, r = _trade([10.0, 10.0, 10.2], opens=[10.0, 10.0, 10.0], lows=[10.0, 10.0, 9.30])
+    assert r['exit'] == '止损' and r['rule'] == pytest.approx(-0.07 - patterns.COST)
+    _, r = _trade([10.0, 10.0, 10.2], opens=[10.0, 10.0, 10.0], lows=[10.0, 10.0, 9.31])
+    assert r['exit'] == '收盘卖'
+
+
 def test_outcome_blocked_when_open_at_limit():
     lu = board.limit_up(10.0)
     f, r = _trade([10.0, lu, lu], opens=[10.0, lu, lu], highs=[10.0, lu, lu], lows=[10.0, lu, lu])

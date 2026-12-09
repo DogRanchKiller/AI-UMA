@@ -123,12 +123,16 @@ def build(day: str, f: pd.DataFrame, pools: dict, snap=None, mid=None, info=None
     sina = close_source == SINA_SOURCE
     if midday_source not in ('东财', SINA_SOURCE) or sina != (midday_source == SINA_SOURCE):
         mid = None  # 两套资金定义不能相减；旧版纯腾讯收盘仍可单列东财上午值。
+    zt, zb, dt, yzt = (pools.get(k) for k in ('zt', 'zb', 'dt', 'yzt'))
     names = pd.Series(dtype=str)
-    for frame in (info, snap):
+    # 当天池名优先于最近一次的资料表，最终以当天快照为准（包括戴帽和摘帽）。
+    for frame in (info, zt, zb, dt, snap):
         if frame is not None and 'name' in frame:
             named = frame.loc[frame['name'].notna() & frame['name'].ne(''), ['code', 'name']]
             names = named.drop_duplicates('code', keep='last').set_index('code')['name'].combine_first(names)
     excluded = names.index[~names.map(board.tradable_name).astype(bool)]
+    zt, zb, dt = (pool.loc[~pool.code.isin(excluded)].assign(name=lambda d: d.code.map(names))
+                  if pool is not None else None for pool in (zt, zb, dt))
     today = f[(f['date'] == day) & ~f['code'].isin(excluded)].copy()
     today['name'] = today['code'].map(names).fillna(today['code'])
     prev = str(previous) if previous is not None else f.loc[f['date'] < day, 'date'].max()
@@ -136,7 +140,6 @@ def build(day: str, f: pd.DataFrame, pools: dict, snap=None, mid=None, info=None
     s = {'day': day, 'net_am': None, 'net_pm': None}
     if sina:
         s['flow_source'] = '新浪'
-    zt, zb, dt, yzt = (pools.get(k) for k in ('zt', 'zb', 'dt', 'yzt'))
     if zt is None:  # 池子取不到：用日线推算
         z = today[today['zt']]
         zt = pd.DataFrame({'code': z['code'], 'name': z['name'], 'boards': z['boards'], 'pct': z['pct'] * 100,
@@ -238,6 +241,6 @@ def build(day: str, f: pd.DataFrame, pools: dict, snap=None, mid=None, info=None
     if snap is not None and len(snap) and 'industry' in snap and s.get('net_main') is not None:
         grouped = live.groupby('industry')['net_main']
         flow = grouped.sum(min_count=1)[grouped.count() >= .95 * grouped.size()].dropna().drop('', errors='ignore').sort_values()
-        s['flow_in'] = [(k, _yi(v)) for k, v in flow[::-1].head(5).items()]
-        s['flow_out'] = [(k, _yi(v)) for k, v in flow.head(5).items()]
+        s['flow_in'] = [(k, _yi(v)) for k, v in flow[flow > 0].iloc[::-1].head(5).items()]
+        s['flow_out'] = [(k, _yi(v)) for k, v in flow[flow < 0].head(5).items()]
     return {'summary': s, 'lists': lists, 'fate': fate}

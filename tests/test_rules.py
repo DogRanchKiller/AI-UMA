@@ -22,6 +22,12 @@ def _trade(tail, entry='open', exit='weak', stop=-0.07):
     return px[0], ret[0], hold[0]
 
 
+def test_stop_triggers_exactly_at_stop_price():
+    # 10.00 买，10 × 0.93 浮点是 9.2999…；最低正好 9.30 也算止损（用户 12-10 同意）
+    px, ret, hold = _trade([(10.0, 10.2, 10.0, 10.1), (10.0, 10.2, 9.30, 10.1)])
+    assert px == 10.0 and hold == 1 and ret == pytest.approx(-0.07 - COST)
+
+
 def test_open_entry_sells_first_weak_close():
     px, ret, hold = _trade([(11.2, 11.5, 11.2, 11.5), (11.4, 11.4, 11.2, 11.3)])
     assert px == 11.2 and hold == 1
@@ -106,6 +112,10 @@ def test_run_end_to_end_and_judge():
     assert not res[res['setup'].isin(rules.HIT_SETUPS)]['entry'].ne('hit').any()
     text = rules.render(res, ('2026-01-01', '2026-03-01'), pd.Timestamp('2026-03-02'))
     assert '没有待验证的做法' in text and '主力净流出' in text and '封住和炸板分开看' in text
+    tested = res[res['setup'] != 'all']
+    first = text.split('\n')[4]                                       # 标题、空行、数据日期、空行之后第一行就是结论
+    assert first.startswith(f'结论：一共算了 {len(tested)} 个组合') and '0 个达到「待验证」' in first
+    assert '只作对照' in first and '不是买入理由' in first
     ledger = checkup.run(f)
     text2 = checkup.render(ledger, pd.Timestamp('2026-03-02'))
     assert '各按成交笔数平均' in text2 and '均值差不能归因于买点' in text2
@@ -195,6 +205,9 @@ def test_judge_uses_raw_values_and_excludes_close_confirmed_setups():
     assert res.stable.tolist() == [True] + [False]*7
     assert res['why'].iloc[2:5].tolist() == ['尾盘排板，成交没保证，只作对照'] * 3
     assert res.at[1, 't'] == 2 and res.at[0, 'early_trim'] == 0
+    # 按最终开盘高低分组、又按开盘价买：各项都达标也只作事后对照（Agate 12-10）；按开盘分组的低吸照常参加
+    gap = rules._judge(pd.DataFrame([dict(r, kind='gap', cond='高开', entry='open'), dict(r, kind='gap', cond='高开')]))
+    assert gap.stable.tolist() == [False, True] and gap['why'].iloc[0] == '按最终开盘高低分组又按开盘价买，只作事后对照'
 
 
 def test_current_uses_ledger_ten_day_exit(monkeypatch):

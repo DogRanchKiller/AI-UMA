@@ -148,7 +148,7 @@ def outcomes(f: pd.DataFrame, rows) -> pd.DataFrame:
             if k >= n or code[k] != code[i]:
                 break
             last = k == j + MAX_HOLD
-            if not locked[k] and l[k] <= px * (1 + STOP):
+            if not locked[k] and l[k] <= px * (1 + STOP) * (1 + 1e-9):   # 恰好碰到 -7% 也算（浮点误差）
                 sell, why = min(o[k], px * (1 + STOP)), '止损'
             elif zt[k] and not last:
                 continue

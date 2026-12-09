@@ -177,3 +177,26 @@ def test_previous_verified_pool_and_dt_source(env):
     pool=dict(yzt=prior.assign(y_boards=1,pct=3.82),dt=prior.iloc[:0]); r=daily.process_day(date.fromisoformat(d),f,pools=pool)
     assert r['summary']['y_zt_avg']==3.82 and r['fate'].fate.item()=='其他'
     assert r['summary']['fate_dt_source']=='跌停池'
+
+
+def test_close_keeps_raw_snapshot_but_never_upserts_invalid_bars(env, monkeypatch):
+    snap = _snap()
+    snap.loc[0, 'high'] = snap.loc[0, 'low'] - 1
+    snap.loc[1, 'open'] = float('inf')
+    _use(monkeypatch, snap)
+    monkeypatch.setattr(daily, '_catch_up', lambda *a, **kw: None)
+    daily.close(now=_at(TODAY, 15, 40))
+    assert daily._read_csv(paths.day_dir(TODAY) / 'market.csv').code.tolist() == CODES
+    current = bars.load()
+    assert current.loc[current.date.eq(str(TODAY)), 'code'].tolist() == CODES[2:]
+    assert '2 行价格或成交量无效' in paths.LOG.read_text(encoding='utf8')
+    # 之后的按快照补缺同样不能把坏行补进来。
+    repaired = daily.ensure_bars(TODAY)
+    assert set(repaired.loc[repaired.date.eq(str(TODAY)), 'code']) == {CODES[2]}
+
+
+def test_recent_summaries_ignore_auction_only_directories(env):
+    for day in ('2026-03-02', '2026-03-04'):
+        daily._write_text('{"day":"' + day + '"}', paths.day_dir(day) / 'summary.json')
+    daily._write_text('code', paths.day_dir('2026-03-03') / 'auction.csv')
+    assert [s['day'] for s in daily._summaries('2026-03-04', 2)] == ['2026-03-02', '2026-03-04']

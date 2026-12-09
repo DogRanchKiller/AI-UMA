@@ -93,7 +93,16 @@ tbody tr.first:first-child>*{border-top:0}
 .days .n{font-weight:600;white-space:nowrap}
 .days a{margin-left:auto;font-size:14px;white-space:nowrap;padding:4px 2px}
 .kpi.wide{grid-column:span 2}
-.pick-cb{width:18px;height:18px;margin:0 8px 0 0;vertical-align:-3px;accent-color:var(--accent);cursor:pointer}
+.pick-hit{display:inline-flex;align-items:center;justify-content:center;min-width:28px;min-height:28px;margin-right:4px;vertical-align:middle;cursor:pointer}
+.pick-cb{width:18px;height:18px;margin:0;accent-color:var(--accent);cursor:pointer}
+.stock-name{padding:0;border:0;background:none;color:inherit;font:inherit;cursor:pointer;white-space:nowrap}
+.stock-name:hover{text-decoration:underline}
+.stock-name:focus-visible{outline-offset:-1px}
+.auction-group{margin-top:18px}
+.auction-group h3 small{color:var(--text3);font-size:13px;font-weight:400}
+.auc-compact,.rl-main{display:none}
+.auc-picked{margin-left:4px;color:var(--accent);font-size:12px;font-weight:500}
+.auc-limit{margin-left:4px;padding:0 4px;border:1px solid currentColor;border-radius:4px;color:var(--up);font-size:11px;font-weight:600;vertical-align:1px}
 .picked{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px;font-size:14px;color:var(--text2)}
 .jump{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:12px 20px 14px;border-top:1px solid var(--line)}
 .jump .k{color:var(--text2);font-size:13px;white-space:nowrap;margin-right:4px}
@@ -220,6 +229,7 @@ tr.pick:hover>td,tr.pick:hover>th:not(.tier){background:rgba(10,132,255,.08)}
 .chip{font:inherit;font-size:13.5px;color:var(--text);background:var(--fill2);border:0;border-radius:8px;padding:5px 10px;cursor:pointer;display:inline-flex;gap:6px;align-items:baseline}
 .chip:hover{background:var(--fill)}
 .chip small{color:var(--text3)}
+.ladder-chips,.ladder-chips+.more{display:none}
 .ind5{margin-top:24px}
 .ind5>summary{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;padding:4px 0;font-size:17px;line-height:1.3;font-weight:600;cursor:pointer;list-style:none}
 .ind5>summary::-webkit-details-marker{display:none}
@@ -365,7 +375,32 @@ td.name,th.name{position:sticky;left:0;z-index:1;background:var(--panel)}
 dialog.card{width:100%;max-width:none;margin:auto 0 0;border-radius:16px 16px 0 0;max-height:92dvh}
 .card-in::before{content:"";display:block;width:36px;height:5px;border-radius:3px;background:rgba(235,235,245,.3);margin:0 auto 10px}
 .list .tbl-rows{overflow:visible;background:none;border-radius:0}
-.pick-cb{width:22px;height:22px;margin-right:10px;vertical-align:-5px}
+/* 手机梯队：一层一行胶囊，代替每只一张卡（12-10，同类项目 lianban-board 的写法） */
+.ladder-tbl{display:none}
+.ladder-chips{display:block;background:var(--panel);border-radius:var(--r);overflow:hidden}
+.ladder-chips+.more{display:inline-flex}
+.lrow{display:grid;grid-template-columns:52px minmax(0,1fr);gap:10px;align-items:start;padding:10px 12px;border-bottom:1px solid var(--line)}
+.lrow:last-child{border-bottom:0}
+.lv{display:flex;flex-direction:column;align-items:center;padding:4px 0;border-radius:var(--r2);background:var(--fill2);font-size:12px;color:var(--text2)}
+.lv b{font-size:20px;line-height:1.1;color:var(--up)}
+.lv small{font-size:11px;color:var(--text3)}
+.lrow.peak .lv{box-shadow:inset 0 0 0 1px var(--up)}
+.lchips{display:flex;flex-wrap:wrap;gap:6px}
+.lchips .chip{min-height:36px;align-items:center;padding:4px 8px;gap:4px;font-size:14px}
+.lchips .chip small{font-size:11.5px}
+.pick-hit{min-width:44px;min-height:44px;margin:0 2px 0 0;flex:none}
+.pick-cb{width:22px;height:22px}
+.stock-name{min-height:28px}
+.auction-group .auc-wide{display:none}
+.auction-group .auc-compact{display:block;color:var(--text3);font-size:12px;font-weight:400}
+.auction-group td,.auction-group th{padding:8px 6px}
+.auc-tiers .auc-wide{display:none}
+.auc-tiers .auc-compact{display:block;color:var(--text3);font-size:12px;font-weight:400}
+.auc-tiers td,.auc-tiers th{padding:8px 6px}
+.relay .auc-wide{display:none}
+.relay .rl-main{display:block}
+.relay .auc-compact{display:block;color:var(--text3);font-size:12px;font-weight:400}
+.relay td,.relay th{padding:8px 6px}
 .list table.sortable{display:block}
 .list table.sortable thead{display:block}
 .list table.sortable thead tr{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;margin:0 -16px;padding:0 16px 10px}
@@ -373,11 +408,12 @@ dialog.card{width:100%;max-width:none;margin:auto 0 0;border-radius:16px 16px 0 
 .list table.sortable thead button{width:auto;padding:6px 12px;border-radius:999px;background:var(--fill2);color:var(--text2);font-size:13px}
 .list table.sortable th[aria-sort=descending] button,.list table.sortable th[aria-sort=ascending] button{background:var(--accent-bg);color:var(--accent)}
 .list table.sortable tbody{display:block;background:var(--panel);border-radius:var(--r);overflow:hidden}
-.list table.sortable tbody tr{display:grid;grid-template-columns:auto auto auto minmax(0,1fr) auto;grid-template-areas:"n n n n m1" "c l i . m2";align-items:baseline;row-gap:1px;padding:11px 16px;border-bottom:1px solid var(--line)}
+.list table.sortable tbody tr{display:grid;grid-template-columns:auto auto auto minmax(0,1fr) auto;grid-template-areas:"n n n n m1" "c l i . m2";align-items:baseline;row-gap:1px;padding:4px 16px 9px;border-bottom:1px solid var(--line)}
 .list table.sortable tbody tr:last-child{border-bottom:0}
 .list table.sortable tbody tr:active{background:var(--fill2)}
 .list table.sortable td{display:none;padding:0;border:0;background:none!important;position:static;white-space:nowrap}
-.list table.sortable td[data-k=name]{display:block;grid-area:n;font-size:17px;font-weight:600;overflow:hidden;text-overflow:ellipsis}
+.list table.sortable td[data-k=name]{display:flex;align-items:center;grid-area:n;min-width:0;font-size:17px;font-weight:600}
+.list table.sortable .stock-name{min-width:0;overflow:hidden;text-overflow:ellipsis}
 .list table.sortable td[data-k=code]{display:block;grid-area:c;font-size:13px}
 .list table.sortable td[data-k=lists]{display:block;grid-area:l;font-size:13px;color:var(--text2)}
 .list table.sortable td[data-k=industry]{display:block;grid-area:i;font-size:13px;color:var(--text3);overflow:hidden;text-overflow:ellipsis;max-width:7.5em}

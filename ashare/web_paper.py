@@ -173,6 +173,8 @@ def _paper_rank(R: dict, rule: dict | None = None) -> str:
              + (f'<span>{_e(series[-1].get("signal_day", "")[5:])}</span>' if n > 1 else '') + '</p>'
              '<p class="legend"><i class="agent"></i>每晚超额的累计和（百分点）</p></div>')
     label = {'valid': '有效', 'missing': '缺榜', 'empty': '名单空'}
+    rule = rule or {}
+    n = rule.get('n', 5)
 
     def pct(v):
         return '—' if v is None else f'{v:+.2f}'
@@ -181,12 +183,11 @@ def _paper_rank(R: dict, rule: dict | None = None) -> str:
         f'<td class="c"><span class="st {"ok" if s.get("status") == "valid" else "err"}">{label.get(s.get("status"), "—")}</span></td>'
         f'<td>{"—" if s.get("M") is None else s["M"]}</td><td>{pct(s.get("top_mean"))}</td><td>{pct(s.get("pool_mean"))}</td>'
         f'<td>{_signed(s.get("score"), lambda v: f"{v:+.2f}") if s.get("score") is not None else "—"}</td>'
-        f'<td class="ind">{"待核" if s.get("undetermined") else ""}</td></tr>'
+        f'<td class="ind">{_rank_note(s, n)}</td></tr>'
         for s in reversed(series[-10:]))
     # 覆盖率写分子分母和两位小数：整数百分数会把 89.92% 显示成 90%，和「不足 90%，不下结论」对不上。
     # 分母和 paper._rank_verdict 一样：不算名单空的晚，名单不多于 5 只的晚也不算
-    rule = rule or {}
-    n, need, cov = rule.get('n', 5), rule.get('coverage_min', .9), R.get('coverage')
+    need, cov = rule.get('coverage_min', .9), R.get('coverage')
     eligible = [s for s in series if s.get('status') != 'empty' and (s.get('M') is None or s['M'] > n)]
     share = '—' if cov is None else (f'{sum(s.get("status") == "valid" for s in eligible)} / {len(eligible)}'
                                      f'（{cov:.2%}' + (f'，未达 {need:.0%}' if cov < need else '') + '）')
@@ -204,7 +205,37 @@ def _paper_rank(R: dict, rule: dict | None = None) -> str:
             '和同晚名单每只同样做法的平均比。单位是百分点。测的是挑票，不是账户的钱。</p>')
 
 
-def _paper_positions(ps: list) -> str:
+def _valuation(ps: list, cash, equity, fees, last_day) -> str:
+    """总资产怎么来的：现金 + 持仓按最后收盘的市值 − 假如按这个价卖掉的费用。只读账本、用账户登记的费率重算一遍核对，
+    不是已经卖出，也不再扣一次钱；核不平就写出来，不拿差额冒充费用。"""
+    from . import paper
+    from .web import _e
+
+    if cash is None or equity is None or not fees or any(p.get('last_close') is None for p in ps):
+        return '<p class="note">估值拆分不可核（账本里缺现金、总资产、费率或持仓的最后收盘价）。</p>'
+    value = sum(round(p['shares'] * p['last_close'], 2) for p in ps)
+    fee = sum(float(paper._fee(round(p['shares'] * p['last_close'], 2), fees, True)) for p in ps)
+    old = sorted({p['last_day'] for p in ps if p.get('last_day') and last_day and p['last_day'] < last_day})
+    gap = round(cash + value - fee - equity, 2)
+    text = (f'总资产 {equity:,.2f} 元 = 现金 {cash:,.2f} + 持仓按最后收盘 {value:,.2f} − 假如按这个价卖掉的费用 {fee:,.2f}。'
+            '这是估值，不是已经卖出。')
+    if old:
+        text += f'有持仓沿用 {"、".join(old)} 的收盘价（之后没取到行情）。'
+    if abs(gap) >= .01:
+        text += f'按账户费率重算差 {gap:+,.2f} 元，待核。'
+    return f'<p class="note">{_e(text)}</p>'
+
+
+def _rank_note(s: dict, n: int) -> str:
+    notes = ['待核'] if s.get('undetermined') else []
+    m = s.get('M')
+    if s.get('status') == 'valid' and m is not None and 0 < m <= n and abs(s.get('score') or 0) < 1e-9:
+        # 名单不多于 n 只时榜内就是整张名单，超额只能是 0；这一晚照常计入，只是没得挑（Opal B1）
+        notes.append(f'当晚名单只有 {m} 只，全报，超额必为 0')
+    return '；'.join(notes)
+
+
+def _paper_positions(ps: list, cash=None, equity=None, fees=None, last_day=None) -> str:
     from .web import _e
 
     if not ps:
@@ -212,12 +243,13 @@ def _paper_positions(ps: list) -> str:
     rows = ''.join(
         f'<tr><td class="name">{_e(p.get("name") or "")}</td><td class="code">{_e(p.get("code", ""))}</td>'
         f'<td>{_yuan(p.get("shares"))}</td><td>{_px(p.get("buy_price"))}</td><td>{_e(p.get("buy_day") or "—")}</td>'
-        f'<td>{_px(p.get("stop"))}</td><td>{p.get("held_days", 0)} / {p.get("max_days", "—")}</td>'
+        f'<td>{_px(p.get("stop"))}</td><td>{_px(p.get("last_close"))}<small>{_e((p.get("last_day") or "")[5:])}</small></td>'
+        f'<td>{p.get("held_days", 0)} / {p.get("max_days", "—")}</td>'
         f'<td class="ind">{"待卖（跌停没卖掉）" if p.get("pending_sell") else ""}{_e("；".join(p.get("flags") or []))}</td></tr>'
         for p in ps)
     return ('<div class="tbl"><table><thead><tr><th class="name">名称</th><th class="code">代码</th><th>股数</th><th>买价</th>'
-            '<th>买入日</th><th>止损</th><th>已拿 / 最多</th><th class="ind">备注</th></tr></thead>'
-            f'<tbody>{rows}</tbody></table></div>')
+            '<th>买入日</th><th>止损</th><th>最后收盘</th><th>已拿 / 最多</th><th class="ind">备注</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table></div>' + _valuation(ps, cash, equity, fees, last_day))
 
 
 def _fees_note(t: dict) -> str:
@@ -235,16 +267,16 @@ def _mirror_cell(t: dict, m: dict | None) -> str:
     """同一张买单按机械卖法（只看止损和到期）走的结果：两边同价同量买进、都卖了、都没待核，才写差多少。"""
     from .web import _e, _signed
 
-    if t.get('buy_price') is None:
-        return '—'
-    if not m or m.get('buy_price') is None:
-        why = (m or {}).get('status', '').partition('：')[2]
-        return '没买到' + (f'<small>{_e(why)}，前面的单占了名额或现金</small>' if why else '')
-    if (m['buy_price'], m.get('shares')) != (t['buy_price'], t.get('shares')):
-        return '买得不一样<small>不比</small>'
+    if not m:
+        return '无对应记录'
+    if m.get('buy_price') is None:
+        return _e(m.get('status') or '没买到')
+    same_entry = (m.get('target_day'), m['buy_price'], m.get('shares')) == (t.get('target_day'), t.get('buy_price'), t.get('shares'))
     if m.get('sell_day') is None:
-        return '拿着'
+        return '拿着' if same_entry else '拿着<small>入场不同，不比</small>'
     sell = f'{_e(m["sell_day"][5:])} {_px(m.get("sell_price"))}<small>{_e(m.get("sell_reason") or "")}</small>'
+    if not same_entry:
+        return sell + '<small>入场不同，不比</small>'
     if t.get('sell_day') is None or t.get('flags') or m.get('flags'):
         return sell
     diff = t['pnl'] - m['pnl']
@@ -256,7 +288,7 @@ def _paper_trades(ts: list, mirror: list | None = None) -> str:
 
     if not ts:
         return '<p class="empty">还没有交易。</p>'
-    by_leg = {(m.get('leg_id'), m.get('code')): m for m in mirror or []}
+    by_leg = {(m['leg_id'], m.get('code')): m for m in mirror or [] if m.get('leg_id')}
     rows = []
     for t in reversed(ts):
         bought = t.get('buy_price') is not None
@@ -376,7 +408,8 @@ def paper_page(L: dict | None, generated: datetime) -> str:
             _section('p-curve', '资金曲线', _paper_curve(L)),
             _section('p-rank', '前 5 榜', _paper_rank(dict((L.get('verdict') or {}).get('ranking') or {}, **(
                 L.get('ranking') or {})), acc.get('ranking'))),
-            _section('p-pos', '当前持仓', _paper_positions((L.get('agent') or {}).get('positions') or [])),
+            _section('p-pos', '当前持仓', _paper_positions((L.get('agent') or {}).get('positions') or [],
+                                                         _last((L.get('agent') or {}).get('cash')), eq, acc.get('fees'), last)),
             _section('p-trades', '每一笔', _paper_trades((L.get('agent') or {}).get('trades') or [],
                                                        (L.get('mirror') or {}).get('trades') or [])),
             _section('p-orders', '下单记录', _paper_orders(L)),

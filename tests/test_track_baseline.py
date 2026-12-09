@@ -61,3 +61,11 @@ def test_sample_note_after_twenty_days(market):
     summary = track.review_summary(t, f, info)
     for text in ['\n'.join(report._track(summary)), web._track(summary, None)]:
         assert '当前 21 个名单日' in text and '首板 21 天（' in text and '±' in text
+
+
+@pytest.mark.parametrize(('difference', 'margin', 'expected'), [(-2., .5, '超过粗估误差'), (.3, .5, '在误差范围内'),
+                                                               (None, None, '暂时无法判断')])
+def test_sample_note_follows_the_reported_uncertainty(difference, margin, expected):
+    summary = pd.DataFrame([dict(list='first', days=2, paired=1 if margin is None else 2, difference=difference, margin=margin)])
+    for text in ('\n'.join(report._track(summary)), web._track(summary, None)):
+        assert expected in text

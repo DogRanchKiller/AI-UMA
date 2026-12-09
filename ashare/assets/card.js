@@ -98,14 +98,18 @@ function step(d) {
 }
 
 document.addEventListener('click', e => {
-  if (!DLG || e.target.closest('button[data-sort], button[data-more], button[data-rows], button[data-ind], a, dialog, input')) return;
+  if (!DLG || e.target.closest('button[data-sort], button[data-more], button[data-rows], button[data-ind], a, dialog, input, label')) return;
   const el = e.target.closest('[data-code]');
   if (!el || !CARDS[el.dataset.code]) return;
-  const scope = el.closest('tbody, .fgrp') || document;
-  C.list = [...scope.querySelectorAll('[data-code]')].filter(x => !x.hidden && CARDS[x.dataset.code]).map(x => x.dataset.code);
+  const scope = el.closest('table, .fgrp, .ladder-chips') || document;
+  C.list = [...scope.querySelectorAll('[data-code]')].filter(x => !x.closest('[hidden]') && CARDS[x.dataset.code]).map(x => x.dataset.code);
   C.i = Math.max(0, C.list.indexOf(el.dataset.code));
   show(el.dataset.code);
-  if (!DLG.open) DLG.showModal();
+  if (!DLG.open) {
+    const trigger = el.querySelector('.stock-name') || el;
+    trigger.focus({preventScroll: true});
+    DLG.showModal();
+  }
 });
 
 if (DLG) {

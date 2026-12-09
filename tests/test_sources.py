@@ -30,6 +30,23 @@ def test_pool_dates(api):
     assert sources.pool('zt', date(2026, 9, 1))[0] is None
 
 
+def test_null_names_stay_unknown_in_snapshot_and_pool(monkeypatch):
+    row = {'f12': '600000', 'f13': 1, 'f14': None, 'f2': 10, 'f3': 1, 'f17': 10, 'f15': 10, 'f16': 10, 'f18': 9.9,
+           'f5': 100, 'f6': 1e5, 'f8': 1, 'f10': 1, 'f62': 0, 'f100': '银行', 'f297': 20261209}
+    monkeypatch.setattr(sources, '_ulist', lambda secids: [row])
+    assert sources.snapshot(['1.600000'])['name'].tolist() == ['']
+    monkeypatch.setattr(sources, 'get_json', lambda *_: {'rc': 0, 'data': {'qdate': 20261204, 'pool': [dict(ROW, n=None)], 'tc': 1}})
+    assert sources.pool('zt', date(2026, 12, 4))[1]['name'].tolist() == ['']
+
+
+def test_optional_pool_fields_do_not_discard_other_stocks(monkeypatch):
+    rows = [dict(ROW, fbt='-', lbc=1.5, zbc=-1), dict(ROW, c='600002', fbt=126199)]
+    monkeypatch.setattr(sources, 'get_json', lambda *_: {'rc': 0, 'data': {'qdate': 20261204, 'pool': rows, 'tc': 2}})
+    day, pool = sources.pool('zt', date(2026, 12, 4))
+    assert day == date(2026, 12, 4) and len(pool) == 2 and pool.first_seal.tolist() == ['', '']
+    assert pool.loc[0, ['boards', 'breaks']].isna().all() and pool.loc[1, ['boards', 'breaks']].tolist() == [1, 0]
+
+
 def test_pool_refetches_until_clean(monkeypatch):
     """坏回包的行数照样等于 tc，只是有重复、漏票：重取到干净的为止；一直不干净就报错，不能拿来用。"""
     dirty, clean = [ROW, ROW], [ROW, {**ROW, 'c': '600002'}]
@@ -87,6 +104,20 @@ def test_qq_rejects_bad_batch(qq, status, text, error):
     with pytest.raises(error):
         sources.snapshot_qq(['sh600001'])
     assert len(batches) == 3 and waits == [1, 1]
+
+
+def test_qq_auction_window_drops_virtual_and_continuous_quotes(qq):
+    replies, _, _ = qq
+    codes, quotes = ['sh600001', 'sh600002', 'sh600003', 'sh600004'], []
+    for code, stamp in zip(codes, ('20261210092450', '20261210092501', '20261210092959', '20261210093101')):
+        fields = ['1'] * 51
+        fields[1:3] = ['甲', code[2:]]
+        fields[30] = stamp
+        quotes.append(f'v_{code}="{"~".join(fields)}";')
+    replies.append((200, ''.join(quotes)))
+    assert sources.snapshot_qq(codes, ('092500', '093000'))['code'].tolist() == ['sh600002', 'sh600003']
+    replies.append((200, ''.join(quotes)))
+    assert len(sources.snapshot_qq(codes)) == 4        # 不是竞价就不按时刻筛
 
 
 def test_qq_accepts_none_match(qq):

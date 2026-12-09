@@ -125,6 +125,13 @@ def verdict(spec, table):
     return results
 
 
+# 冻结以后用户同意过的计算改动。规则页仍照实列出指纹变了的函数，这里只补上原因。
+APPROVED_CHANGES = {
+    'patterns.outcomes': '12-10 改，恰好跌到 -7% 时浮点比较不触发止损（10 × 0.93 比 9.30 小一点点），改成触发',
+    'rules.sell': '12-10 改，同上，恰好碰到止损价也算止损',
+}
+
+
 def _fingerprint():
     code, constants = {}, {}
     for module, functions, names in [
@@ -333,6 +340,9 @@ def write_section(spec):
             changed.extend(k for k in sorted(current.keys() | original.keys()) if current.get(k) != original.get(k))
         if changed:
             lines.extend(['冻结后这些计算改过：' + '、'.join(changed) + '（冻结时的指纹见 data/frozen_impl.json）', ''])
+            known = [f'{k}：{APPROVED_CHANGES[k]}' for k in changed if k in APPROVED_CHANGES]
+            if known:
+                lines.extend(['其中经用户同意的改动：' + '；'.join(known) + '。没写原因的是没登记过的改动。', ''])
     lines.append(f"{spec['date']} 冻结 {len(spec['rules'])} 条。以后体检沿用此清单，换清单需手动删除 data/frozen_rules.json 重新冻结。")
     if 'original_registered' in ev:
         days = len(_calendar_dates(table, ev))

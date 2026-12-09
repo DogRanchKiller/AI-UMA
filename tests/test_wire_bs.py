@@ -54,6 +54,22 @@ def test_whole_day_goes_straight_to_baostock(monkeypatch):
     assert done == set(codes) and '直接用 BaoStock' in logs[0]
 
 
+@pytest.mark.parametrize('second,status,rows,completed', [('10.32', '1', 1, True), ('10.33', '1', 0, False),
+                                                          ('10.32', '0', 0, False)])
+def test_bs_same_day_twice(monkeypatch, second, status, rows, completed):
+    # 同一天回两行：一样的折成一行；不一样的（含一行停牌一行有成交）这只不收、不记完成，别的股票照常（Beryl、Jet 12-10）
+    day = date(2026, 12, 4)
+    def query(code, fields, **kw):
+        pairs = [('10.32', '1'), (second, status)] if code == 'sh.600000' else [('10.30', '1')]
+        lines = [[code, str(day), '10.27', '10.40', '10.20', c, '10.27', '100', '1000', s] for c, s in pairs]
+        ticks = iter([True] * len(lines) + [False])
+        return SimpleNamespace(error_code='0', next=lambda: next(ticks), get_row_data=lambda: lines.pop(0))
+    monkeypatch.setattr(bars, 'bs_session', lambda: nullcontext(SimpleNamespace(query_history_k_data_plus=query)))
+    done = set()
+    got = bars._baostock_days(['sh600000', 'sh600001'], day, day, print, completed=done)
+    assert (got.code == 'sh600000').sum() == rows and ('sh600000' in done) == completed and 'sh600001' in done
+
+
 @pytest.mark.parametrize('high,prev,volume,status,ipo,expected', [
     ('9','10','100','1',False,None), ('inf','10','100','1',False,None),
     ('11','','100','1',False,None), ('11','','100','1',True,1),

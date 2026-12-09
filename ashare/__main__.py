@@ -53,7 +53,8 @@ def main(argv=None) -> int:
                 # 锁单以后马上重出模拟页，不然要等第二天收盘结算，当晚页面一直写「还没有单子」
                 try:
                     paper.settle(print)
-                    daily.refresh_live()
+                    if not daily.refresh_live():
+                        print('单子已收下，线上模拟页尚未更新。', file=sys.stderr)
                 except Exception as exc:
                     print(f'单子已收下，重出模拟页失败：{exc}', file=sys.stderr)
             elif args.operation == 'pack':

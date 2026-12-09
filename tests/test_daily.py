@@ -45,7 +45,7 @@ def _snap(day=TODAY, pct=(10.0, 3.0, -1.0), net=(5e7, -1e7, 2e6)):
     pre = 10.0
     close = [board.limit_up(pre) if p == 10.0 else round(pre * (1 + p / 100), 2) for p in pct]
     return pd.DataFrame({'code': CODES, 'name': ['甲', '乙', '丙'], 'close': close, 'pct': list(pct),
-                         'open': [pre] * 3, 'high': close, 'low': [min(pre, c) for c in close], 'preclose': pre,
+                         'open': [pre] * 3, 'high': [max(pre, c) for c in close], 'low': [min(pre, c) for c in close], 'preclose': pre,
                          'volume': [3000.0] * 3, 'amount': [3e7] * 3, 'turnover': [2.0] * 3, 'vol_ratio': 1.0,
                          'net_main': list(net), 'industry': ['电力', '电力', '银行'], 'trade_date': day})
 
@@ -322,9 +322,24 @@ def test_midday_and_auction_windows(env, monkeypatch):
 
 def test_midday_log_excludes_st(env, monkeypatch):
     snap = _snap(net=(2e8, 1e8, -7e8)).assign(name=['甲', '乙', '*ST丙'])
+    monkeypatch.setattr(daily, 'load_info', lambda: pd.DataFrame({'code': CODES}))
     _use(monkeypatch, snap)
     daily.midday(clock=lambda:_at(TODAY, 11, 35))
     assert '主板主力净额 +3.0 亿' in paths.LOG.read_text(encoding='utf-8')
+
+
+def test_midday_partial_eastmoney_is_not_reported_as_main_board_total(env, monkeypatch):
+    info = pd.DataFrame({'code': [*CODES, 'sh600002', 'sh600003']})
+    monkeypatch.setattr(daily, 'load_info', lambda: info)
+    _use(monkeypatch, _snap(net=(2e8, 2e8, 2e8)))
+    monkeypatch.setattr(sources, 'snapshot_qq', lambda codes: (_ for _ in ()).throw(ConnectionError('腾讯也断了')))
+    daily.midday(clock=lambda: _at(TODAY, 11, 35))
+    log = paths.LOG.read_text(encoding='utf-8')
+    assert '主板主力净额 —' in log and '+6.0 亿' not in log
+    monkeypatch.setattr(daily, 'load_info', lambda: pd.DataFrame(columns=['code']))   # 没有资料表：不知道平常多少只
+    paths.LOG.unlink()
+    daily.midday(clock=lambda: _at(TODAY, 11, 36))
+    assert '主板主力净额 —' in paths.LOG.read_text(encoding='utf-8')
 
 
 def test_auction_prepends_section_to_latest(env, monkeypatch):
@@ -344,6 +359,54 @@ def test_auction_prepends_section_to_latest(env, monkeypatch):
     assert web.AUCTION_SLOT in (env / '复盘' / f'{TODAY}.html').read_text(encoding='utf-8')   # 前一天的网页不动
 
 
+def test_relay_goes_into_latest_only_and_survives_auction(env, monkeypatch):
+    prev = date.fromisoformat(HIST[-1])
+    paths.day_dir(prev).mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({'code': CODES[:2], 'name': ['甲', '乙'], 'boards': [1, 1], 'first_seal': ['09:30'] * 2}).to_csv(
+        paths.day_dir(prev) / 'zt.csv', index=False)
+    snap = _snap()
+    zt = snap.iloc[:1][['code', 'name', 'close', 'pct', 'amount', 'industry']].assign(
+        boards=2, first_seal='09:35', last_seal='09:35', seal_fund=1e7, breaks=0, turnover=2.0, float_mv=1e9)
+    zb = snap.iloc[1:2][['code', 'name', 'close', 'pct', 'amount', 'industry']].assign(
+        first_seal='09:40', breaks=1, turnover=2.0, float_mv=1e9, amplitude=5.0)
+    empty = zt.iloc[:0].assign(y_boards=1)
+    empty.attrs['empty_pool'] = True
+    pools = {'zt': zt, 'zb': zb}
+    monkeypatch.setattr(sources, 'pool', lambda kind, d: (d, pools[kind]) if d == TODAY and kind in pools else (None, empty))
+    _use(monkeypatch, snap)
+    published = []
+    monkeypatch.setattr(daily.online, 'publish', lambda data, log, pages: published.append(pages) or True)
+    daily.close(now=_at(TODAY, 15, 40))
+    latest, dated = ((paths.REPORTS / f'{n}.md').read_text(encoding='utf-8') for n in ('最新', TODAY))
+    assert '## 接力' in latest and '| 首板 | 2 | 2 | 1 | 1/2（50%） | 1/2（50%） |' in latest
+    assert '接力' not in dated and latest.index('## 昨天涨停的今天去哪了') < latest.index('## 接力')
+    page, archive = ((paths.REPORTS / f'{n}.html').read_text(encoding='utf-8') for n in ('最新', TODAY))
+    assert 'id="relay"' in page and 'id="relay"' not in archive and archive.count(daily.relay.SLOT) == 1
+    nxt = date.fromordinal(TODAY.toordinal() + 3 if TODAY.weekday() == 4 else TODAY.toordinal() + 1)
+    _use(monkeypatch, _snap(day=nxt, pct=(4.0, 0.0, 0.0)))
+    daily.auction(clock=lambda: _at(nxt, 9, 26))
+    latest = (paths.REPORTS / '最新.md').read_text(encoding='utf-8')
+    page = (paths.REPORTS / '最新.html').read_text(encoding='utf-8')
+    assert latest.index('今早竞价') < latest.index('## 接力') and 'id="relay"' in page and 'id="auction"' in page
+    assert published[-1]['复盘'] == page       # 打包核对认得「日期版 + 接力段 + 竞价段」
+    # 补充段缓存丢了一份：最新版是「日期版 + 竞价段」时仍认得同一批，不会一直拒绝打包
+    (paths.day_dir(TODAY) / 'extra.html').unlink()
+    daily.auction(clock=lambda: _at(nxt, 9, 27))
+    page = (paths.REPORTS / '最新.html').read_text(encoding='utf-8')
+    latest = (paths.REPORTS / '最新.md').read_text(encoding='utf-8')
+    assert 'id="relay"' not in page and '## 接力' not in latest and published[-1]['复盘'] == page
+
+
+def test_extra_write_failure_still_publishes_plain_latest(env, monkeypatch):
+    _use(monkeypatch, _snap())
+    monkeypatch.setattr(daily.online, 'publish', lambda data, log, pages: True)
+    monkeypatch.setattr(daily.relay, 'build', lambda *a, **k: (_ for _ in ()).throw(OSError('写不进去')))
+    daily.close(now=_at(TODAY, 15, 40))
+    assert (paths.day_dir(TODAY) / 'published.txt').read_text(encoding='utf-8') == '已发布'
+    assert '接力段没生成' in paths.LOG.read_text(encoding='utf-8')
+    assert not (paths.day_dir(TODAY) / 'extra.md').exists()
+
+
 def test_auction_ratio_uses_picks_fallback(env, monkeypatch):
     prev = date.fromisoformat(HIST[-1])
     _pool_has(monkeypatch, prev, _snap(day=prev, pct=(10.0, 10.0, -1.0)))  # 两只首板昨成交各 3000 万
@@ -354,7 +417,7 @@ def test_auction_ratio_uses_picks_fallback(env, monkeypatch):
     assert not market.exists()
     out = paths.day_dir(TODAY) / 'auction_picks.csv'
     rows = pd.read_csv(out)
-    assert rows.columns.tolist() == ['list', 'code', 'name', 'pct', 'amount', 'ratio', 'label']
+    assert rows.columns.tolist() == ['list', 'code', 'name', 'pct', 'amount', 'ratio', 'label', 'at_limit']
     assert rows.set_index('code')['ratio'].to_dict() == {CODES[0]: 0.05, CODES[1]: 0.05}
 
     daily._write_csv(pd.DataFrame({'code': [CODES[0]], 'amount': [1.5e7]}), market)
@@ -372,6 +435,23 @@ def test_auction_skips_missing_report(env, monkeypatch, missing):
     monkeypatch.setattr(sources, 'pool', lambda *args: pytest.fail('竞价不应补取历史池'))
     with pytest.raises(daily.Skip, match=f'{prev} 的复盘没生成'):
         daily.auction(clock=lambda: _at(TODAY, 9, 26))
+
+
+@pytest.mark.parametrize('slots', [0, 2])
+def test_auction_requires_one_slot_before_replacing_latest(env, monkeypatch, slots):
+    prev = date.fromisoformat(HIST[-1])
+    d = paths.day_dir(prev)
+    daily._write_text('{}', d / 'summary.json')
+    daily._write_text('list,code,name,amount,boards', d / 'picks.csv')
+    daily._write_text('# 复盘\n正文', paths.REPORTS / f'{prev}.md')
+    daily._write_text('<html>' + web.AUCTION_SLOT * slots + '</html>', paths.REPORTS / f'{prev}.html')
+    for ext in ('md', 'html'):
+        daily._write_text('上一版', paths.REPORTS / f'最新.{ext}')
+    _use(monkeypatch, _snap())
+    with pytest.raises(ValueError, match='竞价插入位置'):
+        daily.auction(clock=lambda: _at(TODAY, 9, 26))
+    assert (paths.day_dir(TODAY) / 'auction.csv').is_file() and not (paths.day_dir(TODAY) / 'auction_picks.csv').exists()
+    assert all((paths.REPORTS / f'最新.{ext}').read_text(encoding='utf8') == '上一版' for ext in ('md', 'html'))
 
 
 def test_auction_does_not_use_older_report_when_previous_day_cannot_be_rebuilt(env, monkeypatch):
@@ -421,7 +501,7 @@ def test_auction_at_open_skips_before_any_output(env, monkeypatch):
 
 
 def test_auction_table_capped_per_list(env, monkeypatch):
-    """名单很长时（11-30 连板 122 只），9:26 的竞价表每张名单只列前几只，全部留在 auction_picks.csv。"""
+    """Markdown 截断，HTML 折叠；两者和 CSV 都保持原来的顺序。"""
     monkeypatch.setattr(report, 'SHOW', 1)
     _use(monkeypatch, _snap(pct=(10.0, 10.0, -1.0)))                 # 两只首板
     daily.close(now=_at(TODAY, 15, 40))
@@ -431,8 +511,65 @@ def test_auction_table_capped_per_list(env, monkeypatch):
     head = (env / '复盘' / '最新.md').read_text(encoding='utf-8').split('**今天情绪')[0]
     assert sum(line.startswith('| 首板 |') for line in head.splitlines()) == 1
     assert '一共 2 只' in head
-    assert '| 昨首板 | 2 | 2 | 0 | 0 | 1 | +0.50% |' in head        # 分档按昨晚全部首板算，不受 SHOW 截断
+    assert '| 昨首板 | 2 | 2 | 0 | 0 | 1 | 0 | +0.50% |' in head        # 分档按昨晚全部首板算，不受 SHOW 截断
     assert len(pd.read_csv(env / 'data' / 'daily' / str(nxt) / 'auction_picks.csv')) == 2
+    html = (paths.REPORTS / '最新.html').read_text(encoding='utf-8')
+    auction = html.split('<section id="auction"', 1)[1].split('</section>', 1)[0]
+    visible, hidden = auction.split('<tbody id="auction-more-first" hidden>')
+    assert f'data-auction-code="{CODES[0]}"' in visible and f'data-auction-code="{CODES[1]}"' in hidden
+    assert 'aria-controls="auction-more-first" aria-expanded="false"' in hidden and '展开其余 1 只' in hidden
+
+
+def test_auction_invalid_denominator_and_missing_name(env, monkeypatch):
+    prev = date.fromisoformat(HIST[-1])
+    _pool_has(monkeypatch, prev, _snap(day=prev, pct=(10., 10., -1.)))
+    daily._reprocess([prev])
+    p = paths.day_dir(prev) / 'picks.csv'
+    daily._write_csv(daily._read_csv(p).assign(amount=0.), p)
+    _use(monkeypatch, _snap().assign(name=['甲', None, '丙'], amount=4256838., pct=[float('inf'), 9., 1.]))
+    daily.auction(clock=lambda: _at(TODAY, 9, 26))
+    rows = daily._read_csv(paths.day_dir(TODAY) / 'auction_picks.csv')
+    assert rows.code.tolist() == CODES[:1] and rows[['ratio', 'pct', 'label']].isna().all().all()
+    for ext in ('md', 'html'):
+        text = (paths.REPORTS / f'最新.{ext}').read_text(encoding='utf8')
+        assert '425.7万' in text and 'inf%' not in text
+
+
+def test_auction_zero_amount_with_volume_is_unknown_not_zero(env, monkeypatch):
+    prev = date.fromisoformat(HIST[-1])
+    _pool_has(monkeypatch, prev, _snap(day=prev, pct=(10., 10., -1.)))
+    daily._reprocess([prev])
+    _use(monkeypatch, _snap(pct=(4., 2., 1.)).assign(amount=[0., 1.5e6, 1.5e6]))
+    daily.auction(clock=lambda: _at(TODAY, 9, 26))
+    rows = daily._read_csv(paths.day_dir(TODAY) / 'auction_picks.csv').set_index('code')
+    assert pd.isna(rows.at[CODES[0], 'amount']) and pd.isna(rows.at[CODES[0], 'ratio'])
+    assert rows.at[CODES[0], 'pct'] == 4. and rows.at[CODES[1], 'ratio'] == .05
+
+
+def test_auction_shows_how_many_of_each_list_got_a_quote(env, monkeypatch):
+    prev = date.fromisoformat(HIST[-1])
+    _pool_has(monkeypatch, prev, _snap(day=prev, pct=(10., 10., -1.)))
+    daily._reprocess([prev])
+    # 今早一只停牌没报价、一只戴帽
+    _use(monkeypatch, _snap(pct=(4., 2., 1.)).iloc[1:].assign(name=['*ST乙', '丙']))
+    daily.auction(clock=lambda: _at(TODAY, 9, 26))
+    md = (paths.REPORTS / '最新.md').read_text(encoding='utf-8')
+    page = (paths.REPORTS / '最新.html').read_text(encoding='utf-8')
+    assert '首板 昨晚 2 只，今早列出 0 只（ST 1、没有可用报价 1）' in md
+    assert '首板 昨晚 2 只，今早列出 0 只（ST 1、没有可用报价 1）' in page and '不当成平开' in page
+
+
+def test_auction_rows_mark_limit_price_by_cent(env, monkeypatch):
+    prev = date.fromisoformat(HIST[-1])
+    _pool_has(monkeypatch, prev, _snap(day=prev, pct=(10., 10., -1.)))
+    daily._reprocess([prev])
+    # 昨收 7.73：8.50 是涨停价（+9.96%），8.49 差一分
+    _use(monkeypatch, _snap(pct=(9.96, 9.83, 1.)).assign(close=[8.50, 8.49, 7.80], preclose=7.73))
+    daily.auction(clock=lambda: _at(TODAY, 9, 26))
+    rows = daily._read_csv(paths.day_dir(TODAY) / 'auction_picks.csv').set_index('code')
+    assert rows['at_limit'].astype(str).tolist()[:2] == ['True', 'False']
+    page = (paths.REPORTS / '最新.html').read_text(encoding='utf-8')
+    assert page.count('class="auc-limit"') == 1 and '大幅高开 · 涨停价' in (paths.REPORTS / '最新.md').read_text(encoding='utf-8')
 
 
 def test_tencent_fallback_when_eastmoney_down(env, monkeypatch):

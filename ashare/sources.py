@@ -38,6 +38,11 @@ def _ulist(secids: list[str]) -> list[dict]:
     return (j.get('data') or {}).get('diff') or []
 
 
+def _name(name) -> str:
+    # 东财名称为 null 时 str() 会得到 'None'，被当成普通股名；留空，按名称未知排除
+    return board.clean_name(name) if isinstance(name, str) else ''
+
+
 def snapshot(secids: list[str] | None = None) -> pd.DataFrame:
     """主板个股快照。停牌、退市（无报价）的行去掉。trade_date 是行情所属交易日。
     一批一批顺序取，批与批之间由 net.get_json 隔开（东财两个请求至少隔 1 秒）。"""
@@ -51,7 +56,7 @@ def snapshot(secids: list[str] | None = None) -> pd.DataFrame:
     for col in NUMERIC:
         df[col] = pd.to_numeric(df[col], errors='coerce')
     df['code'] = [board.to_code(n, m) for n, m in zip(df['num'], df['market'])]
-    df['name'] = df['name'].map(board.clean_name)
+    df['name'] = df['name'].map(_name)
     df['industry'] = df['industry'].replace('-', '')
     df['trade_date'] = pd.to_datetime(df['trade_date'].astype(str), format='%Y%m%d', errors='coerce').dt.date
     df = df[df['code'].map(board.is_main) & (df['close'] > 0) & (df['volume'] > 0)]
@@ -124,7 +129,7 @@ def index_quotes(day: date) -> list[dict] | None:
             if len(v[30]) != 14 or not v[30].isdigit() or v[30][:8] != day.strftime('%Y%m%d'):
                 raise ValueError(f'{code} 行情时间与 {day} 不符')
             close, preclose, change, pct = (float(v[i]) for i in (3, 4, 31, 32))
-            if not all(map(math.isfinite, (close, preclose, change, pct))):
+            if not all(map(math.isfinite, (close, preclose, change, pct))) or close <= 0 or preclose <= 0:
                 raise ValueError(f'{code} 行情数值无效')
             quotes[code] = dict(code=code, name=names[code], close=close, pct=pct)
         if missing := names.keys() - quotes.keys():
@@ -136,7 +141,8 @@ def index_quotes(day: date) -> list[dict] | None:
     return [quotes[code] for code in names]
 
 
-def _qq(codes: list[str]) -> list[dict]:
+def _qq(codes: list[str], window: tuple[str, str] | None = None) -> list[dict]:
+    """window：('092500', '093000') 这样的时分秒区间，只要报价时刻落在里面的行（竞价用：9:25 前是虚拟价，9:30 后混进连续竞价）。"""
     from .net import _session
 
     response = _session(False).get(QQ + ','.join(codes), timeout=10)
@@ -155,25 +161,28 @@ def _qq(codes: list[str]) -> list[dict]:
                 raise ValueError(f'腾讯回包 {code} 一行不完整')
             continue
         # 没请求的、重复的、代码对不上的行不要；请求了没回的（退市等）不在这里报错，整体覆盖率由 take_snapshot 判断
-        if code not in wanted or code in seen or v[2] != code[2:]:
+        stamp = v[30]
+        if code not in wanted or code in seen or v[2] != code[2:] or len(stamp) != 14 or not stamp.isdigit():
+            continue
+        if window and not window[0] <= stamp[8:] < window[1]:
             continue
         seen.add(code)
         amount = v[35].split('/')
         rows.append({'code': code, 'name': v[1], 'close': v[3], 'preclose': v[4],
                      'open': v[5], 'volume': v[6], 'high': v[33], 'low': v[34], 'pct': v[32],
                      'amount': amount[2] if len(amount) == 3 else None, 'turnover': v[38], 'vol_ratio': v[49],
-                     'trade_date': v[30][:8]})
+                     'trade_date': stamp[:8]})
     return rows
 
 
-def snapshot_qq(codes: list[str]) -> pd.DataFrame:
-    """备用快照：腾讯行情。没有主力净额和行业，只在东财不可用时用。"""
+def snapshot_qq(codes: list[str], window: tuple[str, str] | None = None) -> pd.DataFrame:
+    """备用快照：腾讯行情。没有主力净额和行业，只在东财不可用时用。window 见 _qq。"""
     batches = [codes[i:i + 60] for i in range(0, len(codes), 60)]
     rows = []
     for part in batches:
         for attempt in range(3):
             try:
-                rows += _qq(part)
+                rows += _qq(part, window)
                 break
             except Exception:
                 if attempt == 2:
@@ -194,8 +203,15 @@ def snapshot_qq(codes: list[str]) -> pd.DataFrame:
 
 
 def _hhmm(v) -> str:
-    v = int(v or 0)
-    return f'{v // 10000:02d}:{v // 100 % 100:02d}' if v else ''
+    try:
+        stamp = float(v)
+    except (TypeError, ValueError):
+        return ''
+    if not stamp.is_integer() or not 0 < stamp < 240000:
+        return ''
+    hour, rest = divmod(int(stamp), 10000)
+    minute, second = divmod(rest, 100)
+    return f'{hour:02d}:{minute:02d}' if minute < 60 and second < 60 else ''
 
 
 POOLS = {
@@ -259,11 +275,15 @@ def pool(kind: str, day: date) -> tuple[date | None, pd.DataFrame]:
     out = pd.DataFrame([{'code': board.to_code(r['c'], r['m']), **{v: r.get(k) for k, v in fields.items()}}
                         for r in rows], columns=['code', *fields.values()])
     if not out.empty:
-        out['name'] = out['name'].map(board.clean_name)
+        out['name'] = out['name'].map(_name)
         for col in ('close', 'pct', 'amount', 'float_mv', 'turnover', 'boards', 'breaks', 'seal_fund',
                     'amplitude', 'days', 'y_boards'):
             if col in out:
                 out[col] = pd.to_numeric(out[col], errors='coerce')
+        for col in ('boards', 'y_boards', 'breaks'):
+            if col in out:
+                values = out[col]
+                out[col] = values.where(values.ge(0 if col == 'breaks' else 1) & values.mod(1).eq(0))
         out['close'] = out['close'] / 1000
         for col in ('first_seal', 'last_seal', 'y_first_seal'):
             if col in out:
@@ -323,12 +343,16 @@ def ths_pool(kind: str, day: date) -> pd.DataFrame:
             # 天梯不回显日期，只能按请求日和逐层只数核对；坏回包不能当成全是首板。
             if not isinstance(ladder, list):
                 raise PoolError('同花顺连板天梯缺失')
+            pool_codes = {themes._code(r['code'], r['market_id']) for r in rows}
             for level in ladder:
                 stocks = level['code_list']
                 if not isinstance(stocks, list) or len(stocks) != level['number']:
                     raise PoolError('同花顺连板天梯不完整')
                 for stock in stocks:
                     code = themes._code(stock['code'], stock['market_id'])
+                    # 天梯会混入非主板（12-04 实包有 688489），只核对本池负责的范围。
+                    if board.is_main(code) and code not in pool_codes:
+                        raise PoolError(f'同花顺连板天梯的 {code} 不在涨停池')
                     n = int(stock['continue_num'])
                     if n < 2 or n != level['height'] or code in boards:
                         raise PoolError('同花顺连板天梯的层数或代码不符')
@@ -343,7 +367,8 @@ def ths_pool(kind: str, day: date) -> pd.DataFrame:
                         turnover=r.get('turnover_rate'), float_mv=r.get('currency_value'))
             if kind in ('zt', 'zb'):
                 # 没炸过板的 open_num 是 null：12-04 的 11 只、12-07 的 23 只和东财的 0 次逐只对上。
-                item.update(first_seal=themes._hm(r.get('first_limit_up_time')), breaks=r.get('open_num') or 0)
+                breaks = 0 if 'open_num' in r and r['open_num'] is None else r.get('open_num')
+                item.update(first_seal=themes._hm(r.get('first_limit_up_time')), breaks=breaks)
             if kind == 'zt':
                 item.update(boards=boards.get(code, 1), last_seal=themes._hm(r.get('last_limit_up_time')),
                             seal_fund=r.get('order_amount'))

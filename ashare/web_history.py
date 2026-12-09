@@ -86,7 +86,7 @@ def _hist_table(rows: list[dict]) -> str:
     trs = []
     for r in reversed(rows):
         lists = r.get('lists') or {}
-        n = '/'.join(str(lists.get(k, 0)) for k in TAGS)
+        n = '/'.join(report._num(lists.get(k, 0 if lists else None), '{:.0f}') for k in TAGS)
         snap = r.get('snap') or ''
         kind = SOURCE_KIND.get(r.get('source_kind'), '数据提示') if r.get('source') else ''
         data = (('腾讯＋新浪' if '新浪' in snap else _e(snap[:2]) if snap else '—')
@@ -103,7 +103,7 @@ def _hist_table(rows: list[dict]) -> str:
     return (f'<div class="tbl hist"><table><thead><tr>{head}</tr></thead><tbody>{"".join(trs)}</tbody></table></div>'
             '<p class="note">名单一栏是连板 / 首板 / 回调 / 突破的只数。「快照」是收盘那次全市场行情从哪来的，'
             '表里的主板主力净额只用东财汇总；「腾讯＋新浪」只在名单里显示新浪个股净额。「池子重建」= 东财涨停池那天不完整，按下一个交易日的昨日涨停名单补的，没有首封时间和炸板次数；'
-            '「日线推算」= 涨停池没取到，涨停、炸板按日线算；「同花顺池子」= 东财的池子没取到，用的同花顺的同名池子'
+            '「日线推算」= 涨停池没取到，涨停按日线推算；炸板池没取到则不报家数。「同花顺池子」= 东财的池子没取到，用的同花顺的同名池子'
             '（同花顺的跌停池没有封单、末封时间和连续跌停天数）。鼠标停上去看原话。'
             '「复盘」只有生成过网页的日子才能打开（线上版只放最新一天）。</p>')
 

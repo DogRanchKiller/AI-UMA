@@ -113,9 +113,27 @@ def upsert(df: pd.DataFrame, new: pd.DataFrame, *, calendar=(), traded=None) -> 
     return out
 
 
-def from_snapshot(snap: pd.DataFrame, day: date) -> pd.DataFrame:
+def from_snapshot(snap: pd.DataFrame, day: date, *, log=None) -> pd.DataFrame:
+    """收盘快照转日线；坏行留在原始快照，不能覆盖已有日线，也可据此在后面补缺。"""
+    from .sources import check_prices
+
     if 'trade_date' in snap:
         snap = snap[snap.trade_date.astype(str) == str(day)]
+    bad = []
+    for row in snap.itertuples():
+        name = getattr(row, 'name', '')
+        ipo = isinstance(name, str) and name.startswith('N') and len(name) > 1 and not name[1].isascii()
+        try:
+            check_prices(row.open, row.high, row.low, row.close, row.preclose, ipo=ipo)
+            if not np.isfinite(row.volume) or row.volume <= 0:
+                raise ValueError('成交量无效')
+        except (TypeError, ValueError):
+            bad.append(row.Index)
+    if bad:
+        if log:
+            codes = '、'.join(snap.loc[bad, 'code'].head(5))
+            log(f'{day} 快照 {len(bad)} 行价格或成交量无效（{codes}），未用于日线')
+        snap = snap.drop(index=bad)
     return snap.assign(date=str(day))[[c for c in COLS if c != 'adj']]
 
 
@@ -252,7 +270,7 @@ def _baostock_days(codes, beg: date, end: date, log, *, deadline=float('inf'), c
         for i, code in enumerate(codes):
             if monotonic() >= deadline:
                 break
-            batch = []
+            batch, by_day = [], {}
             try:
                 rs = bs.query_history_k_data_plus(f'{code[:2]}.{code[2:]}', fields, start_date=str(beg),
                                                   end_date=str(end), frequency='d', adjustflag='3')
@@ -261,6 +279,13 @@ def _baostock_days(codes, beg: date, end: date, log, *, deadline=float('inf'), c
                     if (len(raw) != 10 or raw[0] != f'{code[:2]}.{code[2:]}'
                             or not beg <= date.fromisoformat(raw[1]) <= end or raw[-1] not in ('0', '1')):
                         raise ValueError('行格式、代码或日期错误')
+                    # 同一天回了两行：一样的只看一行；不一样的（包括一行停牌一行有成交）这只整只不收，
+                    # 不然复权因子会被当成多过了一天
+                    if raw[1] in by_day:
+                        if by_day[raw[1]] != raw:
+                            raise ValueError(f'{raw[1]} 回了两行不同的数据')
+                        continue
+                    by_day[raw[1]] = raw
                     if raw[-1] == '0':
                         continue
                     volume = float(raw[7])

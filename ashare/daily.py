@@ -16,7 +16,8 @@ from datetime import date, datetime, time, timedelta
 
 import pandas as pd
 
-from . import bars, board, frozen, live, online, paths, patterns, recap, regime, report, rules, sources, themes, track, trend, web
+from . import (bars, board, frozen, live, online, paths, patterns, recap, regime, relay, report, rules, sources, themes,
+               track, trend, web)
 from .run_status import status
 from .net import repair_deadline
 
@@ -107,8 +108,9 @@ def _with_sina_flow(snap, flow):
     return snap.assign(net_main=net)
 
 
-def take_snapshot(today: date | None = None, with_flow: bool = True) -> tuple[pd.DataFrame, str]:
-    """东财快照，备用腾讯行情；需要资金时核对新浪价格再补个股净额。"""
+def take_snapshot(today: date | None = None, with_flow: bool = True, qq_window=None) -> tuple[pd.DataFrame, str]:
+    """东财快照，备用腾讯行情；需要资金时核对新浪价格再补个股净额。
+    qq_window：只收报价时刻在这个时分秒区间里的腾讯行（竞价用，见 sources._qq）。"""
     today = today or date.today()
     cutoff = today.isoformat()
 
@@ -136,7 +138,7 @@ def take_snapshot(today: date | None = None, with_flow: bool = True) -> tuple[pd
         log(f'东财快照失败（{type(exc).__name__}），改用腾讯')
     codes = info['code'].tolist() or sorted(bars.load()['code'].unique())
     try:
-        qq = latest_rows(sources.snapshot_qq(codes))
+        qq = latest_rows(sources.snapshot_qq(codes, qq_window) if qq_window else sources.snapshot_qq(codes))
         if len(qq):
             choices.append((qq, sources.QQ_SOURCE))
     except Exception:
@@ -146,7 +148,10 @@ def take_snapshot(today: date | None = None, with_flow: bool = True) -> tuple[pd
         raise ValueError('没有带行情日期的快照')
     snap, src = max(choices, key=lambda pair: (_data_day(pair[0]), len(pair[0])))
     if len(snap) < typical / 2:
-        raise ValueError(f'{src}快照只有 {len(snap)} 只，平时约 {typical} 只')
+        if not (qq_window and len(snap)):
+            raise ValueError(f'{src}快照只有 {len(snap)} 只，平时约 {typical} 只')
+        # 竞价只对照昨晚名单，每张名单写明今早列出几只；全市场少了不挡竞价表（盘后照旧要够数）
+        log(f'竞价快照只有 {len(snap)} 只（{src}，平时约 {typical} 只），按昨晚名单的覆盖出表')
     if src == sources.QQ_SOURCE and with_flow:
         try:
             checked = _with_sina_flow(snap, sources.sina_flow())
@@ -313,7 +318,9 @@ def ensure_bars(through: date, log=log, *, deadline=None, repair_short=False) ->
             continue
         absent = snap[~snap.code.map(lambda code:(code,str(day)) in known)]
         if len(absent):
-            restore.append(bars.from_snapshot(absent,day))
+            usable = bars.from_snapshot(absent, day, log=log)
+            if not usable.empty:
+                restore.append(usable)
     if restore:
         b = bars.upsert(b,pd.concat(restore,ignore_index=True),calendar=days,traded=evidence)
         bars.save(b)
@@ -375,12 +382,13 @@ def _features(b: pd.DataFrame) -> pd.DataFrame:
 
 def _summaries(upto: str, n: int = 5) -> list[dict]:
     rows = []
-    for d in sorted(p.name for p in paths.DAILY.glob('????-??-??') if p.name <= upto)[-n:]:
-        f = paths.DAILY / d / 'summary.json'
-        if f.exists():
-            summary = json.loads(f.read_text(encoding='utf-8'))
-            summary['amount'] = report.market_amount(summary)
-            rows.append(summary)
+    if n <= 0:
+        return rows
+    files = sorted(p for p in paths.DAILY.glob('????-??-??/summary.json') if p.parent.name <= upto)
+    for f in files[-n:]:
+        summary = json.loads(f.read_text(encoding='utf-8'))
+        summary['amount'] = report.market_amount(summary)
+        rows.append(summary)
     return rows
 
 
@@ -494,7 +502,7 @@ def history_rows() -> list[dict]:
                      'page': (paths.REPORTS / f'{d.name}.html').is_file(),
                      'published': (not (d / 'published.txt').is_file()
                                    or (d / 'published.txt').read_text(encoding='utf-8') != '待发布'),
-                     'lists': {k: int(counts.get(k, 0)) for k in report.LIST_TITLES}})
+                     'lists': {k: int(counts.get(k, 0)) if picks is not None else None for k in report.LIST_TITLES}})
     return rows
 
 
@@ -572,6 +580,9 @@ def process_day(day: date, f: pd.DataFrame, snap=None, mid=None, pools=None, *, 
 def publish(day: date, r: dict, f: pd.DataFrame, b=None) -> str:
     marker = paths.day_dir(day)/'published.txt'
     _write_text('待发布',marker)
+    calendar = sorted(set(f['date']))
+    recent = f[f['date'].isin(calendar[-relay.WINDOW - 2:]) & f['volume'].gt(0)]
+    traded = recent.groupby('date')['code'].agg(set).to_dict()    # 接力段的成交证据：日线里量 > 0 的
     picks = track.load_picks()
     if (f['date'] > str(day)).any() or (picks['date'] > str(day)).any():
         b = b if b is not None else bars.load()
@@ -595,9 +606,10 @@ def publish(day: date, r: dict, f: pd.DataFrame, b=None) -> str:
     _write_text(text, paths.REPORTS / f'{day}.md')
     _write_text(page, paths.REPORTS / f'{day}.html')
     write_doc_pages(args[-1])
+    extra_md, extra_html = _write_extra(day, calendar, traded)
     latest = not any(p.parent.name > str(day) for p in paths.DAILY.glob('????-??-??/summary.json'))
     if latest:
-        _latest(text, page)
+        _latest(relay.insert_md(text, extra_md), relay.insert_html(page, extra_html))
     _write_text('等盘中页' if latest else '已发布', marker)
     if latest:
         _request_refresh()
@@ -620,6 +632,35 @@ def write_history_page(packing=False) -> None:
     themes_ok = themes.have(date.fromisoformat(rows[-1]['day'])) if rows else None
     _write_text(web.history_page(rows, state, datetime.now(), themes_ok), paths.REPORTS / '历史.html')
     _copy_out(*(f"{r['day']}.html" for r in rows if r['page']), '历史.html')
+
+
+def _write_extra(day: date, calendar=(), traded=None) -> tuple[str, str]:
+    """晚间补充段（接力）：只进最新版，存一份给 9:26 从日期版重出最新版时插回去。
+    这段算不出来或存不下都不影响复盘本身发布：记日志，两份一起留空（最新版就和日期版一样）。"""
+    d = paths.day_dir(day)
+    try:
+        rel = relay.build(str(day), calendar, traded)
+        extra = report.relay_section(rel), web.relay_section(rel)
+        _write_text(extra[0], d / 'extra.md')
+        _write_text(extra[1], d / 'extra.html')
+        return extra
+    except Exception as exc:
+        log(f'接力段没生成（{type(exc).__name__}：{exc}），复盘照常发布')
+        for ext in ('md', 'html'):
+            try:
+                (d / f'extra.{ext}').unlink(missing_ok=True)
+            except OSError:
+                pass
+        return '', ''
+
+
+def _read_extra(day) -> tuple[str, str]:
+    """两份都在、都读得出才用；缺一份就都不用，最新版退回和日期版一样。"""
+    d = paths.day_dir(day)
+    try:
+        return tuple((d / f'extra.{ext}').read_text(encoding='utf-8') for ext in ('md', 'html'))
+    except (OSError, UnicodeDecodeError):
+        return '', ''
 
 
 def _latest(text: str, page: str) -> None:
@@ -687,14 +728,19 @@ def refresh_live() -> bool:
         pages = _pages()
         data = live_data(pages)
         if batch[0]:
-            archive = (paths.REPORTS/f'{batch[0]}.html').read_text(encoding='utf-8')
+            plain = (paths.REPORTS/f'{batch[0]}.html').read_text(encoding='utf-8')
             latest = pages.get('复盘', '')
-            if latest != archive:
+
+            def same_batch(archive):
+                if latest == archive:
+                    return True
                 head, slot, tail = archive.partition(web.AUCTION_SLOT)
                 auction = latest[len(head):len(latest)-len(tail)]
-                if not (slot and latest.startswith(head) and latest.endswith(tail)
-                        and auction.startswith('<section id="auction"') and auction.endswith('</section>')):
-                    raise Skip('名单与最新复盘不属同一批，暂缓打包')
+                return bool(slot and latest.startswith(head) and latest.endswith(tail)
+                            and auction.startswith('<section id="auction"') and auction.endswith('</section>'))
+            # 最新版 = 日期版（+ 晚间补充段）（+ 今早竞价段）；补充段的缓存丢了也认得不带它的那一版
+            if not any(same_batch(a) for a in (relay.insert_html(plain, _read_extra(batch[0])[1]), plain)):
+                raise Skip('名单与最新复盘不属同一批，暂缓打包')
         if batch != _live_batch() or data['day'] != batch[0]:
             raise Skip('打包期间复盘已更新，暂缓打包')
     except Skip as exc:
@@ -966,6 +1012,9 @@ def close(force: bool = False, now: datetime | None = None) -> date:
                      (len(snap) < .95 * len(saved)))
         if use_saved:
             snap, src, label = saved, saved_src, saved_label
+    day_bars = bars.from_snapshot(snap, day, log=log)
+    if day_bars.empty:
+        raise ValueError(f'{day} 收盘快照没有可核实的日线，保留原归档')
     # 旧复盘仍标已发布时，更换快照要从更新 info 和日线开始重做。
     rebuild = d / 'rebuild_snapshot.pending'
     if not use_saved:
@@ -1019,7 +1068,7 @@ def close(force: bool = False, now: datetime | None = None) -> date:
     deadline = monotonic()+900
     b = ensure_bars(day - timedelta(days=1),deadline=deadline,repair_short=True)
     calendar = b.attrs['calendar']; evidence = b.attrs['traded']
-    b = bars.upsert(b, bars.from_snapshot(snap, day),calendar=calendar,traded=evidence)
+    b = bars.upsert(b, day_bars, calendar=calendar, traded=evidence)
     bars.save(b)
     if monotonic() < deadline:
         token = repair_deadline.set(deadline)
@@ -1040,6 +1089,9 @@ def close(force: bool = False, now: datetime | None = None) -> date:
     return day
 
 
+AUCTION_WINDOW = ('092500', '093000')
+
+
 def midday(now: datetime | None = None, *, clock=datetime.now) -> date:
     now = now or clock()
     if not time(11, 30) <= now.time() < time(13, 0):
@@ -1055,7 +1107,10 @@ def midday(now: datetime | None = None, *, clock=datetime.now) -> date:
     d = paths.day_dir(day)
     _write_snapshot(snap[['code', 'name', 'pct', 'amount', 'net_main']], d/'midday.csv', d/'midday_source.txt', src)
     net = snap.loc[snap['name'].map(board.tradable_name), 'net_main']
-    amount = f'{net.sum() / 1e8:+.1f} 亿' if src == '东财' and len(net) and net.notna().all() else '—'
+    # 快照只回来一部分时（东财半包、腾讯又失败）不能把这部分的和说成主板合计，门槛和 take_snapshot 一样
+    expected = len(load_info())
+    full = bool(expected) and len(snap) >= .95 * expected   # 没有资料表就不知道平常多少只，不报合计
+    amount = f'{net.sum() / 1e8:+.1f} 亿' if src == '东财' and full and len(net) and net.notna().all() else '—'
     log(f'午间快照 {day}：{len(snap)} 只（{src}），主板主力净额 {amount}')
     return day
 
@@ -1064,7 +1119,8 @@ def auction(now: datetime | None = None, *, clock=datetime.now) -> date:
     now = now or clock()
     if not time(9, 25) <= now.time() < time(9, 30):
         raise Skip('竞价结果只在 9:25–9:30 之间取')
-    snap, src = take_snapshot(now.date(), False)
+    # 东财只给交易日、不给秒；腾讯备用带报价时刻，9:25 前的是虚拟价、9:30 后混进连续竞价，都不收
+    snap, src = take_snapshot(now.date(), False, qq_window=AUCTION_WINDOW)
     if clock() >= datetime.combine(now.date(), time(9, 30)):
         raise Skip('竞价数据 9:30 以后才取完，可能混进开盘后的成交，今天不出竞价表')
     day = _data_day(snap)
@@ -1091,31 +1147,51 @@ def auction(now: datetime | None = None, *, clock=datetime.now) -> date:
     if (not all(p.is_file() for p in (md, html, directory/'summary.json', directory/'picks.csv'))
             or (marker.is_file() and marker.read_text(encoding='utf-8') == '待发布')):
         raise Skip(f'上一个交易日 {prev} 的复盘没生成，竞价表无从对照')
+    template = html.read_text(encoding='utf-8')
+    if template.count(web.AUCTION_SLOT) != 1:
+        raise ValueError(f'{prev} 复盘的竞价插入位置缺失或重复，已保留原始竞价和上一版报告')
     picks = _read_csv(paths.day_dir(prev) / 'picks.csv')
     market = _read_csv(paths.day_dir(prev) / 'market.csv')
-    rows = picks[picks['list'].isin(['ladder', 'first', 'pullback', 'breakout'])][['list', 'code', 'name', 'amount']]
+    rows = picks[picks['list'].isin(report.AUCTION_LISTS)][['list', 'code', 'name', 'amount']]
     rows = rows.rename(columns={'amount': 'prev_amount'})
-    rows = rows.drop(columns='name').merge(snap[['code','name','pct','amount']], on='code', how='inner')
-    valid = rows.name.map(board.tradable_name).astype(bool)
+    price_cols = [c for c in ('close', 'preclose') if c in snap]
+    rows = rows.drop(columns='name').merge(snap[['code', 'name', 'pct', 'amount', *price_cols]], on='code', how='inner')
+    valid = rows.name.fillna('').map(board.tradable_name).astype(bool)
     excluded_st = rows.loc[rows.name.str.contains('ST',case=False,na=False),'code'].nunique()
+    st_by_list = rows[rows.name.str.contains('ST', case=False, na=False)].groupby('list')['code'].nunique()
     rows = rows[valid].copy()
+    # 每张名单昨晚几只、今早列出几只：名单和快照是内连接，今早没报价的会悄悄少掉，写出来
+    listed = picks[picks['list'].isin(report.AUCTION_LISTS)]
+    cover = {k: dict(n=int(g['code'].nunique()), shown=int(rows.loc[rows['list'].eq(k), 'code'].nunique()),
+                     st=int(st_by_list.get(k, 0))) for k, g in listed.groupby('list', sort=False)}
     prev_amt = rows.pop('prev_amount')
     if market is not None:
-        prev_amt = rows['code'].map(market.set_index('code')['amount']).fillna(prev_amt)
-    rows['ratio'] = rows['amount'] / prev_amt
+        market_amt = rows['code'].map(market.set_index('code')['amount'])
+        prev_amt = market_amt.where(market_amt.between(0, float('inf'), inclusive='neither')).fillna(prev_amt)
+    # 有竞价成交量却报 0 元成交额是回包不全，金额和占比写「—」，不写成 0
+    rows['amount'] = rows['amount'].where(rows['amount'].between(0, float('inf'), inclusive='neither'))
+    rows['ratio'] = rows['amount'] / prev_amt.where(
+        prev_amt.between(0, float('inf'), inclusive='neither'))
+    rows['pct'] = rows['pct'].where(rows['pct'].between(-float('inf'), float('inf'), inclusive='neither'))
     rows['label'] = (rows['pct'] / 100).map(track.gap_label)
+    # 竞价价正好等于涨停价（按昨收算到分，和上面分档表同一个判断）；+9.96% 也可能是涨停价
+    # True / False / 空（缺昨收或价格无效，核不了）；只对有有效涨幅的行标，和分档表一致
+    rows['at_limit'] = report.at_limit_or_unknown(rows).where(rows['pct'].notna())
+    rows = rows.drop(columns=price_cols)
     _write_csv(rows, paths.day_dir(day) / 'auction_picks.csv')
-    # 9:26 到开盘只有几分钟：每张名单只列前 15 只，顺序和昨晚报告一样
+    # Markdown 每张只列前 15 只；网页同序折叠，保留完整明细。
+    rows.attrs['excluded_st'] = excluded_st
     shown = rows.groupby('list', sort=False).head(report.SHOW)
-    shown.attrs['excluded_st'] = excluded_st
     previous = json.loads((paths.day_dir(prev) / 'summary.json').read_text(encoding='utf-8'))
     hints = frozen.passed_hints(frozen.load(), previous.get('mood'), set(shown['list']))
     tiers = report.auction_tiers(picks, snap)
-    section = report.auction_section(str(day), shown, hints, total=len(rows), tiers=tiers)
-    base = md.read_text(encoding='utf-8')
+    section = report.auction_section(str(day), shown, hints, total=len(rows), tiers=tiers, cover=cover)
+    # 旧日期版网页没有补充段的空位时，MD 也不插，两种格式内容保持一样
+    extra_md, extra_html = _read_extra(prev) if template.count(relay.SLOT) == 1 else ('', '')
+    base = relay.insert_md(md.read_text(encoding='utf-8'), extra_md)
     title, rest = base.split('\n', 1)
-    auction_html = web.auction_section(str(day), shown, hints, total=len(rows), tiers=tiers)
-    page = html.read_text(encoding='utf-8').replace(web.AUCTION_SLOT, auction_html, 1)
+    auction_html = web.auction_section(str(day), rows, hints, tiers=tiers, cover=cover)
+    page = relay.insert_html(template, extra_html).replace(web.AUCTION_SLOT, auction_html, 1)
     _latest('\n'.join([title, '', *section, rest.lstrip('\n')]), page)
     _request_refresh()
     log(f'竞价 {day}：对照 {prev} 名单 {len(rows)} 只（{src}）')

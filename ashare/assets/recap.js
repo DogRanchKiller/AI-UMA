@@ -58,12 +58,17 @@ function applyLists() {
     if (none) none.hidden = n > 0 || !rows.length;
     if (more) {
       more.hidden = on || rows.length <= SHOW;
+      more.setAttribute('aria-expanded', String(!!OPEN[key]));
       more.textContent = OPEN[key] ? '收起' : '展开其余 ' + (rows.length - SHOW) + ' 只';
     }
     box.hidden = key !== F.tab;
     if (key === F.tab) { shown = n; total = rows.length; }
   });
-  document.querySelectorAll('#lt [role=tab]').forEach(t => t.setAttribute('aria-selected', String(t.dataset.tab === F.tab)));
+  document.querySelectorAll('#lt [role=tab]').forEach(t => {
+    const active = t.dataset.tab === F.tab;
+    t.setAttribute('aria-selected', String(active));
+    t.tabIndex = active ? 0 : -1;
+  });
   LT.querySelector('[data-f=reset]').hidden = !on;
   document.getElementById('lt-cnt').textContent = on ? '符合条件的 ' + shown + ' 只，这张名单一共 ' + total + ' 只' : '';
 }
@@ -77,20 +82,20 @@ async function copyCodes() {
 }
 
 // —— 勾选：看完一只顺手勾上，跨名单同一只票一起勾，「复制所选」按勾的先后一次复制。只在这次打开的页面里记着，刷新就没了 ——
-const PICKED = [];
+const PICKED = new Set();
 function syncPicked() {
-  document.querySelectorAll('.pick-cb').forEach(cb => { cb.checked = PICKED.includes(cb.closest('tr').dataset.code); });
+  document.querySelectorAll('.pick-cb').forEach(cb => { cb.checked = PICKED.has(cb.closest('tr').dataset.code); });
+  document.querySelectorAll('[data-auction-code]').forEach(tag => { tag.hidden = !PICKED.has(tag.dataset.auctionCode); });
   const bar = document.getElementById('lt-picked');
   if (!bar) return;
-  bar.hidden = !PICKED.length;
-  document.getElementById('lt-picked-n').textContent = '已选 ' + PICKED.length + ' 只';
+  bar.hidden = !PICKED.size;
+  document.getElementById('lt-picked-n').textContent = '已选 ' + PICKED.size + ' 只';
 }
 document.addEventListener('change', e => {
   const cb = e.target.closest('.pick-cb');
   if (!cb) return;
-  const code = cb.closest('tr').dataset.code, i = PICKED.indexOf(code);
-  if (cb.checked && i < 0) PICKED.push(code);
-  if (!cb.checked && i >= 0) PICKED.splice(i, 1);
+  const code = cb.closest('tr').dataset.code;
+  if (cb.checked) PICKED.add(code); else PICKED.delete(code);
   syncPicked();
 });
 
@@ -119,16 +124,22 @@ if (LT) {
   LT.addEventListener('click', e => {
     const t = e.target.closest('[data-tab]');
     if (t) { F.tab = t.dataset.tab; applyLists(); }
-    if (e.target.closest('[data-f=reset]')) { setFilter('ind', ''); setFilter('flow', ''); setFilter('q', ''); }
+    if (e.target.closest('[data-f=reset]')) {
+      for (const key of ['ind', 'flow', 'q']) { F[key] = ''; LT.querySelector('[data-f=' + key + ']').value = ''; }
+      applyLists();
+      LT.querySelector('[data-f=q]').focus();
+    }
     if (e.target.closest('[data-f=copy]')) copyCodes();
-    if (e.target.closest('[data-f=copy-picked]')) copyText(PICKED.map(c => c.slice(2)), document.getElementById('lt-copy'));
-    if (e.target.closest('[data-f=clear-picked]')) { PICKED.length = 0; syncPicked(); document.getElementById('lt-copy').textContent = ''; }
+    if (e.target.closest('[data-f=copy-picked]')) copyText(Array.from(PICKED, c => c.slice(2)), document.getElementById('lt-copy'));
+    if (e.target.closest('[data-f=clear-picked]')) { PICKED.clear(); syncPicked(); document.getElementById('lt-copy').textContent = ''; }
   });
   LT.addEventListener('keydown', e => {
     const t = e.target.closest('[role=tab]');
-    if (!t || !['ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+    if (!t || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
     const tabs = [...LT.querySelectorAll('[role=tab]')], i = tabs.indexOf(t);
-    const next = tabs[(i + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+    const next = e.key === 'Home' ? tabs[0] : e.key === 'End' ? tabs[tabs.length - 1]
+      : tabs[(i + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
     next.focus(); next.click();
   });
   LT.querySelectorAll('select[data-f]').forEach(el => el.addEventListener('change', () => setFilter(el.dataset.f, el.value)));
@@ -143,14 +154,16 @@ document.addEventListener('click', e => {
   if (jump && LT) {
     F.tab = jump.dataset.jump;
     applyLists();
-    document.getElementById('lists').scrollIntoView({behavior: 'smooth', block: 'start'});
+    document.getElementById('t-' + F.tab).focus({preventScroll: true});
+    document.getElementById('lists').scrollIntoView({block: 'start'});
     return;
   }
   const ind = e.target.closest('button[data-ind]');
   if (ind && LT) {
     F.tab = 'all';
     setFilter('ind', ind.dataset.ind);
-    document.getElementById('lists').scrollIntoView({behavior: 'smooth', block: 'start'});
+    document.getElementById('t-all').focus({preventScroll: true});
+    document.getElementById('lists').scrollIntoView({block: 'start'});
     return;
   }
   const b = e.target.closest('button[data-sort]');

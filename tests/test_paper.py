@@ -133,6 +133,27 @@ def test_rank_coverage_shows_fraction(valid, missing, small, shown):
     assert shown in html and '覆盖 90%' not in html
 
 
+def test_rank_note_explains_whole_list_nights_without_changing_score():
+    from ashare import web_paper
+    nights = [dict(signal_day='2026-12-08', status='valid', M=4, top_mean=1., pool_mean=1., score=0., undetermined=False),
+              dict(signal_day='2026-12-09', status='valid', M=9, top_mean=1., pool_mean=1., score=0., undetermined=True)]
+    html = web_paper._paper_rank(dict(series=nights), paper.RANKING)
+    assert html.count('全报，超额必为 0') == 1 and '当晚名单只有 4 只' in html and '>待核<' in html
+
+
+def test_positions_reconcile_cash_value_and_sell_fees_to_equity():
+    # 12-09 第一次结算的真实账：现金 12,748.93 + 3,489.00 + 3,744.00 − 卖费 6.77 − 6.91 = 19,968.25
+    from ashare import web_paper
+    ps = [dict(code='sz002046', name='国机精工', shares=100., buy_price=34.73, last_close=34.89, last_day='2026-12-09'),
+          dict(code='sh601727', name='上海电气', shares=600., buy_price=6.28, last_close=6.24, last_day='2026-12-09')]
+    fees = dict(commission=.00025, min_commission=5., stamp_sell=.0005, transfer=1e-5)
+    html = web_paper._paper_positions(ps, 12748.93, 19968.25, fees, '2026-12-09')
+    assert '7,233.00' in html and '13.68' in html and '待核' not in html and '沿用' not in html
+    assert '待核' in web_paper._paper_positions(ps, 12748.93, 19970., fees, '2026-12-09')
+    assert '沿用 2026-12-09' in web_paper._paper_positions(ps, 12748.93, 19968.25, fees, '2026-12-10')
+    assert '不可核' in web_paper._paper_positions(ps, None, 19968.25, fees, '2026-12-09')
+
+
 def test_rules_spell_out_open_at_limit_and_known_limits():
     from ashare import web_paper
     text = web_paper._paper_rules({})
@@ -224,6 +245,7 @@ paper._now = lambda: datetime.fromisoformat('2026-12-08T18:20:00+08:00')
     (site / rel).write_text(json.dumps(draft(buy())))
     result = subprocess.run([*cmd, 'order', rel], **options)
     assert result.returncode == 0 and '单子收下了' in result.stdout
+    assert '线上模拟页尚未更新' in result.stderr  # 测试站没有发布密钥，不能把未发布说成锁单失败
     page = (site / 'reports' / '模拟.html').read_text(encoding='utf-8')
     assert '还没有单子' not in page and '2026-12-08' in page
     repeat = subprocess.run([*cmd, 'order', rel], **options)
@@ -680,6 +702,19 @@ def test_zero_settled_days_do_not_show_rank():
     L['verdict']['account']['text'] = '第 0 / 120 天……200 个替身里有 200 个不低于 A1'
     html = web_paper._paper_kpis(L)
     assert '还没有结算日' in html and '200<small' not in html and '200 个不低于' not in html
+
+
+def test_mirror_reports_its_actual_fill_even_if_agent_missed():
+    from ashare import web_paper
+    quotes = [(10, 10, 10, 10), (10, 10.5, 10, 10)]
+    held = run(quotes)['trades'][0]
+    sold = run(quotes, sell=True)['trades'][0]
+    missed = dict(held, buy_price=None, status='没买到：现金不足')
+    assert '拿着' in web_paper._mirror_cell(missed, held)
+    assert '12-10' in web_paper._mirror_cell(missed, sold)
+    assert '不比' in web_paper._mirror_cell(missed, sold)
+    assert '没买到' not in web_paper._mirror_cell(sold, None)
+    assert '名额' not in web_paper._mirror_cell(sold, dict(missed, status='没买到：没有行情，待核'))
 
 
 # 下面几条只锁住现有结算口径（12-09 同类项目借鉴 B 部分第 2 条），不改 paper.py。

@@ -71,6 +71,34 @@ def test_index_amount_missing_is_not_zero(tmp_path):
     assert '12-04 周五 的' in x                                            # 不是今天的写日期
 
 
+def test_only_requested_identified_dated_quotes_can_set_the_batch_day(tmp_path):
+    text = (_qq('sh600001', '甲', '600001', 10, '20261207103105')
+            + _qq('sh600002', '未请求', '600002', 20, '20261208150000')
+            + _qq('sh600001', '代码不符', '600002', 20, '20261208150000')
+            + _qq('sh000001', '错误指数', '399001', 100, '20261207103105'))
+    result = _run(tmp_path, '''get = async () => TEXT; const r = await loadQuotes();
+      return [r.day, [...r.data.keys()], r.data.get('sh600001')?.price, r.idx.size];''', text)
+    assert result == ['2026-12-07', ['sh600001'], 10, 0]
+
+
+def test_bad_quote_timestamp_is_a_failed_load(tmp_path):
+    result = _run(tmp_path, '''get = async () => TEXT;
+      try { await loadQuotes(); return 'accepted'; } catch (e) { return e.message; }''',
+                  _qq('sh600001', '甲', '600001', 10, ''))
+    assert result == 'empty'
+
+
+def test_flow_errors_do_not_replace_previous_rows_with_empty_success(tmp_path):
+    result = _run(tmp_path, '''const empty = {rc:0,data:{klines:[]}};
+      const valid = {rc:0,data:{klines:['2026-12-07 10:31,1,1,1,1,1']}};
+      const results = [];
+      for (const pair of [[{rc:102}, empty], [empty,valid], [valid,empty], [empty,empty]]) {
+        get = async () => pair.shift();
+        try { results.push((await loadFlow()).rows.length); } catch (e) { results.push('failed'); }
+      } return results;''')
+    assert result == ['failed', 'failed', 'failed', 0]
+
+
 def _day(date, points):
     return {'date': date, 'prec': '3600.00', 'data': [f'{hm} 3600.00 1000 {amount:.2f}' for hm, amount in points]}
 

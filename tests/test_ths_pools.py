@@ -153,6 +153,26 @@ def test_failed_eastmoney_keeps_archives_without_ths(env, monkeypatch):
     assert not list(directory.glob('*.ths'))
 
 
+def test_missing_break_count_is_not_zero(monkeypatch):
+    rows = [dict(code='600001', market_id=17, name='甲'),
+            dict(code='600002', market_id=17, name='乙', open_num=None),
+            dict(code='600003', market_id=17, name='丙', open_num=2)]
+    monkeypatch.setattr(net, 'get_json', lambda *args: _reply(rows))
+    values = sources.ths_pool('zb', DAY).set_index('code').breaks
+    assert pd.isna(values['sh600001']) and values['sh600002'] == 0 and values['sh600003'] == 2
+
+
+def test_ladder_must_belong_to_same_pool(monkeypatch):
+    def fetch(url, params):
+        if url.endswith('continuous_limit_up'):
+            return {'status_code': 0, 'data': [{'height': 2, 'number': 1, 'code_list': [
+                {'code': '600002', 'market_id': 17, 'continue_num': 2}]}]}
+        return _reply([dict(code='600001', market_id=17, name='甲')])
+    monkeypatch.setattr(net, 'get_json', fetch)
+    with pytest.raises(sources.PoolError, match='不在涨停池'):
+        sources.ths_pool('zt', DAY)
+
+
 @pytest.mark.parametrize('zt_source', ['无', '存档', '同花顺'])
 def test_ths_empty_requires_nonempty_zt(env, monkeypatch, zt_source):
     directory = paths.day_dir(DAY)

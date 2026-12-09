@@ -84,7 +84,10 @@ def fetch(day: date) -> tuple[pd.DataFrame, pd.DataFrame] | None:
     if not isinstance(ranking, list):
         raise ThemeError('最强概念未返回榜单')
     for i, b in enumerate(ranking, 1):
-        main = [c for c in (_code(s['code'], s['market_id']) for s in b.get('stock_list') or []) if board.is_main(c)]
+        members = b.get('stock_list')
+        if not isinstance(members, list):
+            raise ThemeError(f'{day} 概念 {b.get("name", "")} 缺成分名单')
+        main = [c for c in (_code(s['code'], s['market_id']) for s in members) if board.is_main(c)]
         blocks.append({'rank': i, 'block': b.get('name') or '', 'block_code': b.get('code') or '',
                        'up_all': b.get('limit_up_num'), 'up_main': len(main),
                        'ladder_all': b.get('continuous_plate_num'), 'high': b.get('high') or '',

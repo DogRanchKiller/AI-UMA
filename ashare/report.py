@@ -5,7 +5,7 @@ from datetime import date, datetime
 
 import pandas as pd
 
-from . import board, frozen, recap, rules, track
+from . import board, frozen, recap, relay, rules, track
 from .patterns import PATTERNS
 
 WEEK = '一二三四五六日'
@@ -35,6 +35,14 @@ def _amt(v):
     return '—' if v is None or pd.isna(v) else f'{v / 1e8:.1f}亿'
 
 
+def auction_amount(v):
+    if pd.isna(v) or not 0 <= v < float('inf'):
+        return '—'
+    if v < 1e4:
+        return f'{v:.0f}元'
+    return f'{v / 1e4:.1f}万' if v < 1e8 else f'{v / 1e8:.2f}亿'
+
+
 def _pctv(v, sign=True):
     return '—' if v is None or pd.isna(v) else (f'{v:+.2f}%' if sign else f'{v:.0f}%')
 
@@ -62,6 +70,101 @@ def fate_note(s: dict) -> str:
     if s.get('zb') is None:
         out.append('炸板池没取到，炸过板的算在「其他」里')
     return '；'.join(out) + '。' if out else ''
+
+
+RELAY_HEAD = ('昨天', '只数', '摸到涨停', '收盘封住', '封住 / 只数', '封住 / 摸到', '近 5 日 封住 / 只数', '近 5 日 封住 / 摸到')
+BROKEN_HEAD = ('名称', '代码', '昨天涨跌', '今早竞价', '今天收盘', '今天封住')
+BROKEN_NOTE = '百分数都相对当天的昨收；没取到写「—」。'
+
+
+def relay_parts(rel: dict | None) -> dict | None:
+    """接力段 MD 和网页共用的表格行和说明。rel：relay.build 的结果。"""
+    if not rel:
+        return None
+    rows, notes = [], []
+    if rel['today']:
+        for t, w in zip(rel['today'], rel['window']):
+            if not t['n'] and not w['n']:
+                continue
+            touched = '—' if t['touched'] is None else str(t['touched'])
+            rows.append((t['tier'], str(t['n']), touched, str(t['sealed']), relay.ratio(t['sealed'], t['n']),
+                         '—' if t['touched'] is None else relay.ratio(t['sealed'], t['touched']),
+                         relay.ratio(w['sealed'], w['n']), relay.ratio(w['touch_sealed'], w['touch_n'])))
+        notes.append(relay.NOTE)
+        halted = sum(t['halted'] or 0 for t in rel['today'])
+        if halted:
+            notes.append(f'昨天涨停的另有 {halted} 只今天停牌或缺行情，不算。')
+        if any(t['halted'] is None for t in rel['today']):
+            notes.append('今天的成交记录没取全，只数里可能含停牌的。')
+        if any(t['touched'] is None for t in rel['today']):
+            notes.append('今天炸板池或收盘快照没取到，「摸到涨停」核不了，写「—」。')
+        if rel['days'] < relay.WINDOW:
+            notes.append(f'近 5 个交易日里只有 {rel["days"]} 天前后两天的涨停池都在，按这 {rel["days"]} 天合计。')
+        if rel['window'] and rel['window'][0]['touch_days'] < rel['days']:
+            notes.append(f'「近 5 日 封住 / 摸到」只算炸板池也在的 {rel["window"][0]["touch_days"]} 天。')
+    elif rel['today'] is None:
+        notes.append('昨天或今天的涨停池没取到（或是按日线重建的），这一天不算接力只数。')
+    facts = []
+    r = rel.get('resealed')
+    if r and r['n']:
+        facts.append(f'按涨停池和炸板池的记录，今天炸开过的 {r["n"]} 只，收盘又封住 {r["sealed"]} 只（{r["sealed"] / r["n"]:.0%}）。')
+    o = rel.get('opened')
+    if o and o['n']:
+        facts.append(f'今天开盘就在涨停价的 {o["n"]} 只，收盘封住 {o["sealed"]} 只，打开没封住 {o["broke"]} 只。')
+    v = rel.get('versus')
+    if v and v['sealed']['traded'] and v['broken']['traded']:
+        def one(label, x):
+            gone = x['n'] - x['traded']
+            return (f'{label} {x["traded"]} 只今天平均 {_pctv(x["mean"])}，{x["up"]} 只收涨'
+                    + (f'（另 {gone} 只今天收盘快照里没有可用涨幅，不算）' if gone else ''))
+        facts.append(one('昨天收盘封住的', v['sealed']) + '；' + one('昨天炸开没封住的', v['broken']) + '。')
+    gaps = rel.get('gaps')
+    ladder = ''
+    if gaps:
+        empty = '、'.join(f'{k} 板' for k in gaps['empty'])
+        ladder = (f'梯队：最高 {gaps["top"]} 板，下面 {empty}空着。' if empty
+                  else f'梯队：最高 {gaps["top"]} 板，往下到 2 板每一层都有股票。')
+    broken, broken_title, broken_note = [], '', ''
+    b = rel.get('broken')
+    if b:
+        head = f'前天（{b["p"][5:]}）最高 {b["top"]} 板'
+        if b['rows']:
+            broken_title = f'{head}里，昨天（{b["d"][5:]}）没封住的 {len(b["rows"])} 只今天怎样'
+            for r in b['rows']:
+                sealed = '—' if r['sealed'] is None or pd.isna(r['sealed']) else ('封住' if r['sealed'] else '没有')
+                broken.append((str(r['name'] or r['code']), r['code'][2:], _pctv(r['d_pct']), _pctv(r['auction']),
+                               _pctv(r['close']), sealed))
+        elif b['continued'] == b['n']:
+            broken_title = f'{head}的 {b["n"]} 只，昨天（{b["d"][5:]}）都继续封住了。'
+        if b['unknown']:
+            broken_note = f'{head}里另有 {len(b["unknown"])} 只昨天停牌或缺行情，不算断板：{"、".join(b["unknown"])}。'
+            broken_title = broken_title or f'{head}的 {b["n"]} 只里，昨天有成交的都继续封住了。'
+    return dict(rows=rows, notes=notes, ladder=ladder, broken=broken, broken_title=broken_title, broken_note=broken_note,
+                facts=facts)
+
+
+def relay_section(rel: dict | None) -> str:
+    parts = relay_parts(rel)
+    if not parts or not (parts['rows'] or parts['ladder'] or parts['broken_title'] or parts['facts']):
+        return ''
+    out = [relay.MD_TITLE, '']
+    if parts['rows']:
+        out += ['| ' + ' | '.join(RELAY_HEAD) + ' |', '|' + '---|' * len(RELAY_HEAD)]
+        out += ['| ' + ' | '.join(r) + ' |' for r in parts['rows']]
+        out.append('')
+    out += [''.join(parts['notes']), ''] if parts['notes'] else []
+    out += [''.join(parts['facts']), ''] if parts['facts'] else []
+    if parts['ladder']:
+        out += [parts['ladder'], '']
+    if parts['broken_title']:
+        out += [parts['broken_title'] + ('：' if parts['broken'] else ''), '']
+        if parts['broken']:
+            out += ['| ' + ' | '.join(BROKEN_HEAD) + ' |', '|' + '---|' * len(BROKEN_HEAD)]
+            out += ['| ' + ' | '.join(r) + ' |' for r in parts['broken']]
+            out += ['', BROKEN_NOTE, '']
+        if parts['broken_note']:
+            out += [parts['broken_note'], '']
+    return '\n'.join(out) + '\n'
 
 
 def st_note(n: int) -> str:
@@ -224,22 +327,50 @@ def sample_note(summary: pd.DataFrame) -> str:
     if not days:
         return '还没有可统计的名单。当前 0 个名单日，无法估计同日差的波动范围。'
     items = []
+    intervals = []
     for r in track_rows(summary):
         if r['list'] == track.BASELINE:
             continue
         paired = r.get('paired', 0)
-        delta = _num(r.get('difference'), '{:+.2f}')
-        width = _num(r.get('margin'), '±{:.2f}', '天数不足，无法估计误差')
+        difference, margin = r.get('difference'), r.get('margin')
+        if pd.notna(difference) and pd.notna(margin):
+            intervals.append(abs(difference) <= margin)
+        delta = _num(difference, '{:+.2f}')
+        width = _num(margin, '±{:.2f}', '天数不足，无法估计误差')
         items.append(f"{LIST_TITLES.get(r['list'], r['list'])} {int(paired) if pd.notna(paired) else 0} 天（{delta}，{width}）")
     if not items:
         return f'当前 {days} 个名单日，还没有双方都能算出收益的日期，无法估计同日差的波动范围。'
+    if intervals and not all(intervals):
+        conclusion = '有名单的平均差超过粗估误差，仍不能据此认定有稳定优势。'
+    elif len(intervals) == len(items):
+        conclusion = '平均差在误差范围内，仍难分清是不是运气。'
+    else:
+        conclusion = '配对天数不足的名单暂时无法判断。'
     return (f'当前 {days} 个名单日。只看双方都有「按规则卖」结果的日期，名单减同日对照的平均差和粗估误差'
-            '（单位均为百分点）分别为' + '、'.join(items) + '。平均差在误差范围内，仍难分清是不是运气。')
+            '（单位均为百分点）分别为' + '、'.join(items) + '。' + conclusion)
 
 
 AUCTION_TIERS = (('昨首板', 1, 1), ('昨二板', 2, 2), ('昨三板及以上', 3, 99))
-TIER_NOTE = ('分母是昨晚这一档的全部股票（不只是下表列出的前 15 只）；「没有数据」是今早没取到竞价，不当成平开。'
-             '高开指竞价涨幅大于 0。只描述今早开得怎样，不说明能不能买。')
+TIER_NOTE = ('分母是昨晚这一档的全部股票；没取到有效涨幅、名称缺失或不在统计范围的，不当成平开。'
+             '「涨幅>0」只看竞价涨幅是不是正的；「开在涨停价」是竞价价等于按昨收算到分的涨停价，'
+             '开在涨停价不等于全天一字。下面明细的分档另有界线：' + track.GAP_TEXT + '。只描述今早开得怎样，不说明能不能买。')
+
+
+def at_limit_or_unknown(df: pd.DataFrame) -> pd.Series:
+    """竞价价（close 列）是否正好等于按昨收算到分的涨停价（主板非 ST 都是 10%）。不用「涨幅 ≥ 10%」：+9.96% 也可能正好是
+    涨停价。差不到半分才算，高过涨停价的是坏数不算；缺昨收或价格无效的是 None（不可核）。"""
+    out = pd.Series(None, index=df.index, dtype=object)
+    if not {'close', 'preclose'} <= set(df) or df.empty:
+        return out
+    pre, px = (pd.to_numeric(df[c], errors='coerce') for c in ('preclose', 'close'))
+    ok = pre.between(0, float('inf'), inclusive='neither') & px.between(0, float('inf'), inclusive='neither')
+    limit = pre.where(ok).map(lambda p: board.limit_up(p) if pd.notna(p) else float('nan'))
+    out[ok] = (px[ok] - limit[ok]).abs().lt(.005)
+    return out
+
+
+def at_limit(df: pd.DataFrame) -> pd.Series:
+    return at_limit_or_unknown(df).eq(True)
 
 
 def auction_tiers(prev: pd.DataFrame, snap: pd.DataFrame) -> list[dict]:
@@ -248,9 +379,14 @@ def auction_tiers(prev: pd.DataFrame, snap: pd.DataFrame) -> list[dict]:
     if prev.empty:
         return []
     boards = pd.to_numeric(prev['boards'], errors='coerce').where(prev['list'].eq('ladder'), 1)
-    today = prev[['code']].assign(boards=boards.values).merge(snap[['code', 'name', 'pct', 'amount']], on='code', how='left')
-    st = today['name'].notna() & ~today['name'].map(lambda n: bool(board.tradable_name(n)) if isinstance(n, str) else True)
-    valid = today['pct'].notna() & ~st
+    cols = [c for c in ('code', 'name', 'pct', 'close', 'preclose') if c in snap]
+    today = prev[['code']].assign(boards=boards.values).merge(snap[cols], on='code', how='left')
+    names = today['name'].fillna('')
+    excluded = ~names.map(board.tradable_name)
+    st = names.str.contains('ST', case=False, regex=False)
+    valid = today['pct'].between(-float('inf'), float('inf'), inclusive='neither') & ~excluded
+    hit = at_limit_or_unknown(today)
+    checkable, at_lim = valid & hit.notna(), valid & hit.eq(True)
     out = []
     for label, lo, hi in AUCTION_TIERS:
         m = today['boards'].between(lo, hi)
@@ -259,31 +395,55 @@ def auction_tiers(prev: pd.DataFrame, snap: pd.DataFrame) -> list[dict]:
         pct = today.loc[m & valid, 'pct']
         out.append(dict(tier=label, n=int(m.sum()), valid=int(len(pct)), st=int((m & st).sum()),
                         missing=int((m & ~valid & ~st).sum()), up=int((pct > 0).sum()),
+                        limit=int((m & at_lim).sum()) if (m & checkable).any() else None,
+                        limit_n=int((m & checkable).sum()),
                         median=float(pct.median()) if len(pct) else None))
     return out
+
+
+def limit_cell(t: dict) -> str:
+    """「开在涨停价」一格：这一档没有一只能核（缺昨收或价格无效）写「—」，只核了一部分写明几只。"""
+    if t.get('limit') is None:
+        return '—'
+    return str(t['limit']) if t.get('limit_n', t['valid']) >= t['valid'] else f"{t['limit']}（{t['limit_n']} 只可核）"
 
 
 def _tier_lines(tiers: list[dict]) -> list[str]:
     if not tiers:
         return []
-    out = ['| 昨晚几板 | 只数 | 今早有竞价 | ST 排除 | 没有数据 | 高开 | 竞价涨幅中位数 |', '|---|---|---|---|---|---|---|']
-    out += [f"| {t['tier']} | {t['n']} | {t['valid']} | {t['st']} | {t['missing']} | {t['up']} | {_pctv(t['median'])} |"
-            for t in tiers]
+    out = ['| 昨晚几板 | 只数 | 今早有竞价 | ST 排除 | 其余不可比 | 涨幅>0 | 开在涨停价 | 竞价涨幅中位数 |',
+           '|---|---|---|---|---|---|---|---|']
+    out += [f"| {t['tier']} | {t['n']} | {t['valid']} | {t['st']} | {t['missing']} | {t['up']} "
+            f"| {limit_cell(t)} | {_pctv(t['median'])} |" for t in tiers]
     return out + ['', TIER_NOTE, '']
 
 
+AUCTION_LISTS = ('ladder', 'first', 'pullback', 'breakout')
+
+
+def cover_text(c: dict) -> str:
+    """一张名单今早的覆盖：昨晚几只、今早列出几只；少了的分 ST 和没有可用报价（停牌或没取到）。"""
+    gone = c['n'] - c['shown'] - c['st']
+    extra = '、'.join(x for x in (f'ST {c["st"]}' if c['st'] else '', f'没有可用报价 {gone}' if gone > 0 else '') if x)
+    return f'昨晚 {c["n"]} 只，今早列出 {c["shown"]} 只' + (f'（{extra}）' if extra else '')
+
+
 def auction_section(day: str, rows: pd.DataFrame, hints: dict | None = None, total: int | None = None,
-                    tiers: list[dict] | None = None) -> list[str]:
+                    tiers: list[dict] | None = None, cover: dict | None = None) -> list[str]:
     """rows：昨晚名单在今早竞价的表现（list, name, code, pct, amount, ratio, label）；total：截断前一共几只；
-    tiers：auction_tiers 的结果，昨晚首板、二板、三板以上各档今早开得怎样。"""
+    tiers：auction_tiers 的结果，昨晚首板、二板、三板以上各档今早开得怎样；cover：每张名单 n/shown/st。"""
     out = [f'## 今早竞价（{_day(day)} 9:25，昨晚名单）', '', *_tier_lines(tiers or [])]
+    if cover:
+        out += ['名单覆盖：' + '；'.join(f'{LIST_TITLES.get(k, k)} {cover_text(c)}' for k, c in cover.items())
+                + '。没有可用报价的可能是停牌，也可能是没取到，不当成平开。', '']
     st = st_note(rows.attrs.get('excluded_st', 0))
     if rows.empty:
         return out + [st or '昨晚名单里的股票今早都没有竞价数据。', frozen.NO_PASS if not hints else '', '']
-    out += ['| 名单 | 名称 | 代码 | 竞价涨幅 | 竞价成交 | 占昨日成交 | 开盘 |', '|---|---|---|---|---|---|---|']
+    out += ['| 名单 | 名称 | 代码 | 竞价涨幅 | 竞价成交 | 占昨日成交 | 涨幅分档 |', '|---|---|---|---|---|---|---|']
     for _, r in rows.iterrows():
         out.append(f"| {LIST_TITLES.get(r['list'], r['list'])} | {r['name']} | {r['code'][2:]} | {_pctv(r['pct'])} "
-                   f"| {_amt(r['amount'])} | {_num(r['ratio'] * 100 if pd.notna(r['ratio']) else None, '{:.1f}%')} | {r['label']} |")
+                   f"| {auction_amount(r['amount'])} | {_num(r['ratio'] * 100 if pd.notna(r['ratio']) else None, '{:.1f}%')} "
+                   f"| {r['label'] or '—'}{' · 涨停价' if r.get('at_limit') == True else ''} |")  # noqa: E712（numpy 布尔）
     if total and total > len(rows):
         out += ['', f'（每张名单只列前 {SHOW} 只，顺序和昨晚报告一样；一共 {total} 只，全部见 data/daily/当天目录/auction_picks.csv）']
     if st:
@@ -463,9 +623,9 @@ def daily(s: dict, trend: list[dict], lists: dict, track_summary, generated: dat
         L += ['## 热点（涨停 ≥2 家的行业）', '']
         L += [f"- **{h['industry']}** {h['zt']} 家：{'、'.join(h['names'])}" for h in s['hot']]
         L += ['']
-    if s.get('flow_in'):
-        L += ['主力净流入最多：' + '，'.join(f'{k} {v:+.1f}亿' for k, v in s['flow_in']),
-              '', '主力净流出最多：' + '，'.join(f'{k} {v:+.1f}亿' for k, v in s['flow_out']), '']
+    for key, title in (('flow_in', '主力净流入最多'), ('flow_out', '主力净流出最多')):
+        if s.get(key):
+            L += [title + '：' + '，'.join(f'{k} {v:+.1f}亿' for k, v in s[key]), '']
     L += ['## 明天可以看的', '']
     if s.get('flow_source') == '新浪':
         L += [SINA_NOTE, '']

@@ -267,6 +267,10 @@ def test_frozen_impl_fingerprint_changed(tmp_path, monkeypatch):
     assert frozen.evaluation(cfg)['max_window_days'] == 200
     assert impl.read_bytes() == original
     assert '冻结后这些计算改过：patterns.COST' in page.read_text(encoding='utf8')
+    assert '经用户同意' not in page.read_text(encoding='utf8')          # 没登记过的改动不写原因
+    monkeypatch.setitem(frozen.APPROVED_CHANGES, 'patterns.COST', '测试登记')
+    frozen.update(days[1], f, {}, '一般', None, cfg)
+    assert '其中经用户同意的改动：patterns.COST：测试登记' in page.read_text(encoding='utf8')
 
 
 def test_passed_only_shown_in_daily_and_auction():

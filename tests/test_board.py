@@ -103,7 +103,10 @@ def test_history_rows_old_and_incomplete_archives(store):
                  'y_zt': None, 'y_zt_avg': None, 'y_promote': None, 'top_boards': None, 'net_main': None,
                  'amount': None, 'source': '', 'source_kind': '', 'snap': '东财', 'page': True, 'published': True,
                  'lists': {'first': 2, 'ladder': 1, 'pullback': 0, 'breakout': 0}}
-    assert (b['day'], b['snap'], b['page'], sum(b['lists'].values())) == ('2026-12-02', '', False, 0)
+    assert (b['day'], b['snap'], b['page']) == ('2026-12-02', '', False) and all(n is None for n in b['lists'].values())
+    from ashare import web
+    table = web._hist_table([a, b])
+    assert '>1/2/0/0</td>' in table and '>—/—/—/—</td>' in table
 
 
 def test_cli_status_ok_skip_error_preserves_previous_results(store, monkeypatch):
