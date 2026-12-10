@@ -104,6 +104,27 @@ def test_window_sums_shares_and_reports_days_counted(days):
     assert '只有 2 天' in md and '不是成功率预测' in md
 
 
+def test_touch_coverage_note_reports_five_four_five_days_by_tier(days):
+    cal = ['2026-12-02', '2026-12-03', *CAL]
+    traded = {}
+    prior = []
+    for i, day in enumerate(cal):
+        current = [(f'sh6000{i}{level}', name, level) for level, name in ((1, '甲'), (2, '乙'), (3, '丙'))]
+        days(day, 'zt', _zt(*current))
+        days(day, 'zb', [])
+        # 昨晚各档都有交易。仅有一天，昨二板缺当日快照，无法核实最高价。
+        traded[day] = {code for code, _, _ in prior}
+        days(day, 'market', _market(*[(code, name, 2.) for code, name, level in prior + current
+                                     if not (day == D and level == 2 and (code, name, level) in prior)]))
+        prior = current
+
+    rel = relay.build(E, cal, traded)
+    assert [tier['touch_days'] for tier in rel['window']] == [5, 4, 5]
+    note = '「近 5 日 封住 / 摸到」各档实际可核天数为首板 5 天、2 板 4 天、3 板及以上 5 天。'
+    assert note in report.relay_section(rel)
+    assert note in web.relay_section(rel)
+
+
 def test_broken_top_lists_day_before_yesterday_leaders_that_broke(days):
     days(E, 'summary', {'day': E, 'ladder': {'5': 1, '2': 3}, 'pool_source': {'zt': '东财'}})
     days(P, 'zt', _zt(('sh600001', '甲', 4), ('sh600002', '乙', 4), ('sh600003', '丙', 2)))

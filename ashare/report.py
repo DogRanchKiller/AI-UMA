@@ -100,8 +100,9 @@ def relay_parts(rel: dict | None) -> dict | None:
             notes.append('今天炸板池或收盘快照没取到，「摸到涨停」核不了，写「—」。')
         if rel['days'] < relay.WINDOW:
             notes.append(f'近 5 个交易日里只有 {rel["days"]} 天前后两天的涨停池都在，按这 {rel["days"]} 天合计。')
-        if rel['window'] and rel['window'][0]['touch_days'] < rel['days']:
-            notes.append(f'「近 5 日 封住 / 摸到」只算炸板池也在的 {rel["window"][0]["touch_days"]} 天。')
+        coverage = '、'.join(f'{w["tier"]} {w["touch_days"]} 天' for w in rel['window'])
+        if coverage:
+            notes.append(f'「近 5 日 封住 / 摸到」各档实际可核天数为{coverage}。')
     elif rel['today'] is None:
         notes.append('昨天或今天的涨停池没取到（或是按日线重建的），这一天不算接力只数。')
     facts = []
