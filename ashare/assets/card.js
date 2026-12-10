@@ -87,6 +87,8 @@ function show(code) {
   }
   document.getElementById('card-facts').innerHTML =
     m.facts.map(([t, v, c]) => `<div><dt>${esc(t)}</dt><dd class="${c}">${esc(v)}</dd></div>`).join('');
+  const sealNote = document.getElementById('card-seal');
+  if (sealNote) sealNote.hidden = !m.facts.some(f => f[0] === '末封' && f[1] !== '—');
   document.getElementById('card-pos').textContent = C.list.length > 1 ? (C.i + 1) + ' / ' + C.list.length : '';
   DLG.querySelectorAll('[data-step]').forEach(b => b.hidden = C.list.length < 2);
 }

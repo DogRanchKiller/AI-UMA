@@ -16,8 +16,8 @@ from datetime import date, datetime, time, timedelta
 
 import pandas as pd
 
-from . import (bars, board, frozen, live, online, paths, patterns, recap, regime, relay, report, rules, sources, themes,
-               track, trend, web)
+from . import (bars, board, frozen, live, online, paths, patterns, recap, regime, relay, report, rules, run_status, sources,
+               themes, track, trend, user_picks, web)
 from .run_status import status
 from .net import repair_deadline
 
@@ -602,7 +602,9 @@ def publish(day: date, r: dict, f: pd.DataFrame, b=None) -> str:
     codes = {code for frame in r['lists'].values() for code in frame['code']}
     codes.update(r['fate']['code'])
     cards = trend.cards(b if b is not None else bars.load(), codes, day) if codes else {}
-    page = web.page(*args, **kw, cards=cards)
+    zt = _read_csv(paths.day_dir(day) / 'zt.csv')
+    seals = dict(zip(zt['code'], zt['last_seal'])) if zt is not None and 'last_seal' in zt else {}
+    page = web.page(*args, **kw, cards=cards, seals=seals)
     _write_text(text, paths.REPORTS / f'{day}.md')
     _write_text(page, paths.REPORTS / f'{day}.html')
     write_doc_pages(args[-1])
@@ -630,7 +632,16 @@ def write_history_page(packing=False) -> None:
     if packing and 'online' in state:
         state['online']['note'] = '截至打包前'
     themes_ok = themes.have(date.fromisoformat(rows[-1]['day'])) if rows else None
-    _write_text(web.history_page(rows, state, datetime.now(), themes_ok), paths.REPORTS / '历史.html')
+    now = datetime.now()
+    extra = []
+    # 漏档格子和「我的挑选」算不出来时只少这两块，整页照样更新
+    for name, build in (('漏档格子', lambda: run_status.day_slots(now)), ('我的挑选', user_picks.review)):
+        try:
+            extra.append(build())
+        except Exception as exc:
+            log(f'历史页的{name}没算出来：{type(exc).__name__}: {exc}')
+            extra.append(None)
+    _write_text(web.history_page(rows, state, now, themes_ok, *extra), paths.REPORTS / '历史.html')
     _copy_out(*(f"{r['day']}.html" for r in rows if r['page']), '历史.html')
 
 

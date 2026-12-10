@@ -1,8 +1,14 @@
 """根据结算账本生成模拟账户页（本机和线上都有，线上和其他栏目一样加密）。"""
 from __future__ import annotations
 
+import csv
+import json
 import math
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+
+from . import paths
+
+BJ = timezone(timedelta(hours=8))
 
 PAPER_TOC = (('p-now', '账户'), ('p-curve', '资金曲线'), ('p-rank', '前 5 榜'), ('p-pos', '当前持仓'), ('p-trades', '每一笔'),
              ('p-orders', '下单记录'), ('p-rules', '规矩和判定'))
@@ -319,30 +325,59 @@ def _paper_trades(ts: list, mirror: list | None = None) -> str:
             '这一列只说明这一笔卖得怎样，不是检验，挑票看「前 5 榜」。</p>')
 
 
-def _paper_orders(L: dict) -> str:
+def _pack(day: str) -> str:
+    """当晚封的资料包：只读 data/paper/inputs/<日>/manifest.json 的封存时刻。"""
+    path = paths.PAPER / 'inputs' / day / 'manifest.json'
+    if not path.is_file():
+        return '没封'
+    try:
+        return datetime.fromisoformat(json.loads(path.read_text(encoding='utf-8-sig'))['generated']).strftime('%H:%M 封')
+    except (ValueError, KeyError, TypeError):
+        return '封了'
+
+
+def _rejected(day: str) -> int:
+    path = paths.PAPER / 'rejects' / f'{day}.csv'
+    if not path.is_file():
+        return 0
+    with path.open(encoding='utf-8-sig', newline='') as f:
+        return sum(1 for _ in csv.DictReader(f))
+
+
+def _paper_orders(L: dict, now: datetime | None = None) -> str:
+    """每个信号日一行：资料包封了没、单子交了没、推没推上私库。从开户那晚起，到最近结算的交易日。"""
     from .web import _e, _md
 
-    os_ = L.get('orders') or []
-    missed = L.get('missed') or []
-    rows = [(o.get('signal_day', ''),
-             f'<tr><td class="name">{_md(o["signal_day"]) if o.get("signal_day") else "—"}</td>'
-             f'<td class="c">{"不操作" if o.get("action") == "none" else "下单"}</td>'
-             f'<td>{o.get("n_buys", 0)} / {o.get("n_sells", 0)}</td>'
-             f'<td class="code">{_e((o.get("received_at") or "")[11:16])}</td>'
-             f'<td class="c"><span class="st {"ok" if o.get("pushed") and not o.get("late_local") else "err"}">'
-             f'{("已推送，本机推完晚于 19:00" if o.get("late_local") else "已推送") if o.get("pushed") else "没推上，无凭证"}</span></td>'
-             f'<td class="code">{_e((o.get("commit") or "")[:7]) or "—"}</td><td class="ind msg">{_e(o.get("note") or "")}</td></tr>')
-            for o in os_]
-    rows += [(d, f'<tr><td class="name">{_md(d)}</td><td class="c"><span class="st err">没交单</span></td>'
-                 '<td>—</td><td>—</td><td>—</td><td>—</td><td class="ind msg">19:00 前没收到单子，这天不操作，已有持仓照规矩走</td></tr>')
-             for d in missed]
+    now = now or datetime.now(BJ)
+    orders = {o.get('signal_day'): o for o in L.get('orders') or []}
+    start = (L.get('account') or {}).get('start')
+    nights = sorted({*orders, *(L.get('missed') or []), *(L.get('days') or []), start} - {None, ''}, reverse=True)
+    rows = []
+    for d in nights:
+        o, n = orders.get(d), _rejected(d)
+        head = f'<tr><td class="name">{_md(d)}</td><td class="code">{_pack(d)}</td>'
+        tried = f'被拒 {n} 次。' if n else ''
+        if o:
+            rows.append(head + f'<td class="c">{"不操作" if o.get("action") == "none" else "下单"}</td>'
+                        f'<td>{o.get("n_buys", 0)} / {o.get("n_sells", 0)}</td>'
+                        f'<td class="code">{_e((o.get("received_at") or "")[11:16])}</td>'
+                        f'<td class="c"><span class="st {"ok" if o.get("pushed") and not o.get("late_local") else "err"}">'
+                        f'{("已推送，本机推完晚于 19:00" if o.get("late_local") else "已推送") if o.get("pushed") else "没推上，无凭证"}'
+                        f'</span></td><td class="code">{_e((o.get("commit") or "")[:7]) or "—"}</td>'
+                        f'<td class="ind msg">{_e(tried + (o.get("note") or ""))}</td></tr>')
+        elif now < datetime.fromisoformat(d + 'T19:00:00+08:00'):
+            rows.append(head + '<td class="c"><span class="st none">还没交</span></td><td>—</td><td>—</td><td>—</td><td>—</td>'
+                        f'<td class="ind msg">{_e(tried)}截至 {now:%H:%M} 还没收到，19:00 截止</td></tr>')
+        else:
+            rows.append(head + '<td class="c"><span class="st err">没交单</span></td><td>—</td><td>—</td><td>—</td><td>—</td>'
+                        f'<td class="ind msg">{_e(tried)}19:00 前没收到单子，这天不操作，已有持仓照规矩走</td></tr>')
     if not rows:
         return '<p class="empty">还没有单子。每个交易日 18:20 叫 agent 下单，19:00 截止。</p>'
-    body = ''.join(r for _, r in sorted(rows, key=lambda t: t[0], reverse=True))
-    return ('<div class="tbl status-t"><table><thead><tr><th class="name">信号日</th><th class="c">类型</th><th>买 / 卖</th>'
-            '<th class="code">收单</th><th class="c">私库</th><th class="code">提交</th><th class="ind">说明</th></tr></thead>'
-            f'<tbody>{body}</tbody></table></div>'
-            '<p class="note">收单时间是本机时间。能证明单子在开盘前写好的，是 GitHub 私库 ashare-data 的 Activity 页记下的推送时间，'
+    return ('<div class="tbl status-t"><table><thead><tr><th class="name">信号日</th><th class="code">资料包</th>'
+            '<th class="c">类型</th><th>买 / 卖</th><th class="code">收单</th><th class="c">私库</th><th class="code">提交</th>'
+            f'<th class="ind">说明</th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+            '<p class="note">资料包 18:00 到 19:00 之间才封得了，没封就交不了单（电脑那会儿睡着、盘后复盘还没出都会这样）。'
+            '收单时间是本机时间。能证明单子在开盘前写好的，是 GitHub 私库 ashare-data 的 Activity 页记下的推送时间，'
             '对着上面的提交号去核对。</p>')
 
 

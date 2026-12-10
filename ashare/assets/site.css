@@ -4,7 +4,7 @@
 --text:#f5f5f7;--text2:rgba(235,235,245,.68);--text3:rgba(235,235,245,.55);
 --fill:rgba(118,118,128,.24);--fill2:rgba(118,118,128,.16);--sel:#636366;
 --up:#ff453a;--up-bg:rgba(255,69,58,.15);--down:#30d158;--down-bg:rgba(48,209,88,.13);
---mid:#ff9f0a;--mid-bg:rgba(255,159,10,.14);--accent:#0a84ff;--accent-bg:rgba(10,132,255,.18);
+--mid:#ff9f0a;--mid-bg:rgba(255,159,10,.14);--accent:#0a84ff;--accent-bg:rgba(10,132,255,.18);--pri:#0063e1;
 --side:232px;--r:12px;--r2:10px;--nav:52px;
 --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei","Noto Sans SC",system-ui,sans-serif;
 --mono:ui-monospace,"SF Mono","Cascadia Mono",Consolas,monospace}
@@ -104,6 +104,10 @@ tbody tr.first:first-child>*{border-top:0}
 .auc-picked{margin-left:4px;color:var(--accent);font-size:12px;font-weight:500}
 .auc-limit{margin-left:4px;padding:0 4px;border:1px solid currentColor;border-radius:4px;color:var(--up);font-size:11px;font-weight:600;vertical-align:1px}
 .picked{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:8px;font-size:14px;color:var(--text2)}
+.picked-st{color:var(--text3)}.picked-st.ok{color:var(--down)}.picked-st.mid{color:var(--mid)}
+/* 主按钮：白字配深一点的蓝（--pri），深浅色都过 4.5:1 */
+.more.pri,.more.pri:hover{background:var(--pri);color:#fff}
+.more.pri:hover{filter:brightness(1.1)}
 .jump{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:12px 20px 14px;border-top:1px solid var(--line)}
 .jump .k{color:var(--text2);font-size:13px;white-space:nowrap;margin-right:4px}
 .jump button{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:0 14px;border:0;border-radius:999px;
@@ -289,6 +293,28 @@ dialog.card::backdrop{background:rgba(0,0,0,.55);-webkit-backdrop-filter:blur(6p
 .st.err{color:var(--mid);background:var(--mid-bg)}.st.none{color:var(--text3);font-weight:400}
 .status-t td.name small{display:block;color:var(--text3);font-size:12px;font-weight:400}
 .status-t td.msg{white-space:normal;min-width:16em;font-size:13px}
+.slots th small,.slots td small,.mine td small{display:block;color:var(--text3);font-size:12px;font-weight:400}
+.slots th,.slots td{text-align:left}.slots td{white-space:normal;min-width:8em}
+.mine td.msg{min-width:11em}
+/* 「锁定今晚所选」面板：沿用个股卡的对话框，手机上一样从底部弹出 */
+dialog.lock{width:min(560px,calc(100vw - 32px))}
+.mk{border:0;margin:14px 0 0;padding:0;min-width:0}
+.mk legend,.lock-note>span{display:block;padding:0;margin-bottom:4px;font-weight:600;font-size:15px}
+.mk legend small,.lock-note>span small{margin-left:8px;color:var(--text3);font-weight:400;font-size:12.5px}
+.mk-row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px;padding:8px 0;border-top:1px solid var(--line)}
+.mk-row small{display:block;color:var(--text3);font-size:12.5px}
+.seg{display:inline-flex;gap:2px;padding:2px;background:var(--fill);border-radius:9px}
+.seg label{position:relative;display:block}
+.seg input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}
+.seg span{display:block;padding:5px 12px;border-radius:7px;font-size:13.5px;color:var(--text2)}
+.seg input:checked+span{background:var(--sel);color:var(--text);box-shadow:0 1px 3px rgba(0,0,0,.35)}
+.seg input:focus-visible+span{outline:2px solid var(--accent);outline-offset:1px}
+.lock-note{display:block;margin-top:14px}
+.lock-note textarea{display:block;width:100%;box-sizing:border-box;font:inherit;font-size:14px;color:var(--text);background:var(--fill);
+border:0;border-radius:10px;padding:8px 12px;resize:vertical}
+.lock-note textarea::placeholder{color:var(--text3)}
+.lock-acts{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
+.lock-acts .more{margin:0}
 .hchart{overflow-x:auto}
 .hchart svg{display:block;width:100%;height:auto}
 .hchart line{stroke:var(--line2)}
@@ -372,6 +398,12 @@ td.name,th.name{position:sticky;left:0;z-index:1;background:var(--panel)}
 .filters{width:100%}.filters label{flex:1 1 40%}
 .filters select,.filters input{width:100%;max-width:none;font-size:16px}
 .card-in{padding:12px 16px 14px}.card-chart .ax{font-size:17px}
+.lock-note textarea{font-size:16px}   /* iPhone 上输入框字小于 16px 会自动放大页面 */
+/* 手机上每项一律名字在上、分段按钮在下铺满，按钮一样宽；「锁定并下载」贴在面板底部，不用滚到底 */
+.mk-row{flex-direction:column;align-items:stretch}
+.seg{display:flex}.seg label{flex:1}.seg span{padding:9px 0;text-align:center}
+.lock-acts{position:sticky;bottom:0;margin:0 -16px -14px;padding:10px 16px calc(12px + env(safe-area-inset-bottom));background:var(--panel);
+border-top:1px solid var(--line)}
 dialog.card{width:100%;max-width:none;margin:auto 0 0;border-radius:16px 16px 0 0;max-height:92dvh}
 .card-in::before{content:"";display:block;width:36px;height:5px;border-radius:3px;background:rgba(235,235,245,.3);margin:0 auto 10px}
 .list .tbl-rows{overflow:visible;background:none;border-radius:0}

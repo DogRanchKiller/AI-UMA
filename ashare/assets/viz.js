@@ -4,12 +4,16 @@
 const COLOR = {ok: '#64d2ff', warn: '#e8b339', err: '#ff453a', idle: '#6b7380', hub: '#7aa7ff',
                up: '#f6465d', mid: '#e8b339', down: '#0ecb81'};
 // 画布上的字、地面格子和描边跟着系统的浅色 / 深色换；状态和涨跌的填充色两边一样
+// 柱子图（fill 往下几项）照 Numbers 的立体柱形图：系统红橙绿，顶面提亮、侧面压暗，不描黑边；底板和后墙刻度线很淡
 const INKS = {
   dark: {text: '#e8eaef', halo: 'rgba(11,13,17,.85)', dim: '#a7afbc', layer: 'rgba(167,175,188,.55)', err: '#ff6961',
-         grid: [122, 167, 255, .16, .07], ring: '#fff', miss: 'rgba(167,175,188,.6)', seam: 'rgba(0,0,0,.25)', row: {}},
+         grid: [122, 167, 255, .16, .07], ring: '#fff', miss: 'rgba(167,175,188,.6)',
+         fill: {up: '#ff453a', mid: '#ff9f0a', down: '#30d158'}, plate: 'rgba(255,255,255,.045)',
+         edge: 'rgba(255,255,255,.16)', wall: 'rgba(255,255,255,.075)', value: '#d9dce3', axis: 'rgba(235,235,245,.5)'},
   light: {text: '#1d1d1f', halo: 'rgba(255,255,255,.9)', dim: '#6a6a6f', layer: 'rgba(60,60,67,.5)', err: '#d70015',
-          grid: [0, 102, 204, .2, .09], ring: '#1d1d1f', miss: 'rgba(60,60,67,.4)', seam: 'rgba(0,0,0,.15)',
-          row: {up: '#d70015', mid: '#9c5b00', down: '#1a7f37'}}};
+          grid: [0, 102, 204, .2, .09], ring: '#1d1d1f', miss: 'rgba(60,60,67,.4)',
+          fill: {up: '#ff3b30', mid: '#ff9500', down: '#34c759'}, plate: 'rgba(0,0,0,.035)',
+          edge: 'rgba(0,0,0,.14)', wall: 'rgba(0,0,0,.07)', value: '#3a3a3c', axis: 'rgba(60,60,67,.6)'}};
 const lightQ = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: light)') : null;
 let INK = INKS[lightQ && lightQ.matches ? 'light' : 'dark'];
 const RANK = {ok: 0, idle: 1, warn: 2, err: 3};
@@ -19,6 +23,14 @@ const esc = s => String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';'
 const rgb = hex => { const n = parseInt(hex.slice(1), 16); return [n >> 16, n >> 8 & 255, n & 255]; };
 const rgba = (hex, a) => 'rgba(' + rgb(hex).join(',') + ',' + a + ')';
 const tone = (hex, k) => 'rgb(' + rgb(hex).map(v => Math.max(0, Math.min(255, Math.round(v * k)))).join(',') + ')';
+// 往白（k>0）或往黑（k<0）调：柱子的顶面、侧面用，颜色不发灰也不变荧光
+const mix = (hex, k) => 'rgb(' + rgb(hex).map(v => Math.round(k > 0 ? v + (255 - v) * k : v * (1 + k))).join(',') + ')';
+// 后墙刻度：大约四格，步长取 1、2、2.5、5 乘 10 的幂（家数小时不用 2.5）
+function ticks(peak) {
+  const raw = Math.max(peak, 1) / 4, p = Math.pow(10, Math.floor(Math.log10(raw))), m = raw / p;
+  const step = (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 && p >= 10 ? 2.5 : m <= 5 ? 5 : 10) * Math.max(1, p);
+  return {step, top: Math.max(step, Math.ceil(peak / step) * step)};
+}
 
 // —— 链路的状态：到点没跑的任务标「注意」（不知道今天是不是休市，所以不标红）；线的颜色跟着两头的点走 ——
 function prep(model, ms) {
@@ -101,9 +113,8 @@ class Scene {
     if (model.kind === 'links') {
       this.view = words(this.box, model);
       this.R = 3.1;
-    } else {
-      this.R = 3.4;
-      if (!this.model0) this.yaw = -0.28;
+    } else if (!this.model0) {
+      this.yaw = -0.18; this.pitch = 0.3;    // 稍微从右上看：正面为主，看得到顶面和一点侧面，底边只斜一点
     }
     if (this.pick && !this.find(this.pick.id)) this.pick = null;
     this.say();
@@ -152,8 +163,10 @@ class Scene {
     const r = this.cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
     let best = null, bd = 30;
     for (const m of this.marks) {
-      const d = Math.hypot(m.x - x, m.y - y);
-      if (d < bd) { bd = d; best = m; }
+      // 柱子按整根算（顶到底这条竖线），点到柱身也行；链路的点按圆心算
+      const d = m.y0 === undefined ? Math.hypot(m.x - x, m.y - y)
+        : y >= m.y - 10 && y <= m.y0 + 6 ? Math.abs(m.x - x) : Math.min(Math.hypot(m.x - x, m.y - y), Math.hypot(m.x - x, m.y0 - y));
+      if (d < Math.min(bd, m.r || 30)) { bd = d; best = m; }
     }
     this.pick = best && (!this.pick || this.pick.id !== best.id) ? best : null;
     this.say();
@@ -162,7 +175,7 @@ class Scene {
   say() {
     if (!this.cap) return;
     const m = this.pick && this.find(this.pick.id);
-    this.cap.textContent = m ? m.text : this.hint;
+    this.cap.textContent = m ? m.text : this.hint + (this.extra || '');
     this.cap.classList.toggle('on', !!m);
   }
   kick() {
@@ -175,7 +188,7 @@ class Scene {
     if (this.moving() && t > this.rest) {
       if (this.home === undefined || this.homeYaw !== this.yaw) { this.home = this.yaw; this.sway = 0; }
       this.sway += Math.min(64, t - (this.last || t)) * 0.0004;
-      this.yaw = this.homeYaw = this.home + Math.sin(this.sway) * 0.12;
+      this.yaw = this.homeYaw = this.home + Math.sin(this.sway) * (this.model.kind === 'links' ? 0.12 : 0.05);
     }
     this.last = t;
     this.draw((t - this.t0) / 1000);
@@ -191,11 +204,19 @@ class Scene {
     const g = this.ctx;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, w, h);
-    const links = this.model.kind === 'links', P = camera(w, h, this.yaw, this.pitch, this.R, links ? 0.5 : 0.56, (links ? 1 : 0.72) * (w < 520 ? (links ? 0.82 : 1.3) : 1));
     this.marks = [];
-    this.floor(g, P);
-    if (this.model.kind === 'links') this.links(g, P, sec, w);
-    else this.bars(g, P, w);
+    if (this.model.kind === 'links') {
+      const P = camera(w, h, this.yaw, this.pitch, this.R, 0.5, w < 520 ? 0.82 : 1);
+      this.floor(g, P);
+      this.links(g, P, sec, w);
+    } else this.bars(g, w, h);
+  }
+  label(g, s, x, y, size, color, align, weight) {
+    g.font = (weight || 400) + ' ' + size + 'px ' + this.font;
+    g.textAlign = align || 'center';
+    g.textBaseline = 'middle';
+    g.fillStyle = color;
+    g.fillText(s, x, y);
   }
   text(g, s, x, y, size, color, align) {
     g.font = (size || 12) + 'px ' + this.font;
@@ -275,46 +296,87 @@ class Scene {
     this.text(g, n.label, p.x, p.y + r + 10, size, n.state === 'err' ? INK.err : INK.text);
     this.marks.push({id: n.id, x: p.x, y: p.y, text: n.label + ' · ' + WORD[n.state] + (n.detail ? ' · ' + n.detail : '')});
   }
-  bars(g, P, w) {
-    const m = this.model, cols = m.cols.length, rows = m.rows.length, R = this.R;
-    let peak = 1;
-    for (const r of m.rows) for (const v of r.values) if (v > peak) peak = v;
-    const sx = Math.min(0.62, (2 * R - 0.6) / cols), sz = Math.min(1.1, (2 * R * 0.7) / rows);
-    const bw = sx * 0.62, bd = sz * 0.5, H = R * 0.6, small = w < 520;
-    const x0 = -(cols - 1) * sx / 2, z0 = -(rows - 1) * sz / 2;
-    const items = [], pick = this.pick && this.pick.id;
-    m.rows.forEach((row, j) => row.values.forEach((v, i) => {
-      const x = x0 + i * sx, z = z0 + j * sz, miss = v === null || v === undefined, hgt = miss ? 0.18 : Math.max(0.02, v / peak * H);
-      const id = i + ':' + j, top = P([x, hgt, z]);
-      items.push({z: P([x, hgt / 2, z]).z, draw: () => this.box3(g, P, x, z, bw, bd, hgt, COLOR[row.color], miss, pick === id)});
-      this.marks.push({id, x: top.x, y: top.y, text: m.cols[i] + ' ' + row.label + ' ' + (miss ? '没取到' : v + ' 家')});
+  // —— 柱子图：一天一组、三根并排站成一排（不会前排挡后排），站在一块底板上，后墙画刻度；整张图自己居中铺满画布 ——
+  bars(g, w, h) {
+    const m = this.model, small = w < 520;
+    // 一组至少要 26 px（手机 30 px），天数多、画布窄时只画最近几天
+    const room = Math.max(4, Math.floor((w - 60) / (small ? 30 : 26))), skip = Math.max(0, m.cols.length - room);
+    const cols = m.cols.slice(skip), rows = m.rows.map(r => Object.assign({}, r, {values: r.values.slice(skip)}));
+    const extra = skip ? ' · 只画最近 ' + cols.length + ' 天' : '';
+    if (extra !== this.extra) { this.extra = extra; this.say(); }
+    const n = cols.length, k = rows.length;
+    let peak = 0;
+    for (const r of rows) for (const v of r.values) if (v > peak) peak = v;
+    const {step, top} = ticks(peak);
+    // 世界坐标：一组占 1 宽，柱子截面是正方形；高度按画布的宽高比定，铺满时不扁也不瘦
+    const cw = 0.2, gap = 0.035, span = k * cw + (k - 1) * gap, H = Math.max(1.4, n * h / w * 0.82), D = 0.34;
+    // 底板左边多留一点，后墙的刻度数不被第一组柱子挡住；相机放远一些，近大远小不那么明显，底边不歪
+    const xL = -n / 2 - 0.3, xR = n / 2 + 0.1, x0 = -n / 2, yOf = v => v / top * H;
+    const C = camera(1, 1, this.yaw, this.pitch, Math.max(n / 2, H) * 1.8, 0.5, 1);
+    let x1 = Infinity, x2 = -Infinity, y1 = Infinity, y2 = -Infinity;
+    for (const x of [xL, xR]) for (const y of [0, H]) for (const z of [-D, D]) {
+      const q = C([x, y, z]);
+      x1 = Math.min(x1, q.x); x2 = Math.max(x2, q.x); y1 = Math.min(y1, q.y); y2 = Math.max(y2, q.y);
+    }
+    const pad = {l: small ? 34 : 40, r: 10, t: 26, b: 44};
+    const K = Math.min((w - pad.l - pad.r) / (x2 - x1), (h - pad.t - pad.b) / (y2 - y1));
+    const ox = pad.l + (w - pad.l - pad.r - (x2 - x1) * K) / 2 - x1 * K, oy = pad.t + (h - pad.t - pad.b - (y2 - y1) * K) / 2 - y1 * K;
+    const P = p => { const q = C(p); return {x: ox + q.x * K, y: oy + q.y * K, z: q.z, s: q.s}; };
+    const line = (a, b, color, width) => {
+      const p = P(a), q = P(b);
+      g.strokeStyle = color; g.lineWidth = width || 1;
+      g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(q.x, q.y); g.stroke();
+    };
+    // 底板和后墙
+    const plate = [[xL, 0, -D], [xR, 0, -D], [xR, 0, D], [xL, 0, D]].map(P);
+    g.beginPath(); plate.forEach((p, i) => i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)); g.closePath();
+    g.fillStyle = INK.plate; g.fill();
+    line([xL, 0, -D], [xR, 0, -D], INK.edge);
+    for (let t = 0; t <= top + 1e-9; t += step) line([xL, yOf(t), D], [xR, yOf(t), D], t ? INK.wall : INK.edge);
+    // 柱子：远的先画
+    const items = [], pick = this.pick && this.pick.id, tops = [];
+    rows.forEach((row, j) => row.values.forEach((v, i) => {
+      const x = x0 + i + 0.5 - span / 2 + cw / 2 + j * (cw + gap), miss = v === null || v === undefined;
+      const hgt = miss ? H * 0.06 : Math.max(H * 0.006, yOf(v)), id = (i + skip) + ':' + j, a = P([x, hgt, -cw / 2]), b = P([x, 0, -cw / 2]);
+      items.push({z: P([x, hgt / 2, 0]).z, draw: () => this.box3(g, P, x, cw, hgt, INK.fill[row.color] || COLOR[row.color], miss, pick === id)});
+      this.marks.push({id, x: a.x, y: a.y, y0: b.y, r: Math.max(8, (P([x + cw / 2, 0, -cw / 2]).x - b.x) + 4),
+                       text: cols[i] + ' ' + row.label + ' ' + (miss ? '没取到' : v + ' 家')});
+      const back = P([x, hgt, cw / 2]);     // 数写在顶面后沿上方，宽画布上顶面高，写在前沿会压住顶面
+      tops.push({i, id, x: back.x, y: back.y, text: miss ? '缺' : String(v)});
     }));
     items.sort((a, b) => b.z - a.z).forEach(it => it.draw());
-    // 日期写在最前面一排的前边，名单多时隔几天写一个
-    const step = Math.max(1, Math.ceil(cols / (small ? 3 : 10)));
-    for (let i = 0; i < cols; i += step) {
-      const p = P([x0 + i * sx, 0, z0 - sz * 0.8]);
-      this.text(g, m.cols[i], p.x, p.y, small ? 10 : 11, INK.dim);
+    // 刻度数竖着对齐在整张图最左边（底板前角和所有柱子的左边），转起来也不会压到柱子上
+    const lx = Math.min(plate[0].x, plate[3].x, ...this.marks.map(m => m.x - m.r)) - 4;
+    for (let t = 0; t <= top + 1e-9; t += step) {
+      this.label(g, String(Math.round(t * 10) / 10), lx, P([xL, yOf(t), D]).y, small ? 10 : 10.5, INK.axis, 'right');
     }
-    m.rows.forEach((row, j) => {
-      const p = P([x0 - Math.max(sx * 1.1, 0.95), 0, z0 + j * sz]);
-      this.text(g, row.label, p.x, p.y, small ? 10.5 : 11.5, INK.row[row.color] || COLOR[row.color]);
-    });
-    // 柱子少时把数写在柱顶；多了只写点中的那根
-    for (const mk of this.marks) {
-      const [i, j] = mk.id.split(':').map(Number), v = m.rows[j].values[i];
-      if (cols <= 8 || mk.id === pick) this.text(g, v === null || v === undefined ? '没取到' : String(v), mk.x, mk.y - 9, small ? 10 : 11, INK.text);
+    // 柱顶的数：先写最近一天和点中的，其余从右往左，跟已经写了的挤在一起就不写
+    const size = small ? 10 : 11, placed = [];
+    g.font = '600 ' + size + 'px ' + this.font;
+    tops.sort((a, b) => (b.id === pick) - (a.id === pick) || b.i - a.i);
+    for (const t of tops) {
+      const half = g.measureText(t.text).width / 2 + 2, box = [t.x - half, t.y - 9 - size / 2 - 1, t.x + half, t.y - 9 + size / 2 + 1];
+      if (t.id !== pick && placed.some(q => box[0] < q[2] && box[2] > q[0] && box[1] < q[3] && box[3] > q[1])) continue;
+      placed.push(box);
+      this.label(g, t.text, t.x, t.y - 9, size, t.id === pick ? INK.text : INK.value, 'center', 600);
+    }
+    // 日期写在底板前沿下面，挤不下就隔几天写一个
+    const every = Math.max(1, Math.ceil(n / Math.max(1, Math.floor((w - pad.l) / (small ? 44 : 52)))));
+    for (let i = n - 1; i >= 0; i -= every) {
+      const p = P([x0 + i + 0.5, 0, -D]);
+      this.label(g, cols[i], p.x, p.y + 13, small ? 10 : 11, INK.dim);
     }
   }
-  box3(g, P, x, z, bw, bd, hgt, c, miss, picked) {
-    const X = [x - bw / 2, x + bw / 2], Z = [z - bd / 2, z + bd / 2];
+  box3(g, P, x, cw, hgt, c, miss, picked) {
+    const X = [x - cw / 2, x + cw / 2], Z = [-cw / 2, cw / 2];
     const v = (i, y, k) => P([X[i], y, Z[k]]);
+    const base = picked ? mix(c, 0.18) : c;
     const faces = [
-      {pts: [v(0, hgt, 0), v(1, hgt, 0), v(1, hgt, 1), v(0, hgt, 1)], k: 1.25},   // 顶
-      {pts: [v(0, 0, 1), v(1, 0, 1), v(1, hgt, 1), v(0, hgt, 1)], k: 0.95},       // 前
-      {pts: [v(0, 0, 0), v(0, 0, 1), v(0, hgt, 1), v(0, hgt, 0)], k: 0.7},        // 左
-      {pts: [v(1, 0, 1), v(1, 0, 0), v(1, hgt, 0), v(1, hgt, 1)], k: 0.7},        // 右
-      {pts: [v(1, 0, 0), v(0, 0, 0), v(0, hgt, 0), v(1, hgt, 0)], k: 0.8}];       // 后
+      {pts: [v(0, hgt, 0), v(1, hgt, 0), v(1, hgt, 1), v(0, hgt, 1)], fill: mix(base, 0.3)},     // 顶
+      {pts: [v(0, 0, 0), v(1, 0, 0), v(1, hgt, 0), v(0, hgt, 0)], fill: 'front'},              // 前
+      {pts: [v(0, 0, 1), v(0, 0, 0), v(0, hgt, 0), v(0, hgt, 1)], fill: mix(base, -0.3)},     // 左
+      {pts: [v(1, 0, 0), v(1, 0, 1), v(1, hgt, 1), v(1, hgt, 0)], fill: mix(base, -0.3)},     // 右
+      {pts: [v(1, 0, 1), v(0, 0, 1), v(0, hgt, 1), v(1, hgt, 1)], fill: mix(base, -0.45)}];   // 后
     // 凸的盒子：远的面先画、近的面盖上去，不用判断正反面
     for (const f of faces) f.z = f.pts.reduce((n, q) => n + q.z, 0) / 4;
     faces.sort((a, b) => b.z - a.z);
@@ -325,10 +387,16 @@ class Scene {
       g.closePath();
       if (miss) {
         g.setLineDash([3, 3]); g.strokeStyle = INK.miss; g.lineWidth = 1; g.stroke(); g.setLineDash([]);
-      } else {
-        g.fillStyle = tone(c, f.k * (picked ? 1.2 : 1)); g.fill();
-        g.strokeStyle = INK.seam; g.lineWidth = 0.6; g.stroke();
+        continue;
       }
+      let fill = f.fill;
+      if (fill === 'front') {      // 正面上亮下暗一点，像有顶光
+        fill = g.createLinearGradient(0, p[2].y, 0, p[0].y);
+        fill.addColorStop(0, base); fill.addColorStop(1, mix(base, -0.16));
+      }
+      // 用同色细描一圈，盖住面和面之间抗锯齿留下的缝
+      g.fillStyle = fill; g.fill();
+      g.strokeStyle = fill; g.lineWidth = 0.5; g.stroke();
     }
   }
 }

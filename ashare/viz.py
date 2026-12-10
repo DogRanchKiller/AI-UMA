@@ -166,7 +166,10 @@ def block(vid: str, model: dict | None, label: str, hint: str = '', live: bool =
         state, text = alarm(model)
         top = f'<p class="v3-alarm s-{state}" role="status">{escape(text)}</p>'
     tip = hint or ('拖动可以转 · 点一个圆看详情' if links else '拖动可以转 · 点一根柱子看数')
-    return (f'<div class="panel v3" id="{vid}"{" data-live=\"1\"" if live else ""}>{top}<div class="v3-stage">'
+    if not links:    # 柱子图的图例写成网页文字，不画在立体图里
+        top = '<p class="v3-legend">' + ''.join(f'<span class="{escape(r["color"])}">{escape(r["label"])}</span>'
+                                                 for r in model['rows']) + '</p>'
+    return (f'<div class="panel v3{"" if links else " v3-bars"}" id="{vid}"{" data-live=\"1\"" if live else ""}>{top}<div class="v3-stage">'
             f'<canvas tabindex="0" role="img" aria-label="{escape(label)}"></canvas>'
             f'<p class="v3-cap" aria-live="polite">{escape(tip)}</p></div>'
             + (f'<ul class="v3-list">{_items(model)}</ul>' if links else '')

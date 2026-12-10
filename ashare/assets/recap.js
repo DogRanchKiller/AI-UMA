@@ -81,23 +81,112 @@ async function copyCodes() {
   copyText(codes, msg);
 }
 
-// —— 勾选：看完一只顺手勾上，跨名单同一只票一起勾，「复制所选」按勾的先后一次复制。只在这次打开的页面里记着，刷新就没了 ——
-const PICKED = new Set();
+// —— 勾选：看完一只顺手勾上，跨名单同一只票一起勾，「复制所选」按勾的先后一次复制。
+// 草稿按复盘日存在这个浏览器里（localStorage），刷新不丢；「锁定今晚所选」下载一个文件，电脑下一次盘后收进本机，历史页对账 ——
+const UNI = JSON.parse((document.getElementById('universe') || {}).textContent || 'null');
+const PICKED = new Set(), IN_UNI = new Set(UNI ? Object.values(UNI.lists).flat() : []);
+const KEY = UNI ? 'ashare-picks:' + UNI.day : '';
+const DRAFT = {locks: [], market: {}, note: '', stored: true};
+function saveDraft() {
+  if (!KEY) return;
+  try {
+    localStorage.setItem(KEY, JSON.stringify({id: UNI.id, picks: [...PICKED], locks: DRAFT.locks, market: DRAFT.market, note: DRAFT.note}));
+    DRAFT.stored = true;
+  } catch (err) { DRAFT.stored = false; }       // 隐私模式、禁了存储：照样能勾，只是刷新就没了
+}
+function loadDraft() {
+  if (!KEY) return;
+  let d = null;
+  try { d = JSON.parse(localStorage.getItem(KEY)); } catch (err) { DRAFT.stored = false; }
+  if (!d || typeof d !== 'object') return;
+  // 名单重出过时，不在这版名单里的票不恢复
+  (Array.isArray(d.picks) ? d.picks : []).forEach(c => { if (IN_UNI.has(c)) PICKED.add(c); });
+  if (Array.isArray(d.locks)) DRAFT.locks = d.locks.filter(x => x && typeof x.at === 'string' && Array.isArray(x.codes));
+  if (d.market && typeof d.market === 'object') DRAFT.market = d.market;
+  if (typeof d.note === 'string') DRAFT.note = d.note;
+}
+const sameSet = (a, b) => a.length === b.length && [...a].sort().join() === [...b].sort().join();
+const lockTime = at => (at.slice(0, 10) === UNI.day ? '' : at.slice(5, 10) + ' ') + at.slice(11, 16);
 function syncPicked() {
   document.querySelectorAll('.pick-cb').forEach(cb => { cb.checked = PICKED.has(cb.closest('tr').dataset.code); });
   document.querySelectorAll('[data-auction-code]').forEach(tag => { tag.hidden = !PICKED.has(tag.dataset.auctionCode); });
   const bar = document.getElementById('lt-picked');
   if (!bar) return;
-  bar.hidden = !PICKED.size;
-  document.getElementById('lt-picked-n').textContent = '已选 ' + PICKED.size + ' 只';
+  bar.hidden = !PICKED.size && !UNI;
+  document.getElementById('lt-picked-n').textContent = PICKED.size ? '已选 ' + PICKED.size + ' 只' : '还没勾';
+  bar.querySelectorAll('[data-f=copy-picked], [data-f=clear-picked]').forEach(b => { b.hidden = !PICKED.size; });
+  const st = document.getElementById('lt-picked-st'), go = bar.querySelector('[data-f=lock]');
+  const last = DRAFT.locks[DRAFT.locks.length - 1];
+  if (st) {
+    let text = '', cls = '';
+    if (last && sameSet([...PICKED], last.codes)) {
+      text = lockTime(last.at) + (last.codes.length ? ' 已锁定' : ' 已锁定「今晚不挑」') + '，文件已下载';
+      cls = 'ok';
+    } else if (last) {
+      text = '改过，还没重新锁';
+      cls = 'mid';
+    } else if (PICKED.size) text = DRAFT.stored ? '草稿，本浏览器已存，刷新不丢' : '这个浏览器存不了，刷新就没了';
+    st.textContent = text;
+    st.className = 'picked-st ' + cls;
+  }
+  if (go) {
+    go.hidden = !UNI;
+    go.textContent = last ? '再锁一次' : '锁定今晚所选';
+  }
 }
 document.addEventListener('change', e => {
   const cb = e.target.closest('.pick-cb');
   if (!cb) return;
   const code = cb.closest('tr').dataset.code;
   if (cb.checked) PICKED.add(code); else PICKED.delete(code);
+  saveDraft();
   syncPicked();
 });
+
+const LOCK = document.getElementById('lock');
+function openLock() {
+  if (!UNI || !LOCK) return;
+  const names = [...PICKED].map(c => {
+    const b = document.querySelector('tr[data-code="' + c + '"] .stock-name');
+    return b ? b.textContent : c.slice(2);
+  });
+  document.getElementById('lock-sub').textContent = UNI.day.slice(5) + ' 的名单 · '
+    + (PICKED.size ? '勾了 ' + PICKED.size + ' 只' : '一只没勾，锁定就记成「今晚不挑」');
+  document.getElementById('lock-picks').replaceChildren(
+    ...names.map(n => Object.assign(document.createElement('span'), {className: 'pill', textContent: n})));
+  LOCK.querySelectorAll('input[type=radio]').forEach(r => { r.checked = (DRAFT.market[r.name.slice(3)] || '') === r.value; });
+  document.getElementById('lock-text').value = DRAFT.note;
+  if (typeof LOCK.showModal === 'function') LOCK.showModal(); else LOCK.setAttribute('open', '');
+}
+function doLock() {
+  const market = {};
+  LOCK.querySelectorAll('input[type=radio]:checked').forEach(r => { if (r.value) market[r.name.slice(3)] = r.value; });
+  const note = document.getElementById('lock-text').value.trim().slice(0, 500);
+  // 时间按北京时间写，带时区；以这个浏览器的时钟为准
+  const at = new Date(Date.now() + 8 * 3600e3).toISOString().slice(0, 19) + '+08:00';
+  const rec = {schema: 1, kind: 'ashare-picks', day: UNI.day, universe: {id: UNI.id, lists: UNI.lists},
+               picks: [...PICKED], none: !PICKED.size, market, note, locked_at: at};
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(rec, null, 1)], {type: 'application/json'}));
+  a.download = 'ashare-picks-' + UNI.day + '-' + at.slice(11, 19).replace(/:/g, '') + '.json';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60e3);
+  DRAFT.locks.push({at, codes: rec.picks});
+  DRAFT.market = market;
+  DRAFT.note = note;
+  saveDraft();
+  syncPicked();
+  LOCK.close();
+}
+if (LOCK) {
+  LOCK.addEventListener('click', e => {
+    if (e.target === LOCK || e.target.closest('[data-close]')) LOCK.close();
+    if (e.target.closest('[data-lock-go]')) doLock();
+  });
+}
+loadDraft();
 
 async function copyText(codes, msg) {
   const text = codes.join('\n');
@@ -131,7 +220,13 @@ if (LT) {
     }
     if (e.target.closest('[data-f=copy]')) copyCodes();
     if (e.target.closest('[data-f=copy-picked]')) copyText(Array.from(PICKED, c => c.slice(2)), document.getElementById('lt-copy'));
-    if (e.target.closest('[data-f=clear-picked]')) { PICKED.clear(); syncPicked(); document.getElementById('lt-copy').textContent = ''; }
+    if (e.target.closest('[data-f=clear-picked]')) {
+      PICKED.clear();
+      saveDraft();
+      syncPicked();
+      document.getElementById('lt-copy').textContent = '';
+    }
+    if (e.target.closest('[data-f=lock]')) openLock();
   });
   LT.addEventListener('keydown', e => {
     const t = e.target.closest('[role=tab]');
@@ -146,6 +241,7 @@ if (LT) {
   LT.querySelector('input[data-f]').addEventListener('input', e => setFilter('q', e.target.value));
   applyLists();
 }
+syncPicked();
 
 document.addEventListener('click', e => {
   const more = e.target.closest('[data-rows]');

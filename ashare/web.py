@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import pandas as pd
 
-from . import assets, frozen, relay, report, rules, viz
+from . import assets, frozen, relay, report, rules, user_picks, viz
 # 既有调用方从 web 取这些入口；各页在调用时才取公共外壳。
 from .web_doc import DOC_NOTE, NUMERIC_CELL, SIGNED_PCT, _md_cell, doc_page, md_html
 from .web_history import (HISTORY_TOC, SOURCE_KIND, STATUS_TASKS, STATUS_TEXT, _hist_chart,
@@ -445,8 +445,10 @@ def _lists(lists: dict) -> str:
              'autocomplete="off"></label><button type="button" class="more" data-f="reset" hidden>清除筛选</button>'
              '<button type="button" class="more" data-f="copy">复制代码</button></div>'
              '<div class="picked" id="lt-picked" hidden><span id="lt-picked-n"></span>'
+             '<span id="lt-picked-st" class="picked-st" aria-live="polite"></span>'
              '<button type="button" class="more" data-f="copy-picked">复制所选</button>'
-             '<button type="button" class="more" data-f="clear-picked">清空</button></div>'
+             '<button type="button" class="more" data-f="clear-picked">清空</button>'
+             '<button type="button" class="more pri" data-f="lock" aria-haspopup="dialog" hidden>锁定今晚所选</button></div>'
              '<p class="cnt" id="lt-cnt" aria-live="polite"></p><p class="cnt" id="lt-copy" aria-live="polite"></p></div>')
     out = [tools]
     for key, name, cols, df in boxes:
@@ -639,8 +641,9 @@ def _clean(v):
     return v
 
 
-def _card_data(lists: dict, fate: pd.DataFrame | None, cards: dict | None) -> dict:
-    """个股卡用的数据：名单和昨日涨停里出现的每只票的名称、标签、当天的几个数，加上 trend.cards 的日线。"""
+def _card_data(lists: dict, fate: pd.DataFrame | None, cards: dict | None, seals: dict | None = None) -> dict:
+    """个股卡用的数据：名单和昨日涨停里出现的每只票的名称、标签、当天的几个数，加上 trend.cards 的日线。
+    seals：当天涨停池的末封（代码 → 'HH:MM'），只放卡片、跟在首封后面；名单表和 md 不加这一列（日期版 md 进模拟资料包）。"""
     meta: dict[str, dict] = {}
 
     def entry(r) -> dict:
@@ -661,6 +664,9 @@ def _card_data(lists: dict, fate: pd.DataFrame | None, cards: dict | None) -> di
                 text = str(fn(r))
                 if text not in ('—', ''):
                     m['facts'].append([title, text, _sign(r[k]) if k in SIGNED else ''])
+                    if k == 'first_seal' and seals is not None:
+                        last = seals.get(r['code'])
+                        m['facts'].append(['末封', last if isinstance(last, str) and last else '—', ''])
     if fate is not None:
         for _, r in fate.iterrows():
             m = entry(r)
@@ -786,9 +792,35 @@ def auction_section(day: str, rows: pd.DataFrame, hints: dict | None = None, tot
     return f'<section id="auction" class="auction">{"".join(out)}</section>'
 
 
+def _lock(s: dict) -> str:
+    """「锁定今晚所选」的面板；勾了哪些、下载文件由 SCRIPT 管，这里只放「明天市场」四项和今天的读数。"""
+    rows = []
+    for key, (title, field, eps, unit) in user_picks.MARKET.items():
+        v = s.get(field)
+        today = '没取到' if v is None or pd.isna(v) else f'{v * 100:.0f}%' if unit == '%' else f'{v:.0f} {unit}'
+        rule = f'差 {eps} {unit}以内算平' if key == 'zt' else '差 5 个百分点以内算平' if unit == '%' else '一样才算平'
+        opts = ''.join(f'<label><input type="radio" name="mk-{key}" value="{value}"{"" if value else " checked"}>'
+                       f'<span>{text}</span></label>' for value, text in (('', '不填'), *user_picks.CALLS.items()))
+        rows.append(f'<div class="mk-row"><span>{title}<small>今天 {_e(today)} · {rule}</small></span>'
+                    f'<span class="seg" role="radiogroup" aria-label="{title}">{opts}</span></div>')
+    return ('<dialog id="lock" class="card lock" aria-labelledby="lock-title"><div class="card-in">'
+            '<div class="card-top"><div><h2 id="lock-title">锁定今晚所选</h2><p id="lock-sub" class="muted"></p></div>'
+            '<button type="button" class="x" data-close aria-label="关闭">×</button></div>'
+            '<p id="lock-picks" class="card-tags"></p>'
+            f'<fieldset class="mk"><legend>明天市场<small>可不填</small></legend>{"".join(rows)}</fieldset>'
+            '<label class="lock-note"><span>备注<small>可不填，只存在本机</small></span>'
+            '<textarea id="lock-text" maxlength="500" rows="3" placeholder="理由、什么情况算看错…"></textarea></label>'
+            '<p class="note">锁定会下载一个文件，电脑下一次盘后（15:40 或 18:00）从下载文件夹收进本机，'
+            '历史页「我的挑选」第二天起对账。下一个交易日 9:15 前可以再锁，以最后一次为准；9:15 以后锁的算补记。'
+            '手机上锁的文件要放进电脑的下载文件夹才算。</p>'
+            '<div class="lock-acts"><button type="button" class="more" data-close>取消</button>'
+            '<button type="button" class="more pri" data-lock-go>锁定并下载</button></div></div></dialog>\n')
+
+
 def page(s: dict, trend: list[dict], lists: dict, track_summary, generated: datetime,
          history: pd.DataFrame | None = None, fate: pd.DataFrame | None = None,
-         ind5: dict | None = None, cards: dict | None = None, theme5: dict | None = None) -> str:
+         ind5: dict | None = None, cards: dict | None = None, theme5: dict | None = None,
+         seals: dict | None = None) -> str:
     title = f"{report._day(s['day'])} 主板复盘"
     flow_note = f'<p class="note">{report.SINA_NOTE}</p>' if s.get('flow_source') == '新浪' else ''
     ladder = lists['ladder']
@@ -811,9 +843,12 @@ def page(s: dict, trend: list[dict], lists: dict, track_summary, generated: date
             _section('rules', '今天这种情绪下的做法', _rules(s.get('passed_hints'))),
             _section('track', '这些名单以前怎么样', _track(track_summary, history)),
             _footer(generated)]
-    data = f'<script type="application/json" id="cards">{_json(_card_data(lists, fate, cards))}</script>\n'
+    uni = user_picks.universe(lists)
+    data = (f'<script type="application/json" id="cards">{_json(_card_data(lists, fate, cards, seals))}</script>\n'
+            '<script type="application/json" id="universe">'
+            f'{_json(dict(day=s["day"], id=user_picks.universe_id(uni), lists=uni))}</script>\n')
     return _doc(title, nav('复盘', toc=RECAP_TOC) + '<main class="wrap">\n' + '\n'.join(b for b in body if b)
-                + '\n</main>\n' + CARD + data + (viz.tag() if trend else ''), SCRIPT + CARD_SCRIPT)
+                + '\n</main>\n' + CARD + _lock(s) + data + (viz.tag() if trend else ''), SCRIPT + CARD_SCRIPT)
 
 
 CARD = """<dialog id="card" class="card" aria-labelledby="card-name"><div class="card-in">
@@ -822,6 +857,7 @@ CARD = """<dialog id="card" class="card" aria-labelledby="card-name"><div class=
 <div id="card-chart" class="card-chart"></div><p id="card-tip" class="card-tip"></p>
 <p class="legend"><i class="l5"></i>5 日<i class="l10"></i>10 日<i class="l20"></i>20 日 · 前复权 · 红点 = 收盘涨停 · 下面是成交量</p>
 <ul id="card-desc" class="chips"></ul><dl id="card-facts" class="facts"></dl>
+<p class="note" id="card-seal" hidden>末封是最后一次封住的时间；首封到末封之间可能开过板，不是一直封着。</p>
 <p class="note">只描述走势和当天的数，不是买入理由；按走势分组的历史表现见「规则」页。</p>
 <div class="card-nav"><button type="button" class="more" data-step="-1">上一只</button><span id="card-pos"></span>
 <button type="button" class="more" data-step="1">下一只</button></div></div></dialog>

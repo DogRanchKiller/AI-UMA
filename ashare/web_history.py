@@ -5,7 +5,8 @@ from datetime import datetime
 
 from . import report, viz
 
-HISTORY_TOC = (('links', '数据链路'), ('status', '运行状态'), ('days', '每天的情绪'))
+HISTORY_TOC = (('links', '数据链路'), ('status', '运行状态'), ('mine', '我的挑选'), ('days', '每天的情绪'))
+SLOT_COLS = (('auction', '竞价', '9:26'), ('midday', '午间', '11:35'), ('close', '盘后', '15:40'))
 STATUS_TASKS = (('auction', '竞价对照', '交易日 9:26'), ('midday', '午间资金', '11:35'),
                 ('close', '盘后复盘', '15:40，18:00 补跑'), ('note', '点评', '11:35、15:50'),
                 ('online', '线上页推送', '每次更新后'), ('backup', '数据备份', '盘后复盘之后'),
@@ -35,6 +36,95 @@ def _status(status: dict) -> str:
             f'<tbody>{"".join(rows)}</tbody></table></div>'
             '<p class="note">每次运行结束记一笔（data/status.json）。交易日 9:40 以后竞价还是前一天的、或 16:10 以后盘后还是前一天的，'
             '多半是电脑没开或任务没跑。</p>')
+
+
+def _slots(slots: dict | None) -> str:
+    """最近几个交易日每一档存下来没有（run_status.day_slots）。"""
+    from .web import _e, _md
+
+    if not slots or not slots.get('rows'):
+        return ''
+    head = ''.join(f'<th scope="col">{name}<small>{when}</small></th>' for _, name, when in SLOT_COLS)
+    trs = []
+    for r in slots['rows']:
+        cells = ''.join(f'<td><span class="st {r[k]["state"]}">{_e(r[k]["text"])}</span>'
+                        + (f'<small>{_e(r[k]["note"])}</small>' if r[k]['note'] else '') + '</td>' for k, _, _ in SLOT_COLS)
+        trs.append(f'<tr><td class="name">{_md(r["day"])}</td>{cells}</tr>')
+    since = slots.get('since')
+    old = not since or any(r['day'] < since for r in slots['rows'])
+    return (f'<div class="tbl status-t slots"><table><thead><tr><th scope="col" class="name">交易日</th>{head}</tr></thead>'
+            f'<tbody>{"".join(trs)}</tbody></table></div>'
+            '<p class="note">「有」= 这一档的数存下来了，后面是存下的时刻。竞价只能在 9:25–9:30、午间只能在 11:30–13:00 取，'
+            '过了补不回来；盘后晚上或第二天开机会补。'
+            + ((f'{since[5:]} 以前' if since else '现在') + '还没有运行记录，只看文件在不在。' if old else '') + '</p>')
+
+
+MINE_STATUS = {'paired': '已结算', 'none': '今晚不挑', 'late': '补记，不进统计', 'mismatch': '名单后来重出过，对不上，不进统计',
+               'pending': '待结算', 'missing': '有票缺行情，不进统计', 'nopair': '同类没有别的票，没法比'}
+MINE_NOTE = ('晚上在复盘页的名单里勾选，点「锁定今晚所选」会下载一个文件，电脑下一次盘后（15:40 或 18:00）从下载文件夹收进本机。'
+             '收益和复盘页「这些名单以前怎么样」的「第 2 天收盘卖」同一个算法：次日开盘买，第 2 个交易日收盘卖，扣 0.3% 成本；'
+             '开盘涨停买不进算 0，不递补。一只票在几张名单里时归到连板、首板、回调、突破里靠前的那张，和同一晚同一张里没挑的比。'
+             '下一个交易日 9:15 以后才锁的算补记，不进统计。只描述，不是买卖建议，也不改名单的排序。')
+
+
+def _mine_ret(p: dict) -> str:
+    from .web import _signed
+
+    if p['ret'] is None:
+        return p['text']
+    return '买不进（算 0）' if p['text'] else _signed(p['ret'] * 100, report._pctv)
+
+
+def _mine(m: dict | None) -> str:
+    """「我的挑选」（user_picks.review）：每晚挑了什么、后来怎样，满门槛才给平均差。"""
+    from .web import _e, _md, _signed
+
+    if not m:
+        return (f'<p class="lead">{_e(MINE_NOTE)}</p><p class="empty">还没有锁定记录。</p>')
+    out = [f'<p class="lead">{_e(MINE_NOTE)}</p>']
+    if m['rejects']:
+        out.append('<p class="warn">下载文件夹里有 ' + str(len(m['rejects'])) + ' 个文件没收：'
+                   + '；'.join(f'{_e(k)}（{_e(v)}）' for k, v in m['rejects'].items()) + '。</p>')
+    nights = m['nights']
+    text = (f'收到 {len(nights)} 晚的锁定（今晚不挑 {m["none"]} 晚，补记 {m["late"]} 晚）；'
+            f'能比的 {m["paired"]} 晚，挑的 {m["picks"]} 只已结算。')
+    if m['diff'] is None:
+        from .user_picks import MIN_NIGHTS, MIN_PICKS
+        text += (f'满 {MIN_NIGHTS} 晚、{MIN_PICKS} 只以后才写「挑的比同类没挑的」平均多多少'
+                 f'（还差 {max(0, MIN_NIGHTS - m["paired"])} 晚、{max(0, MIN_PICKS - m["picks"])} 只）。')
+    else:
+        text += (f'挑的比同一晚同类没挑的，平均每晚 {m["diff"] * 100:+.2f} 个百分点'
+                 f'（{m["paired"]} 晚里 {m["above"]} 晚高、{m["below"]} 晚低）。只描述，不是检验。')
+    if m['calls']:
+        text += f'明天市场：猜了 {m["calls"]} 项，能判的 {m["judged"]} 项，对了 {m["hits"]} 项'
+        text += (f'；这几项按近 60 个交易日的常见程度，随便猜同方向平均能对 {m["base"] * 100:.0f}%。'
+                 if m['base'] is not None else '。')
+    out.append(f'<p>{_e(text)}</p>')
+    trs = []
+    for n in nights[:30]:
+        at = n['locked_at'][11:16] if n['locked_at'][:10] == n['day'] else n['locked_at'][5:16].replace('T', ' ')
+        lock = _e(at) + ('<small>补记</small>' if not n['on_time'] else '') + (
+            f'<small>锁了 {n["relocks"] + 1} 次，按最后一次</small>' if n['relocks'] else '')
+        picks = '今晚不挑' if n['none'] else ' · '.join(f'{_e(p["name"])} {_mine_ret(p)}' for p in n['picks'])
+        others = ' · '.join(f'{_e(g["title"])} {g["n"]} 只 ' + (_signed(g['mean'] * 100, report._pctv) if g['mean'] is not None
+                                                             else '待结算' if n['status'] == 'pending' else '—')
+                            + (f'<small>{g["known"]} 只有结果</small>' if 0 < g['known'] < g['n'] else '')
+                            for g in n['groups']) or '—'
+        calls = '<br>'.join(_e(f'{c["title"]} 猜{c["call"]} · {c["text"]}' + (
+            '' if c['hit'] is None else ' · 对' if c['hit'] else ' · 不对') + (
+            f' · 近 60 日{c["call"]}占 {c["base"] * 100:.0f}%' if c['base'] is not None else ''))
+                            for c in n.get('market') or []) or '—'
+        trs.append(f'<tr><td class="name">{_md(n["day"])}</td><td class="code">{lock}</td><td class="ind msg">{picks}</td>'
+                   f'<td class="ind msg">{others}</td><td class="ind msg">{calls}</td>'
+                   f'<td class="c"><span class="st {"ok" if n["status"] == "paired" else "none"}">'
+                   f'{_e(MINE_STATUS[n["status"]])}</span></td></tr>')
+    out.append('<div class="tbl status-t mine"><table><thead><tr><th scope="col" class="name">信号日</th>'
+               '<th scope="col" class="code">锁定</th><th scope="col" class="ind">挑的 · 第 2 天收盘卖</th>'
+               '<th scope="col" class="ind">同类没挑的平均</th><th scope="col" class="ind">明天市场</th>'
+               f'<th scope="col" class="c">状态</th></tr></thead><tbody>{"".join(trs)}</tbody></table></div>')
+    if len(nights) > 30:
+        out.append(f'<p class="note">只列最近 30 晚，一共 {len(nights)} 晚。</p>')
+    return ''.join(out)
 
 
 def _hist_chart(rows: list[dict]) -> str:
@@ -108,9 +198,10 @@ def _hist_table(rows: list[dict]) -> str:
             '「复盘」只有生成过网页的日子才能打开（线上版只放最新一天）。</p>')
 
 
-def history_page(rows: list[dict], status: dict, generated: datetime, themes_ok: bool | None = None) -> str:
-    """复盘/历史.html：数据链路、运行状态、每天的情绪和涨停跌停、能打开的历史复盘。
-    themes_ok：最近一次复盘那天的题材文件在不在（None = 不知道）。"""
+def history_page(rows: list[dict], status: dict, generated: datetime, themes_ok: bool | None = None,
+                 slots: dict | None = None, mine: dict | None = None) -> str:
+    """复盘/历史.html：数据链路、运行状态、我的挑选、每天的情绪和涨停跌停、能打开的历史复盘。
+    themes_ok：最近一次复盘那天的题材文件在不在（None = 不知道）；slots 见 run_status.day_slots，mine 见 user_picks.review。"""
     from .web import _doc, _section, nav
 
     span = f'{rows[0]["day"]} 到 {rows[-1]["day"]}，{len(rows)} 个交易日' if rows else '还没有'
@@ -119,7 +210,8 @@ def history_page(rows: list[dict], status: dict, generated: datetime, themes_ok:
             f'<p class="meta">生成于 {generated:%m-%d %H:%M}</p></header>',
             _section('links', '数据链路', viz.block('links-3d', links, '电脑端的数据链路：数据源、计划任务和结果，断了的标红'),
                      '数据源 → 计划任务 → 结果；红 = 断了，黄 = 用了备用或到点没跑，灰 = 没用上'),
-            _section('status', '运行状态', _status(status or {})),
+            _section('status', '运行状态', _slots(slots) + _status(status or {})),
+            _section('mine', '我的挑选', _mine(mine), '晚上锁定的票后来怎么样'),
             _section('days', '每天的情绪', viz.block('days-3d', viz.bars(rows), '每天涨停、炸板、跌停家数，立体柱子')
                      + _hist_chart(rows) + _hist_table(rows) if rows else
                      '<p class="empty">还没有整理过的交易日。</p>', span)]

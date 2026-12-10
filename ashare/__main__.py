@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import sys
 import traceback
+from datetime import datetime
 from pathlib import Path
 
 
@@ -41,8 +42,9 @@ def main(argv=None) -> int:
     paper_cmd.add_parser('settle')
     paper_cmd.add_parser('order').add_argument('file', type=Path)
     args = p.parse_args(argv)
+    started = datetime.now()
 
-    from . import backup, checkup, daily, online, paths, run_status
+    from . import backup, checkup, daily, online, paths, run_status, user_picks
     from . import paper
     if args.cmd == 'paper':
         sys.stdout.reconfigure(encoding='utf-8')
@@ -68,19 +70,20 @@ def main(argv=None) -> int:
             return 1
         return 0
     explicit_publish = args.cmd in ('password', 'live')
-    backup_day = None
+    backup_day = run_day = None
     source_path = None
     note_written = False
     result, msg = 'ok', '完成'
     token = daily.pending_refresh.set(False)
     try:
         if args.cmd == 'close':
-            backup_day = daily.close(force=args.force)
+            backup_day = run_day = daily.close(force=args.force)
             source_path = paths.day_dir(backup_day) / 'source.txt'
         elif args.cmd == 'midday':
-            source_path = paths.day_dir(daily.midday()) / 'midday_source.txt'
+            run_day = daily.midday()
+            source_path = paths.day_dir(run_day) / 'midday_source.txt'
         elif args.cmd == 'auction':
-            daily.auction()
+            run_day = daily.auction()
         elif args.cmd == 'backfill':
             daily.backfill(args.n, args.force)
         elif args.cmd == 'checkup':
@@ -120,6 +123,10 @@ def main(argv=None) -> int:
             daily.log(f'记录 {args.cmd} 状态失败：{exc}')
 
     record_result()
+    try:
+        run_status.append_run(args.cmd, result, msg, started, run_day)
+    except Exception as exc:
+        daily.log(f'追加 {args.cmd} 运行记录失败：{exc}')
     if args.cmd == 'close' and result in ('ok', 'skip'):
         try:
             paper.settle(daily.log)
@@ -129,6 +136,10 @@ def main(argv=None) -> int:
                 run_status.record('paper', 'error', str(exc))
             except Exception as status_exc:
                 daily.log(f'记录模拟结算状态失败：{status_exc}')
+        try:
+            user_picks.collect(daily.log)
+        except Exception as exc:
+            daily.log(f'收「锁定今晚所选」的文件失败：{exc}')
     if refresh:
         try:
             published = daily.refresh_live()

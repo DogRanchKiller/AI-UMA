@@ -5,12 +5,12 @@
 --text:#1d1d1f;--text2:#515156;--text3:#6a6a6f;
 --fill:rgba(118,118,128,.12);--fill2:rgba(118,118,128,.08);--sel:#fff;
 --up:#d70015;--up-bg:rgba(215,0,21,.08);--down:#1a7f37;--down-bg:rgba(26,127,55,.08);
---mid:#9c5b00;--mid-bg:rgba(156,91,0,.1);--accent:#0066cc;--accent-bg:rgba(0,102,204,.1)}
+--mid:#9c5b00;--mid-bg:rgba(156,91,0,.1);--accent:#0066cc;--accent-bg:rgba(0,102,204,.1);--pri:#0066cc}
 :focus-visible,table.sortable thead button:focus-visible{outline-color:rgba(0,102,204,.55)}
 .warn{color:#6b3500}
 .site{background:rgba(249,249,250,.82)}
 .views a:hover{background:rgba(0,0,0,.04)}
-.views a[aria-current=page],.tabs button[aria-selected=true]{box-shadow:0 1px 2px rgba(0,0,0,.1),0 0 0 .5px rgba(0,0,0,.05)}
+.views a[aria-current=page],.tabs button[aria-selected=true],.seg input:checked+span{box-shadow:0 1px 2px rgba(0,0,0,.1),0 0 0 .5px rgba(0,0,0,.05)}
 .more:hover,.x:hover{background:rgba(118,118,128,.2)}
 tbody tr:hover>td{background:rgba(0,0,0,.025)}
 tr.pick:hover>td,tr.pick:hover>th:not(.tier){background:rgba(0,102,204,.06)}
