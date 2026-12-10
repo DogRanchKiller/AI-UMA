@@ -739,7 +739,13 @@ def refresh_live() -> bool:
                 return bool(slot and latest.startswith(head) and latest.endswith(tail)
                             and auction.startswith('<section id="auction"') and auction.endswith('</section>'))
             # 最新版 = 日期版（+ 晚间补充段）（+ 今早竞价段）；补充段的缓存丢了也认得不带它的那一版
-            if not any(same_batch(a) for a in (relay.insert_html(plain, _read_extra(batch[0])[1]), plain)):
+            # 网页只比 extra.html（extra.md 丢了不影响已发布的网页）
+            extra_html = paths.day_dir(batch[0]) / 'extra.html'
+            try:
+                extra_html = extra_html.read_text(encoding='utf-8') if extra_html.is_file() else ''
+            except (OSError, UnicodeDecodeError):
+                extra_html = ''
+            if not any(same_batch(a) for a in (relay.insert_html(plain, extra_html), plain)):
                 raise Skip('名单与最新复盘不属同一批，暂缓打包')
         if batch != _live_batch() or data['day'] != batch[0]:
             raise Skip('打包期间复盘已更新，暂缓打包')

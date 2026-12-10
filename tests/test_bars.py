@@ -3,7 +3,7 @@ from datetime import date
 import pandas as pd
 import pytest
 
-from ashare import bars
+from ashare import bars, patterns, rules
 from helpers import make_bars, trading_days
 
 
@@ -64,6 +64,27 @@ def test_save_load_roundtrip(tmp_path):
     back = bars.load(p)
     assert back['code'].tolist() == ['sz000001', 'sz000001']
     assert back['close'].tolist() == pytest.approx([10.0, 10.123456])
+
+
+@pytest.mark.parametrize('low,reason,gross', [(9.30, '止损', -.07), (9.31, '收盘卖', .011)])
+def test_ex_dividend_stop_survives_disk_roundtrip(tmp_path, low, reason, gross):
+    days = trading_days(3)
+    history = make_bars('sh600001', [10.01, 10.01], days=days[:2], adj=1.2345678)
+    ex_day = make_bars('sh600001', [10.11], days=days[2:], opens=[10.10], highs=[10.20], lows=[low])
+    frame = bars.upsert(history, ex_day.assign(preclose=10.00))
+    path = tmp_path / 'bars.csv.gz'
+    bars.save(frame, path)
+    back = bars.load(path)
+    for data in (frame, back):
+        f = rules.prepare(patterns.features(data))
+        result = patterns.outcomes(f, [0]).iloc[0]
+        matrix = rules.forward(f, [0])
+        offset, price = rules.buy(matrix, 'open')
+        returns, _ = rules.sell(matrix, offset, price, 'weak', -.07)
+        assert result['exit'] == reason
+        assert result['rule'] == pytest.approx(gross - patterns.COST)
+        assert returns[0] == pytest.approx(gross - patterns.COST)
+    pd.testing.assert_frame_equal(back[bars.COLS], frame[bars.COLS], check_exact=True, check_dtype=False)
 
 
 def test_seed_derives_preclose_from_adj(tmp_path):

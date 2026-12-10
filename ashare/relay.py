@@ -123,7 +123,6 @@ def day_counts(day: str, calendar=(), traded=None) -> list[dict] | None:
     # 盘中碰到涨停价、东财没算进炸板池的也算摸到（12-09 泰嘉股份开在涨停价、收 −2.95%）；
     # 没有收盘快照就核不了，这天「摸到」写「—」，也不进近 5 日的「封住 / 摸到」
     hit = _hit_limit(day)
-    broke = broke | hit if broke is not None and hit is not None else None
     out = []
     for label, lo, hi in TIERS:
         codes = set(y.loc[y['boards'].between(lo, hi), 'code'])
@@ -131,13 +130,19 @@ def day_counts(day: str, calendar=(), traded=None) -> list[dict] | None:
         if evidence is not None:
             halted = len(codes - evidence)
             codes &= evidence
-        out.append(dict(tier=label, n=len(codes), halted=halted, sealed=len(codes & sealed),
-                        touched=len(codes & (sealed | broke)) if broke is not None else None))
+        touched = None
+        if broke is not None and hit is not None:
+            in_pools = codes & (sealed | broke)
+            # 两池没收的，每只都要有可核的最高价才给确切数；缺一只就写「—」，也不进近 5 日
+            if codes - in_pools <= hit[1]:
+                touched = len(in_pools | (codes & hit[0]))
+        out.append(dict(tier=label, n=len(codes), halted=halted, sealed=len(codes & sealed), touched=touched))
     return out
 
 
-def _hit_limit(day: str) -> set | None:
-    """收盘快照里最高价等于涨停价（按昨收算到分）的非 ST 主板股。没有快照就是不知道（None），不当成没有。"""
+def _hit_limit(day: str) -> tuple[set, set] | None:
+    """收盘快照里 (最高价等于涨停价的, 有有效最高价和昨收、能核的) 非 ST 主板股。
+    没有快照就是不知道（None）；快照里没有的那只也核不了，不当成没碰到。"""
     m = _csv(paths.day_dir(day) / 'market.csv')
     if m is None or not {'high', 'preclose', 'name'} <= set(m):
         return None
@@ -145,7 +150,7 @@ def _hit_limit(day: str) -> set | None:
     ok = (pre.between(0, float('inf'), inclusive='neither') & high.between(0, float('inf'), inclusive='neither')
           & m['name'].fillna('').map(board.tradable_name).astype(bool))
     limit = pre.where(ok).map(lambda p: board.limit_up(p) if pd.notna(p) else float('nan'))
-    return set(m.loc[ok & (high - limit).abs().lt(.005), 'code'])
+    return set(m.loc[ok & (high - limit).abs().lt(.005), 'code']), set(m.loc[ok, 'code'])
 
 
 def _open_limit(day: str) -> dict | None:

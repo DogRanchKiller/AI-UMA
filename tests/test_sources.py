@@ -120,6 +120,21 @@ def test_qq_auction_window_drops_virtual_and_continuous_quotes(qq):
     assert len(sources.snapshot_qq(codes)) == 4        # 不是竞价就不按时刻筛
 
 
+def test_qq_auction_keeps_earlier_batches_when_last_batch_fails(qq):
+    replies, batches, _ = qq
+    codes, quotes = [f'sh600{i:03}' for i in range(61)], []
+    for code in codes[:60]:
+        fields = ['1'] * 51
+        fields[1:3] = ['甲', code[2:]]
+        fields[30] = '20261210092510'
+        quotes.append(f'v_{code}="{"~".join(fields)}";')
+    replies.extend([(200, ''.join(quotes))] + [(503, 'unavailable')] * 3)
+    assert len(sources.snapshot_qq(codes, ('092500', '093000'))) == 60
+    replies.extend([(200, ''.join(quotes))] + [(503, 'unavailable')] * 3)
+    with pytest.raises(HTTPError):                     # 盘后不放宽：一批失败就整体失败
+        sources.snapshot_qq(codes)
+
+
 def test_qq_accepts_none_match(qq):
     replies, batches, waits = qq
     replies.append((200, 'v_pv_none_match="1";'))

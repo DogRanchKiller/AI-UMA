@@ -185,9 +185,11 @@ def snapshot_qq(codes: list[str], window: tuple[str, str] | None = None) -> pd.D
                 rows += _qq(part, window)
                 break
             except Exception:
-                if attempt == 2:
+                if attempt < 2:
+                    time.sleep(1)
+                elif not (window and rows):
                     raise
-                time.sleep(1)
+                # 竞价只对照昨晚名单：已经取到的批次留着，没取到的这批算没有报价（名单覆盖里会写出来）
     if not rows:
         return pd.DataFrame(columns=['code', 'name', *NUMERIC, 'industry', 'trade_date'])
     df = pd.DataFrame(rows)

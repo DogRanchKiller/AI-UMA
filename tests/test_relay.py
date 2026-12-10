@@ -170,6 +170,11 @@ def test_evening_facts_reseal_open_at_limit_and_yesterday_sealed_vs_broken(days)
     md = report.relay_section(rel)
     assert '今天炸开过的 2 只，收盘又封住 1 只（50%）' in md and '今天开盘就在涨停价的 2 只，收盘封住 1 只' in md
     assert '昨天炸开没封住的 2 只今天平均 -1.00%，1 只收涨' in md
+    # 收盘快照里少了乙（日线证明它有成交）：乙到底碰没碰到涨停价核不了，首板「摸到」写「—」（Onyx 12-10）
+    market = pd.read_csv(paths.day_dir(E) / 'market.csv', dtype={'code': str})
+    market[market.code != 'sh600002'].to_csv(paths.day_dir(E) / 'market.csv', index=False)
+    first = relay.day_counts(E, CAL, traded={E: {'sh600001', 'sh600002'}})[0]
+    assert first['n'] == 2 and first['sealed'] == 1 and first['touched'] is None
 
 
 def test_insert_puts_section_after_fate_and_only_into_one_slot():

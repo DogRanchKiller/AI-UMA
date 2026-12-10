@@ -32,14 +32,15 @@ def load(path=None) -> pd.DataFrame:
     path = path or paths.BARS
     if not os.path.exists(path):
         return pd.DataFrame(columns=COLS)
-    return pd.read_csv(path, dtype={'date': str, 'code': str})
+    return pd.read_csv(path, dtype={'date': str, 'code': str}, float_precision='round_trip')
 
 
 def save(df: pd.DataFrame, path=None) -> None:
     path = paths.BARS if path is None else path
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + '.tmp')
-    df[COLS].sort_values(['code', 'date']).to_csv(tmp, index=False, compression='gzip', float_format='%.8g')
+    # 17 位有效数字配合 round_trip，保住除权因子，避免精确触线的止损在读盘后翻转。
+    df[COLS].sort_values(['code', 'date']).to_csv(tmp, index=False, compression='gzip', float_format='%.17g')
     os.replace(tmp, path)
 
 

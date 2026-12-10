@@ -268,9 +268,15 @@ def test_frozen_impl_fingerprint_changed(tmp_path, monkeypatch):
     assert impl.read_bytes() == original
     assert '冻结后这些计算改过：patterns.COST' in page.read_text(encoding='utf8')
     assert '经用户同意' not in page.read_text(encoding='utf8')          # 没登记过的改动不写原因
-    monkeypatch.setitem(frozen.APPROVED_CHANGES, 'patterns.COST', '测试登记')
+    # 登记要和当前源码指纹对得上才写原因；同意以后又改过的不算（Onyx 12-10）
+    real = frozen._fingerprint
+    monkeypatch.setattr(frozen, '_fingerprint', lambda: dict(real(), code=dict(real()['code'], **{'rules.sell': 'x'})))
+    monkeypatch.setitem(frozen.APPROVED_CHANGES, 'rules.sell', ('y', '测试登记'))
     frozen.update(days[1], f, {}, '一般', None, cfg)
-    assert '其中经用户同意的改动：patterns.COST：测试登记' in page.read_text(encoding='utf8')
+    assert 'rules.sell' in page.read_text(encoding='utf8') and '测试登记' not in page.read_text(encoding='utf8')
+    monkeypatch.setitem(frozen.APPROVED_CHANGES, 'rules.sell', ('x', '测试登记'))
+    frozen.update(days[1], f, {}, '一般', None, cfg)
+    assert '其中经用户同意的改动：rules.sell：测试登记' in page.read_text(encoding='utf8')
 
 
 def test_passed_only_shown_in_daily_and_auction():
@@ -309,3 +315,9 @@ def test_private_backup_allowlist_gate_and_pending(tmp_path, monkeypatch):
     assert not list(repo.rglob('password.csv')) and not (repo/'site_key.json').exists()
     assert any(c[0]=='commit' for c in calls) and any(c[0]=='push' for c in calls)
     calls.clear();backup.sync(print);assert any(c[0]=='push' for c in calls) and not any(c[0]=='commit' for c in calls)
+
+
+def test_approved_changes_match_current_source():
+    # 登记的指纹就是现在的源码：改了登记过的函数却没更新登记，这里会提醒
+    code = frozen._fingerprint()['code']
+    assert {k: code[k] for k in frozen.APPROVED_CHANGES} == {k: v[0] for k, v in frozen.APPROVED_CHANGES.items()}

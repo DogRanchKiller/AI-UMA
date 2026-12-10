@@ -389,6 +389,9 @@ def test_relay_goes_into_latest_only_and_survives_auction(env, monkeypatch):
     page = (paths.REPORTS / '最新.html').read_text(encoding='utf-8')
     assert latest.index('今早竞价') < latest.index('## 接力') and 'id="relay"' in page and 'id="auction"' in page
     assert published[-1]['复盘'] == page       # 打包核对认得「日期版 + 接力段 + 竞价段」
+    # 只丢了 extra.md：已发布的网页没变，单独补推照样认得同一批（Onyx 12-10）
+    (paths.day_dir(TODAY) / 'extra.md').unlink()
+    assert daily.refresh_live() and published[-1]['复盘'] == page
     # 补充段缓存丢了一份：最新版是「日期版 + 竞价段」时仍认得同一批，不会一直拒绝打包
     (paths.day_dir(TODAY) / 'extra.html').unlink()
     daily.auction(clock=lambda: _at(nxt, 9, 27))

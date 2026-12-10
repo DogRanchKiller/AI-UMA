@@ -55,9 +55,14 @@ def run(f: pd.DataFrame, log=print, seed: int = 0) -> pd.DataFrame:
         parts.append(res)
     t = pd.concat(parts, ignore_index=True)
     # 止损那天收盘封在跌停价：按止损价卖出是理想成交，那天实际可能卖不掉（模拟账户 A1 按待卖处理）
+    # 开盘就已经在止损线下面的，是按开盘价卖（A1 也是开盘止损），不算这一类
     stopped = t['exit'].eq('止损') & t['hold'].notna()
     exit_row = (t['row'] + 1 + t['hold'].fillna(0)).astype(int).clip(upper=len(f) - 1)
-    t['stop_dt'] = stopped & f['dt'].to_numpy()[exit_row] & (f['code'].to_numpy()[exit_row] == f['code'].to_numpy()[t['row']])
+    buy_row = (t['row'] + 1).clip(upper=len(f) - 1)
+    o = f['o'].to_numpy()
+    same = f['code'].to_numpy()[exit_row] == f['code'].to_numpy()[t['row']]
+    t['stop_open'] = stopped & same & (o[exit_row] <= o[buy_row] * (1 + patterns.STOP) * (1 + 1e-9))
+    t['stop_dt'] = stopped & same & ~t['stop_open'] & f['dt'].to_numpy()[exit_row]
     t['date'] = f['date'].to_numpy()[t['row']]
     t['code'] = f['code'].to_numpy()[t['row']]
     t['year'] = t['date'].str[:4]
@@ -101,12 +106,15 @@ def render(t: pd.DataFrame, generated: datetime) -> str:
                  f"| {_pctv(r['stop'], False)} |")
     if 'stop_dt' in t:
         stops = t[t['exit'].eq('止损')]
-        parts = [f"{TITLES[k]} {int(g['stop_dt'].sum())}/{len(g)}" for k in KEYS
+        has_open = 'stop_open' in t
+        parts = [f"{TITLES[k]} {int(g['stop_dt'].sum())}/{len(g)}"
+                 + (f"（另有开盘就在线下的 {int(g['stop_open'].sum())} 笔）" if has_open else '') for k in KEYS
                  if len(g := stops[stops['list'].eq(k)]) and g['stop_dt'].any()]
         if parts:
-            L += ['', '止损里有一部分是盘中跌到 -7% 以后、收盘又封在跌停价（止损笔里占几笔）：' + '、'.join(parts) + '。'
-                  '这里按止损价算卖出，但那天封死在跌停时实际可能卖不掉、要等到以后开盘才卖，所以这部分结果偏乐观；'
-                  '日线看不出盘中先后和排队，不知道真实能不能卖。模拟账户 A1 对这种情况按「待卖」处理。']
+            L += ['', '止损笔里，开盘还在止损线上面、盘中跌到 -7% 以后收盘又封在跌停价的有几笔：' + '、'.join(parts) + '。'
+                  '这类按止损价算卖出，但那天封死在跌停时实际可能卖不掉、要等到以后开盘才卖，所以这部分结果偏乐观；'
+                  '日线看不出盘中先后和排队，不知道真实能不能卖。模拟账户 A1 对盘中触发、收盘封跌停的按「待卖」处理。'
+                  '开盘就已经在止损线下面的，这里和 A1 一样按开盘价卖，不在这一类里。']
     L += ['', '「对照」从符合条件的主板个股交易日中随机抽取 3%，按相同规则买卖。两组收益各按成交笔数平均，信号日期和每天的笔数不同；均值差不能归因于买点。',
           '', '## 2. 分年份（按规则卖的平均收益 / 赚钱比例）', '']
     ys = sorted(years['year'].unique())
