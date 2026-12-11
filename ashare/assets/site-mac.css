@@ -32,7 +32,7 @@ box-shadow:inset 0 .5px 0 rgba(255,255,255,.1),0 .5px 1px rgba(0,0,0,.35)}
 .tabs{border-radius:7px;background:rgba(255,255,255,.08)}
 .tabs button{padding:4px 12px;border-radius:5px;font-size:13px}
 .tabs button[aria-selected=true]{background:#636366;box-shadow:0 .5px 1.5px rgba(0,0,0,.45)}
-.filters select,.filters input,.lock-note textarea{border-radius:6px;padding:4px 10px;font-size:13px;background:rgba(255,255,255,.06);box-shadow:inset 0 0 0 .5px rgba(255,255,255,.18)}
+.filters select,.filters input,.lock-note textarea,.adv-add input,.adv-pos input,.adv-pos select{border-radius:6px;padding:4px 10px;font-size:13px;background:rgba(255,255,255,.06);box-shadow:inset 0 0 0 .5px rgba(255,255,255,.18)}
 .seg{border-radius:7px;background:rgba(255,255,255,.08)}
 .seg span{padding:3px 12px;border-radius:5px;font-size:13px}
 .seg input:checked+span{background:#636366;box-shadow:0 .5px 1.5px rgba(0,0,0,.45)}
@@ -75,7 +75,7 @@ html{scrollbar-color:rgba(0,0,0,.28) transparent}
 .more:hover,.chip:hover{background:#f6f6f6}
 .tabs,.seg{background:rgba(0,0,0,.06)}
 .seg input:checked+span{background:#fff;box-shadow:0 .5px 1.5px rgba(0,0,0,.18),0 0 0 .5px rgba(0,0,0,.06)}
-.filters select,.filters input,.lock-note textarea{background:#fff;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.22)}
+.filters select,.filters input,.lock-note textarea,.adv-add input,.adv-pos input,.adv-pos select{background:#fff;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.22)}
 .pplot .ya{background:rgba(255,255,255,.88)}}
 @media (min-width:800px) and (hover:hover) and (pointer:fine) and (prefers-color-scheme:light){
 .site{background:#e9e9ed;border-right-color:rgba(0,0,0,.1);box-shadow:none}

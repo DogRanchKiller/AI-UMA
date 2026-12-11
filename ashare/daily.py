@@ -16,8 +16,8 @@ from datetime import date, datetime, time, timedelta
 
 import pandas as pd
 
-from . import (bars, board, frozen, live, online, paths, patterns, recap, regime, relay, report, rules, run_status, sources,
-               themes, track, trend, user_picks, web)
+from . import (advice, bars, board, frozen, live, online, paths, patterns, recap, regime, relay, report, rules, run_status,
+               sources, themes, track, trend, user_picks, web)
 from .run_status import status
 from .net import repair_deadline
 
@@ -581,6 +581,7 @@ def publish(day: date, r: dict, f: pd.DataFrame, b=None) -> str:
     marker = paths.day_dir(day)/'published.txt'
     _write_text('待发布',marker)
     calendar = sorted(set(f['date']))
+    feat = f   # 「分析所选」用收盘那张特征表；下面 f 会换成跟踪名单用的
     recent = f[f['date'].isin(calendar[-relay.WINDOW - 2:]) & f['volume'].gt(0)]
     traded = recent.groupby('date')['code'].agg(set).to_dict()    # 接力段的成交证据：日线里量 > 0 的
     picks = track.load_picks()
@@ -601,10 +602,13 @@ def publish(day: date, r: dict, f: pd.DataFrame, b=None) -> str:
     text = report.daily(*args, **kw)
     codes = {code for frame in r['lists'].values() for code in frame['code']}
     codes.update(r['fate']['code'])
-    cards = trend.cards(b if b is not None else bars.load(), codes, day) if codes else {}
+    if b is None:
+        b = bars.load()
+    cards = trend.cards(b, codes, day) if codes else {}
     zt = _read_csv(paths.day_dir(day) / 'zt.csv')
     seals = dict(zip(zt['code'], zt['last_seal'])) if zt is not None and 'last_seal' in zt else {}
-    page = web.page(*args, **kw, cards=cards, seals=seals)
+    page = web.page(*args, **kw, cards=cards, seals=seals,
+                    advice=_advice(day, r['lists'], feat, picks, calendar, b, cards))
     _write_text(text, paths.REPORTS / f'{day}.md')
     _write_text(page, paths.REPORTS / f'{day}.html')
     write_doc_pages(args[-1])
@@ -616,6 +620,19 @@ def publish(day: date, r: dict, f: pd.DataFrame, b=None) -> str:
     if latest:
         _request_refresh()
     return text
+
+
+def _advice(day, lists, f, picks, calendar, b, cards):
+    """复盘页「分析所选」的数（advice.py）；出错只记日志，复盘照发，只是没有这个面板。"""
+    try:
+        d = paths.day_dir(day)
+        snap = _read_csv(d / 'market.csv')
+        flow = {'东财': '东财', sources.SINA_SOURCE: '新浪'}.get(_flow_sources(d, snap)['close_source'], '')
+        net = snap.set_index('code')['net_main'] if flow and snap is not None and 'net_main' in snap else None
+        return advice.build(day, f, lists, picks, calendar, b, cards, net, flow)
+    except Exception as exc:
+        log(f'「分析所选」的数没算出来（{type(exc).__name__}：{exc}），复盘照发')
+        return None
 
 
 def write_doc_pages(generated=None) -> None:

@@ -105,7 +105,7 @@ def test_bad_ths_falls_back_to_bars_and_publishes(env, monkeypatch):
     assert summary['zt'] == 1 and summary['zb'] is None and summary['dt'] is None
     assert '日线推算' in summary['source']
     daily.publish(TODAY, result, f)
-    assert (paths.REPORTS / '最新.html').is_file()
+    assert 'id="advice"' in (paths.REPORTS / '最新.html').read_text(encoding='utf-8')
 
 
 @pytest.mark.parametrize('problem', ['status', 'date', 'short', 'duplicate', 'changed_total', 'wrong_page'])

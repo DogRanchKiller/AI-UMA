@@ -426,7 +426,7 @@ def _merged(lists: dict) -> pd.DataFrame:
     return m.drop_duplicates('code').assign(lists=lambda d: d['code'].map(tags)).reset_index(drop=True)
 
 
-def _lists(lists: dict) -> str:
+def _lists(lists: dict, advice: bool = False) -> str:
     merged = _merged(lists)
     boxes = [('all', '全部', ALL_COLS, merged)] + [(key, TAGS[key], LIST_COLS[key], lists[key]) for key in TAGS]
     tabs = ''.join(f'<button type="button" role="tab" id="t-{key}" tabindex="{0 if key == "all" else -1}" data-tab="{key}" aria-controls="l-{key}" '
@@ -447,7 +447,8 @@ def _lists(lists: dict) -> str:
              '<div class="picked" id="lt-picked" hidden><span id="lt-picked-n"></span>'
              '<span id="lt-picked-st" class="picked-st" aria-live="polite"></span>'
              '<button type="button" class="more" data-f="copy-picked">复制所选</button>'
-             '<button type="button" class="more" data-f="clear-picked">清空</button>'
+             + ('<button type="button" class="more" data-f="advice" aria-haspopup="dialog">分析所选</button>' if advice else '')
+             + '<button type="button" class="more" data-f="clear-picked">清空</button>'
              '<button type="button" class="more pri" data-f="lock" aria-haspopup="dialog" hidden>锁定今晚所选</button></div>'
              '<p class="cnt" id="lt-cnt" aria-live="polite"></p><p class="cnt" id="lt-copy" aria-live="polite"></p></div>')
     out = [tools]
@@ -817,10 +818,33 @@ def _lock(s: dict) -> str:
             '<button type="button" class="more pri" data-lock-go>锁定并下载</button></div></div></dialog>\n')
 
 
+ADVICE_FLOW = {'东财': '资金是东财口径', '新浪': '资金是新浪口径（和东财不同）'}
+
+
+def _advice_box(advice: dict, history: pd.DataFrame | None) -> str:
+    """「分析所选」的面板：每只票怎么判由 ADVICE_SCRIPT 按 #advice 的数现算，这里只放外框和底下的说明。"""
+    vs = None if history is None or history.empty else report.vs_random(history.set_index('list'))
+    if vs is None:
+        checkup = '体检还没算，说不了这几种买点以前赚不赚钱。'
+    elif vs[0]:
+        checkup = f"体检里次日开盘买、按规则卖，明显好过随便买一只的只有{'、'.join(vs[0])}。"
+    else:
+        checkup = '体检里四种买点次日开盘买、按规则卖，都没有明显好过随便买一只。'
+    flow = ADVICE_FLOW.get(advice.get('flow'), '这天没有资金数据，没核对主力净流出')
+    note = f"数据截至 {advice['day'][5:]} 收盘，{flow}。按你说过的买卖规则逐条核对，不是收益判断：{checkup}"
+    return ('<dialog id="adv" class="card adv" aria-labelledby="adv-title"><div class="card-in">'
+            '<div class="card-top"><div><h2 id="adv-title">分析所选</h2><p id="adv-sub" class="muted"></p></div>'
+            '<button type="button" class="x" data-close aria-label="关闭">×</button></div>'
+            '<form id="adv-add" class="adv-add"><label for="adv-code">加一只已持有的</label>'
+            '<input id="adv-code" type="text" maxlength="8" autocomplete="off" placeholder="代码或名称，如 600396">'
+            '<button type="submit" class="more">加上</button><p id="adv-add-st" class="cnt" aria-live="polite"></p></form>'
+            f'<div id="adv-list" class="adv-list"></div><p class="note">{_e(note)}</p></div></dialog>\n')
+
+
 def page(s: dict, trend: list[dict], lists: dict, track_summary, generated: datetime,
          history: pd.DataFrame | None = None, fate: pd.DataFrame | None = None,
          ind5: dict | None = None, cards: dict | None = None, theme5: dict | None = None,
-         seals: dict | None = None) -> str:
+         seals: dict | None = None, advice: dict | None = None) -> str:
     title = f"{report._day(s['day'])} 主板复盘"
     flow_note = f'<p class="note">{report.SINA_NOTE}</p>' if s.get('flow_source') == '新浪' else ''
     ladder = lists['ladder']
@@ -832,7 +856,7 @@ def page(s: dict, trend: list[dict], lists: dict, track_summary, generated: date
             f'<p class="warn">注意：{_e(s["source"])}。</p>' if s.get('source') else '',
             _hero(s, ladder, trend, lists),
             # 用户盘后要做的决定是「明天看哪几只」，名单紧跟情绪（MD 的顺序另有一套，内容一样）
-            _section('lists', '明天可以看的', flow_note + _lists(lists), '名单只是把几千只缩到几十只，不是买入理由；点一行看走势'),
+            _section('lists', '明天可以看的', flow_note + _lists(lists, bool(advice)), '名单只是把几千只缩到几十只，不是买入理由；点一行看走势'),
             _section('ladder', '连板梯队', _ladder(ladder), tiers),
             _section('fate', '昨天涨停的今天去哪了', _fate(s, fate), y_note),
             relay.SLOT,   # 晚间补充段只进最新版，日期版留空位（见 relay.py）
@@ -847,8 +871,11 @@ def page(s: dict, trend: list[dict], lists: dict, track_summary, generated: date
     data = (f'<script type="application/json" id="cards">{_json(_card_data(lists, fate, cards, seals))}</script>\n'
             '<script type="application/json" id="universe">'
             f'{_json(dict(day=s["day"], id=user_picks.universe_id(uni), lists=uni))}</script>\n')
+    if advice:
+        data += _advice_box(advice, history) + f'<script type="application/json" id="advice">{_json(advice)}</script>\n'
     return _doc(title, nav('复盘', toc=RECAP_TOC) + '<main class="wrap">\n' + '\n'.join(b for b in body if b)
-                + '\n</main>\n' + CARD + _lock(s) + data + (viz.tag() if trend else ''), SCRIPT + CARD_SCRIPT)
+                + '\n</main>\n' + CARD + _lock(s) + data + (viz.tag() if trend else ''),
+                SCRIPT + CARD_SCRIPT + (ADVICE_SCRIPT if advice else ''))
 
 
 CARD = """<dialog id="card" class="card" aria-labelledby="card-name"><div class="card-in">
@@ -868,6 +895,9 @@ assert SCRIPT.count('__SHOW__') == 1
 SCRIPT = SCRIPT.replace('__SHOW__', str(report.SHOW))
 
 CARD_SCRIPT = assets.text('card.js')
+
+# 「分析所选」：要接在 CARD_SCRIPT 后面，用到它的 CARDS、show、esc 和 recap.js 的 PICKED
+ADVICE_SCRIPT = assets.text('advice.js')
 
 CSS = assets.text('site.css')
 

@@ -461,6 +461,16 @@ HISTORY_TITLES = {'top': '最高板', 'ladder': '连板', 'first': '首板', 'pu
                   'all': '随便买一只'}
 
 
+def vs_random(h: pd.DataFrame) -> tuple[list[str], list[str]] | None:
+    """h 以 list 为索引：按规则卖比「随便买一只」高 0.5 个百分点以上的名单、比它还差的名单；没有对照行时为 None。"""
+    if 'all' not in h.index:
+        return None
+    base = h.loc['all', 'rule']
+    names = {k: t for k, t in HISTORY_TITLES.items() if k in h.index and k != 'all'}
+    return ([t for k, t in names.items() if h.loc[k, 'rule'] >= base + 0.5],
+            [t for k, t in names.items() if h.loc[k, 'rule'] < base])
+
+
 def _history(h: pd.DataFrame | None) -> list[str]:
     """体检的长期结果，一行。"""
     if h is None or h.empty:
@@ -469,11 +479,8 @@ def _history(h: pd.DataFrame | None) -> list[str]:
     parts = [f"{t} {_pctv(h.loc[k, 'rule'])}（赚钱 {_pctv(h.loc[k, 'win'], False)}）"
              for k, t in HISTORY_TITLES.items() if k in h.index]
     line = '2019 年以来按同样规则：' + '，'.join(parts) + '。'
-    if 'all' in h.index:
-        base = h.loc['all', 'rule']
-        names = {k: t for k, t in HISTORY_TITLES.items() if k in h.index and k != 'all'}
-        better = [t for k, t in names.items() if h.loc[k, 'rule'] >= base + 0.5]
-        worse = [t for k, t in names.items() if h.loc[k, 'rule'] < base]
+    if (vs := vs_random(h)) is not None:
+        better, worse = vs
         line += (f"明显好过「随便买一只」的：{'、'.join(better)}。" if better else '没有一个名单明显好过「随便买一只」。')
         if worse:
             line += f"比随便买还差的：{'、'.join(worse)}。"

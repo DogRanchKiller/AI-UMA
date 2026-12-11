@@ -60,6 +60,8 @@ def test_page_scripts(tmp_path):
     pages = {'本地盘中': live.page({'day': summary['day'], 'lists': []}, online=False),
              '线上盘中': live.page(online=True),
              '复盘': web.page(summary, [summary], r['lists'], None, now),
+             '复盘带分析所选': web.page(summary, [summary], r['lists'], None, now,
+                                  advice={'day': summary['day'], 'flow': '', 'stocks': {}}),
              '历史': web.history_page([], {}, now),
              '规则': web.doc_page('规则', '# 规则\n\n示例', now), '嵌入页': web.EMBED}
     for name, html in pages.items():

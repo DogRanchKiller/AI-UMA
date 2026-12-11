@@ -292,3 +292,6 @@ def test_old_date_recalculates_exits_and_includes_fate_only_cards(store, monkeyp
     page = (paths.REPORTS / f'{cutoff}.html').read_text(encoding='utf-8')
     cards = json.loads(re.search(r'id="cards">(.*?)</script>', page, re.S)[1])
     assert cards['sz000001']['k']['c'][-1] == 9.0 and cards['sz000001']['k']['d'][-1] == cutoff[5:]
+    adv = json.loads(re.search(r'id="advice">(.*?)</script>', page, re.S)[1])   # 「分析所选」也只用截止日以前的
+    assert adv['day'] == cutoff and adv['stocks']['sz000001']['p'] == [[days[34][5:], 'first']]
+    assert adv['stocks']['sz000001']['c'] == 9.0
