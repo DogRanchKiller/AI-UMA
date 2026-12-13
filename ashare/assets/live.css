@@ -154,11 +154,8 @@ box-shadow:inset 0 .5px 0 rgba(255,255,255,.1),0 .5px 1px rgba(0,0,0,.35)}
 .btn:hover{background:rgba(255,255,255,.17)}
 .status ul li.go a{border-radius:6px}
 .gate input{border:0;border-radius:6px;padding:5px 10px;font-size:14px;background:rgba(255,255,255,.06);box-shadow:inset 0 0 0 .5px rgba(255,255,255,.2)}
-.gate .btn{padding:5px 16px;color:#fff;background:var(--pick)}
-.gate .btn:hover{background:#0a6cf0}}
+.gate .btn,.gate .btn:hover{padding:5px 16px;color:var(--on-pri);background:var(--pri)}}
 @media (min-width:641px) and (hover:hover) and (pointer:fine) and (prefers-color-scheme:light){
 .btn{background:#fff;box-shadow:0 0 0 .5px rgba(0,0,0,.16),0 .5px 1.5px rgba(0,0,0,.1)}
 .btn:hover{background:#f6f6f6}
-.gate input{background:#fff;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.22)}
-.gate .btn{background:var(--pick)}
-.gate .btn:hover{background:#0a6cf0}}
+.gate input{background:#fff;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.22)}}
