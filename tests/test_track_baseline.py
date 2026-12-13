@@ -1,7 +1,7 @@
 import pandas as pd
 import pytest
 
-from ashare import paths, report, track, web
+from ashare import paths, regime, report, track, web
 
 
 @pytest.fixture
@@ -43,6 +43,25 @@ def test_daily_weights_and_same_day_uncertainty(market):
     # 名单首日 4.7%，次日两只均值 0.2%。两日配对差 0、−1/6 个百分点。
     assert (own.rule, own.paired, own.difference, own.margin) == (2.45, 2, -0.08, 0.17)
     assert '+2.53%' in '\n'.join(report._track(summary)) and '+2.53%' in web._track(summary, None)
+
+
+def test_bad_name_archive_skips_only_the_affected_comparison_day(market):
+    f, info, days = market
+    t = picks(f, [(days[0], 'sh600001'), (days[1], 'sh600001')])
+    path = paths.day_dir(days[0]) / 'market.csv'
+    for text in ('bad,column\n1,2', 'code,name\n"broken', f'code,name,trade_date\nsz000001,甲,{days[1]}',
+                 'code,name\nsz000001,甲\nsz000001,ST甲'):
+        path.write_text(text, encoding='utf-8')
+        summary = track.review_summary(t, f, info).set_index('list')
+        assert summary.loc['first', 'paired'] == 1 and summary.loc[track.BASELINE, 'days'] == 1
+        known = regime.known_names_ok(f)
+        assert not known[f.date == days[0]].any() and known[f.date == days[1]].all()
+
+
+def test_zero_flow_has_no_direction():
+    assert track.flow_label(0, 0) == '上午平下午平'
+    assert track.flow_label(0, -1) == '上午平下午出'
+    assert track.flow_label(1, None) == ''
 
 
 @pytest.mark.parametrize('pending_only', [False, True])

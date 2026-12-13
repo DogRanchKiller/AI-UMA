@@ -1,0 +1,4 @@
+#study .panel + .panel{margin-top:20px}
+#study :is(td,th):first-child{text-align:left}
+#study .fields:has(#study-method){max-width:280px}
+#study [role=status]:empty{display:none}

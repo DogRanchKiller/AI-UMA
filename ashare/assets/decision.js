@@ -1,0 +1,178 @@
+(() => {
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const data = JSON.parse($('desk-data').textContent);
+  const {day, stocks, dates, breadth: b} = data;
+  const codes = Object.keys(stocks);
+  const esc = v => String(v ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+  const num = v => v == null ? '—' : v.toFixed(2);
+  const signed = (v, unit = '%') => v == null ? '—' : `<span class="${v > 0 ? 'up' : v < 0 ? 'down' : ''}">${v > 0 ? '+' : ''}${num(v)}${unit}</span>`;
+  const valid = code => Object.hasOwn(stocks, code);
+  const methods = ['短线接力', '波段趋势', '均值回归', '事件驱动', '成长投资', '价值投资', '红利投资', '指数配置'];
+  const keyPrefix = 'ashare.decision.v1.';
+  function notice(text) {
+    $('desk-message').textContent = text;
+    $('desk-message').hidden = !text;
+  }
+  function load(key, fallback) {
+    try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
+    catch { notice('无法读取此浏览器中的部分记录，请检查本机存储。'); return fallback; }
+  }
+  const read = (key, fallback) => load(keyPrefix + key, fallback);
+  function save(key, value) {
+    try { localStorage.setItem(keyPrefix + key, JSON.stringify(value)); return true; }
+    catch { notice('浏览器未能保存这次修改，请先导出记录。'); return false; }
+  }
+  const holdings = load(ADV_KEY, {});
+  let watch = followCodes(load(FOLLOW_KEY, {}));
+  const tracked = () => [...new Set([...Object.keys(holdings), ...watch])].filter(valid);
+  const views = [...document.querySelectorAll('.desk-tabs a')];
+  const marketViews = ['study','allocation','journal','lab'];
+  document.getElementById('lab-period')?.addEventListener('change', e => {
+    for (const table of document.querySelectorAll('#lab [data-period]')) {
+      table.hidden = table.dataset.period !== e.target.value;
+    }
+  });
+  $('desk-switch').onchange = e => { location.hash = views.find(a => a.dataset.view === e.target.value).hash; };
+  const initial = tracked()[0] || data.candidates.find(c => valid(c) && data.feed.reports[c]) || codes[0];
+  const desk = window.desk = {...data, code:initial, methods, esc, read, save, go, holdings};
+  const metric = (title, value) => `<div><span>${title}</span><b>${value}</b></div>`;
+
+  function graph(q) {
+    const prices = q.series;
+    const latest = prices.at(-1);
+    if (!(latest > 0) || prices.filter(p => p > 0).length < 2) return '<p class="empty">可比日线不足</p>';
+    const scaled = prices.map(p => p == null ? null : p * q.close / latest);
+    const valid = scaled.filter(p => p != null);
+    const lo = Math.min(...valid), hi = Math.max(...valid);
+    const y = v => 94 - (v - lo) * 78 / (hi - lo || 1);
+    const x = i => 6 + i * 326 / (prices.length - 1);
+    const d = scaled.map((v, i) => v == null ? '' : `${scaled[i-1] == null ? 'M' : 'L'}${x(i).toFixed(1)},${y(v).toFixed(1)}`).join(' ');
+    const line = [...new Set([lo, hi])].map(v => `<path d="M6 ${y(v)}H332" class="grid"/><text x="388" y="${y(v)+4}" text-anchor="end">${num(v)}</text>`).join('');
+    return `<svg role="img" viewBox="0 0 392 126" aria-label="${prices.length} 个交易日收盘走势，最高 ${num(hi)}，最低 ${num(lo)}">
+      ${line}<path class="curve" d="${d}"/><circle cx="332" cy="${y(q.close)}" r="4"/>
+      <text x="6" y="118">${esc(dates[0].slice(5))}</text><text x="332" y="118" text-anchor="end">${esc(day.slice(5))}</text></svg>`;
+  }
+
+  function overview() {
+    const q = stocks[desk.code], f = data.flows[desk.code];
+    const flow = f?.net;
+    const relative = value => signed(value, ' 个百分点');
+    const flat = level => Math.abs(q.close / level - 1) <= 1e-8;
+    const title = q.new60 == null ? '不足 61 个连续交易日，收盘新高待核' :
+      q.new60 ? '收盘创 60 日新高' : `收盘${flat(q.high60) ? '持平' : '低于'}前 60 日最高收盘`;
+    const interpretation = q.cross == null ? '' : q.cross ? '越过前 20 日盘中高点' :
+      flat(q.high20) ? '持平前 20 日盘中高点' : '仍低于前 20 日盘中高点';
+    const width = (count, label) => `<div><span>${label}</span><meter min="0" max="${b.n}" value="${count}"></meter><b>${(100 * count / b.n).toFixed(1)}%</b></div>`;
+    const focus = [...new Set([...tracked(), ...data.top])].filter(valid);
+    $('overview').innerHTML = `${desk.simStock(desk.code)}<div class="desk-plot">
+      <div><h2>${title}${interpretation ? `，<span>${interpretation}</span>` : ''}</h2><p>前 60 日最高收盘 <b>${num(q.high60)}</b><br>前 20 日盘中最高 <b>${num(q.high20)}</b></p>
+      <a href="发现.html#stock/${desk.code}">查看日、周、月 K 线</a></div>
+      <figure>${graph(q)}<figcaption>前复权收盘 · 缺日断开</figcaption></figure></div>
+      <div class="metrics desk-returns">${[20,60,120,250].map(n => metric(`${n} 日涨跌`, signed(q['r'+n]))).join('')}</div>
+      <div class="desk-shortcuts actions"><button type="button" class="more pri" data-open="plans">记录研究理由</button>
+      <button type="button" class="more" data-open="risk">试算仓位</button><button type="button" class="more" data-open="company">查公告与估值</button></div>
+      <div id="plan-review"></div><div class="desk-pair">
+        <div><h3>个股与同行</h3><dl>${[
+          ['20 日相对其他同行', relative(q.peer20)], ['20 日相对主板', relative(q.market20)],
+          ['MA20 / MA60', `${num(q.ma20)} / ${num(q.ma60)}`], ['14 日平均真实波幅', q.atr == null ? '—' : num(q.atr) + ' 元'],
+          [esc(f?.source || '当日') + '主力净额', flow == null ? '未核' : Math.abs(flow) >= 1e8 ? signed(flow / 1e8, ' 亿') : signed(flow / 1e4, ' 万')]
+        ].map(([key, value]) => `<div><dt>${key}</dt><dd>${value}</dd></div>`).join('')}</dl>
+        <p class="note">${esc(f?.summary || '没有可对照的资金记录。')}</p></div>
+        <div><h3>主板宽度 <small>连续 61 日 · ${b.n ?? 0} 只</small></h3>
+        ${b.n ? `<div class="desk-bars">${width(b.above20, '站上 20 日线')}${width(b.above60, '站上 60 日线')}</div>
+        <p>站上 20 日线的 ${b.above20} 只中，${b.fall20} 只近 20 日仍下跌。</p>
+        <p class="note">前 60 日收盘新高 ${b.high60} 只，${b.out60 == null ? '四榜未核' : `其中 ${b.out60} 只不在四榜`}；新低 ${b.low60} 只。</p>` : '<p>连续样本不足。</p>'}
+        <a href="发现.html">查看全市场和行业</a></div></div>
+      ${focus.length ? `<details><summary>当前浏览器的持仓、关注及当日候选</summary><div class="actions">${focus.map(c =>
+        `<button class="more" data-stock="${c}">${esc(stocks[c].name)} · ${holdings[c] ? '持仓' : watch.includes(c) ? '关注' : '候选'}</button>`).join('')}</div></details>` : ''}
+      <details><summary>指标口径与数据覆盖</summary><p>收盘新高比较此前 60 天收盘；盘中前高比较此前 20 天最高价。两者均不含当天。相对涨跌用同期收益减对应组中位数。区间涨幅和均线位置是两件事。</p>
+      <p>走势卡的均线多头是 MA5 &gt; MA10 &gt; MA20；明日候选是收盘 &gt; MA5 &gt; MA10；因子研究还要求 MA10 &gt; MA20。历史版本和当前精度对照见<a href="明日.html">明日候选</a>。</p>
+      ${data.errors.map(s => `<p class="note">${esc(s)}</p>`).join('')}</details>`;
+  }
+
+  function stockHeader() {
+    const {code} = desk, q = stocks[code];
+    $('desk-stock').innerHTML = `<div><h2>${esc(q.name)} <small>${code.slice(2)} · ${esc(q.industry || '行业待核')}</small></h2>
+      <p>${esc(q.lists == null ? '名单未核' : q.lists || '四榜之外')}${holdings[code] ? ' · 已标持仓' : ''}</p></div>
+      <div class="desk-close"><b>${num(q.close)}</b> ${signed(q.pct)}</div>
+      <button class="more" id="desk-watch" aria-pressed="${watch.includes(code)}">${watch.includes(code) ? '取消关注' : '加入关注'}</button>`;
+    $('desk-watch').onclick = () => {
+      const result = toggleFollow(watch, code);
+      watch = result.codes;
+      if (!result.saved) notice('浏览器没能保存关注，本次修改只在当前页面有效。');
+      stockHeader();
+      overview();
+      document.dispatchEvent(new CustomEvent('desk:view', {detail:desk.view}));
+      $('desk-watch').focus();
+    };
+  }
+
+  function update() {
+    const [view, target] = location.hash.substring(1).split('/');
+    const selected = views.find(a => a.dataset.view === view) || views[0];
+    const prev = desk.code;
+    if (target && valid(target)) desk.code = target;
+    else if (target) notice('这只股票没有当日有效行情，当前显示的是下面标明的股票。');
+    const first = !desk.view;
+    desk.view = selected.dataset.view;
+    $('desk-switch').value = desk.view;
+    const summary = desk.view === 'overview' && !target;
+    $('daily-desk').hidden = !summary;
+    $('auto-research').hidden = desk.view !== 'plans';
+    const individual = !summary && !marketViews.includes(desk.view);
+    $('desk-stock').hidden = !individual;
+    for (const a of views) {
+      const active = a === selected;
+      $(a.dataset.view).hidden = !active || summary;
+      if (active) a.setAttribute('aria-current','page'); else a.removeAttribute('aria-current');
+      a.href = a.dataset.view === 'overview' ? '#overview' : `#${a.dataset.view}/${desk.code}`;
+    }
+    if (first || desk.code !== prev) {
+      stockHeader();
+      overview();
+      document.dispatchEvent(new CustomEvent('desk:stock', {detail:desk.code}));
+    }
+    document.dispatchEvent(new CustomEvent('desk:view', {detail:desk.view}));
+    if (!first) window.scrollTo({top:0,behavior:'instant'});
+  }
+  function go(view, code = desk.code) {
+    if (!valid(code)) { notice('当日快照中没有这只股票。'); return; }
+    const hash = `#${view}/${code}`;
+    if (hash === location.hash) update(); else location.hash = hash;
+  }
+  const query = $('desk-query'), results = $('desk-results');
+  function search() {
+    const term = query.value.trim().toLowerCase();
+    const hits = term ? codes.filter(c => c.includes(term) || stocks[c].name.toLowerCase().includes(term)) : tracked();
+    results.innerHTML = hits.length ? hits.slice(0, 9).map(c => `<button type="button" data-stock="${c}"><b>${esc(stocks[c].name)}</b> ${c.slice(2)}<span>${num(stocks[c].close)}</span></button>`).join('') : (term ? '<p>当日主板快照中未找到</p>' : '');
+    results.hidden = !results.innerHTML;
+    return hits;
+  }
+  function choose(code) {
+    results.hidden = true;
+    query.value = '';
+    go(marketViews.includes(desk.view) ? 'overview' : desk.view, code);
+  }
+  query.addEventListener('input', search);
+  query.addEventListener('focus', search);
+  $('desk-search').onsubmit = e => {
+    e.preventDefault();
+    const hits = search();
+    if (hits.length) choose(hits.find(c => stocks[c].name === query.value.trim()) || hits[0]);
+  };
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') results.hidden = true; });
+  document.addEventListener('click', e => {
+    if (!e.target.closest('.desk-find')) results.hidden = true;
+    const btn = e.target.closest('#desk-results [data-stock], #overview [data-stock]');
+    if (btn) choose(btn.dataset.stock);
+    const link = e.target.closest('#overview [data-open]');
+    if (link) go(link.dataset.open);
+  });
+  window.addEventListener('hashchange', update);
+  window.addEventListener('load', () => {
+    if (location.hash === '#plans') window.scrollTo({top:0,behavior:'instant'});
+  });
+  document.addEventListener('DOMContentLoaded', update);
+})();

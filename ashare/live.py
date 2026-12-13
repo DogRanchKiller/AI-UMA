@@ -1,12 +1,13 @@
 """盘中页 复盘/盘中.html：浏览器打开时自己取数，按固定规则判断盘面，不开服务、不加依赖。
 
 三样数据都由浏览器直接去取：交易时间东财的资金和池子每 2 分钟一次（5 个请求），腾讯的名单行情每分钟一次（1 个请求）；
-午休、收盘以后、休市和切到别的标签页时不取：
+午休、收盘以后、休市和切到别的标签页时不自动取；用户可点「现在刷新」手动取一次：
 - 主板主力资金：东财分时资金接口，2 个请求。主板 = 上证 + 深证 − 科创板 − 创业板：「上证指数 + 深证成指」的
   分时资金就是沪深两市全部，「科创综指 + 创业板综」是要减掉的两块。12-04 收盘这样算出 -425.0 亿，那天盘后快照
   逐只加总是 -425.1 亿（沪 -179.2、深 -245.9）；复盘里的 -420 亿去掉了 139 只 ST（它们合计 -5.2 亿）。
 - 涨停、炸板、跌停：东财涨停池（push2ex）的三个池子，各 1 个请求，不翻页。
-- 名单股：腾讯行情，1 个请求取全部（11-27 的 318 只一次取到）。腾讯没有个股主力资金。
+- 名单股：腾讯行情，1 个请求取全部（11-27 的 318 只一次取到）。买一、卖一和前一次同股报价来自这批快照，
+  只在页面内存里对比；腾讯没有个股主力资金。
 9:25:05 集合竞价出结果后，名单股的行情先取一次（只有腾讯这 1 个请求，东财的 5 个照旧 9:30:05 开始）。
 两市成交额和上一交易日同一分钟比：报价到 9:30 以后取一次腾讯指数的五日分时（上证、深成各 1 个请求），
 每个交易日取到一次就不再取、只放内存；失败隔 5 分钟再试，一天最多 3 次。所以打开页面的那一分钟是 8 个请求。
@@ -38,10 +39,10 @@ SHELL_SLOT = '@@shell@@'   # 线上页版本号的占位，page() 里换成摘�
 
 NOTES = [
     '数据：主力资金来自东方财富的分时资金接口，涨停、炸板、跌停来自东财的涨停池，名单股的价格和买卖盘来自腾讯行情。'
-    '打开页面时取一次，之后在交易时间资金和涨停池每 2 分钟取一次（东财 5 个请求），名单股行情每分钟取一次（腾讯 1 个请求）；'
-    '午休、收盘以后、休市和切到别的标签页时不取。东财对请求太多的设备会暂时拦住，所以东财的两样取得慢一些。'
+    '交易时间资金和涨停池每 2 分钟取一次（东财 5 个请求），名单股行情每分钟取一次（腾讯 1 个请求）。'
+    '午休、收盘以后、周末和切到别的标签页时不自动取；工作日 9:35 以后仍只给旧交易日数据的来源，暂停到下个工作日。'
     '哪一样取不到，最上面会写原因，并把那一样逐步放慢重试：东财最慢 30 分钟一次，腾讯最慢 10 分钟一次。'
-    '「现在刷新」按一次以后 2 分钟内不能再按。',
+    '非交易时间也可以按「现在刷新」手动取一次，按过以后 2 分钟内不能再按。',
     '9:25 集合竞价出结果以后，名单股的行情先取一次（只有腾讯 1 个请求，东财照旧 9:30 开始）；'
     '9:25–9:30 名单表里的涨跌是竞价涨幅，另有一列竞价成交占昨日成交。',
     '「现在的盘面」上面一行是上证、深成、创业板指和两市成交额，和名单股在同一个腾讯请求里取，不多发请求。'
@@ -62,8 +63,11 @@ NOTES = [
     f'{recap.MOOD_WEAK[1]:.0%} 以上算偏弱；其余算一般。炸板率 = 炸板 ÷（涨停 + 炸板）。'
     '「昨天涨停的」就是名单里的连板和首板，名单不是上一个交易日选的、或者腾讯给到今天行情的不到九成时不算。'
     '平均涨跌按 0.01%、炸板率按 0.1% 舍入后再比，和复盘一样。',
-    '名单股：现价在涨停价、卖盘是空的算封住；今天碰过涨停价、现在没封住算炸开；封单 = 买一的量 × 买一价。'
+    '名单股：现价在涨停价、卖盘是空的算封住；今天碰过涨停价、现在没封住算炸开；封单金额 = 涨停价上的买一手数 × 100 × 买一价。'
     '量比 = 今天每分钟的成交量 ÷ 过去 5 天每分钟的平均量。',
+    '盘口快照：腾讯报价时间和页面取到时间都是北京时间。只列买一、卖一，价差是卖一价减买一价。'
+    '同一只股票、同一连续交易时段，连续两次取到的报价时间递增，报价间隔、取数间隔和报价延迟都在 90 秒以内才比。'
+    '同价才比挂单手数，区间成交是两次累计成交之差；快照看不出挂单变化的原因。',
     f'「变化」只和这次打开页面以来记下的数比（大约 {BACK} 分钟前的那一次；页面开着不到 {BACK} 分钟，'
     '就和刚打开时比），只在内存里，关掉页面就没了。',
     '点评是 agent 在午休和收盘后各看一次写的，只描述盘面，不是买卖建议。',
@@ -78,11 +82,22 @@ ONLINE_NOTES = [
     '重新载入以后，这一页内存里记下的涨停走势和「变化」对比从头记。',
 ]
 
-HEADER = ('<header class="top"><div><h1>盘中</h1><p>沪深主板的资金、涨停炸板和昨天的名单，交易时间每 1–2 分钟更新'
-          ' · 只描述盘面，不是买卖信号</p></div><p class="meta">{meta}</p></header>\n')
+WATCH = """<section id="watch" aria-labelledby="watch-title">
+<h2 id="watch-title">盘中变化<small id="watch-note"></small></h2>
+<div class="panel watch-panel">
+<p id="watch-state" role="status"></p>
+<ul id="watch-events"></ul>
+<button type="button" class="btn" id="watch-more" aria-controls="watch-events" hidden></button>
+<div class="watch-tools"><details id="watch-list"><summary id="watch-count"></summary><div id="watch-stocks"></div>
+<button type="button" class="btn" id="watch-clear" hidden>清空后台自选</button></details>
+<button type="button" class="btn" id="watch-send" aria-describedby="watch-receipt">交给本机后台</button></div>
+<p id="watch-receipt" role="status"></p></div></section>
+"""
 
-GATE = """<form id="gate" class="panel gate" hidden><h2>输入密码</h2>
-<p class="muted">名单和点评是加密的，输对密码才看得到。这台设备记住以后就不用再输。</p>
+HEADER = ('<header class="top"><div><h1>盘中</h1></div><p class="meta">{meta}</p></header>\n')
+
+GATE = """<form id="gate" class="panel gate" hidden><h2>沪深主板</h2>
+<p class="muted">输入密码查看盘中行情和复盘。解锁后这台设备会记住。</p>
 <label for="pw" class="sr">密码</label><div class="gate-row"><input id="pw" type="password" autocomplete="current-password" required>
 <button type="submit" id="pw-go" class="btn">打开</button></div><p id="gate-msg" class="gate-msg" role="alert"></p></form>
 """
@@ -90,9 +105,9 @@ GATE = """<form id="gate" class="panel gate" hidden><h2>输入密码</h2>
 BODY = """<div id="status" class="status idle"><span class="dot" aria-hidden="true"></span><span id="status-text">正在取数…</span>
 <span id="status-at" class="at"></span><button type="button" id="refresh" class="btn">现在刷新</button><ul id="status-errs" hidden></ul></div>
 <noscript><p class="warn">这个页面要在浏览器里开着 JavaScript 才能取数。</p></noscript>
-<section id="now"><h2>现在的盘面<small>按固定规则每分钟重算 · 只描述，不是买卖信号</small></h2>
+<section id="now"><h2><span id="now-title">现在的盘面</span><small>只描述盘面，不是买卖信号</small></h2>
 <div id="idx" class="panel idx" hidden></div><dl id="judge" class="panel judge"></dl></section>
-<section id="comments" hidden><h2>点评<small>agent 午休和收盘后各看一次 · 只描述盘面，不是买卖建议</small></h2>
+<section id="comments" hidden><h2>盘面点评</h2>
 <div id="comments-body" class="panel pad comments"></div></section>
 <section id="flow"><h2>主板主力资金<small id="flow-note"></small></h2><div class="panel box">
 <div id="kpis" class="lv-kpis"></div>
@@ -101,6 +116,9 @@ BODY = """<div id="status" class="status idle"><span class="dot" aria-hidden="tr
 <section id="pools"><h2>涨停和炸板<small id="pool-note"></small></h2><div class="panel box">
 <div id="pool-kpis" class="lv-kpis"></div><div id="pool-trend" class="pool-trend" hidden></div><div id="pool-lines" class="pool-lines"></div></div></section>
 <section id="list"><h2>名单股<small id="list-note"></small></h2><div id="list-body"></div></section>
+<dialog class="card book" id="book" aria-labelledby="book-title"><div class="card-in">
+<div class="card-top"><h2 id="book-title"></h2><button type="button" class="x" id="book-close" aria-label="关闭盘口快照" title="关闭">×</button></div>
+<div id="book-body"></div></div></dialog>
 {links}
 """
 
@@ -122,15 +140,19 @@ def page(data: dict | None = None, online: bool = False) -> str:
     embed = '' if online else ('<script type="application/json" id="page-data">'
                                + json.dumps(data, ensure_ascii=False).replace('<', '\\u003c') + '</script>\n')
     cfg = {**CFG, 'online': online, **({'shell': SHELL_SLOT} if online else {})}
+    toc = TOC if online else (TOC[0], ('watch', '盘中变化'), *TOC[1:])
+    body = BODY.replace('{links}', links)
+    if not online:
+        body = body.replace('<section id="comments"', WATCH + '<section id="comments"')
     html = ('<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
             f'{web.VIEWPORT}\n'
             + ('<meta name="robots" content="noindex">\n' if online else '') +
-            f'<title>盘中</title>\n<style>{web.CSS}{viz.CSS}{CSS}</style>\n</head>\n<body>\n{web.nav("盘中", online, TOC)}'
+            f'<title>盘中</title>\n<style>{web.CSS}{viz.CSS}{CSS}</style>\n</head>\n<body>\n{web.nav("盘中", online, toc)}'
             f'<main class="wrap" id="main">\n'
-            f'{HEADER.format(meta=meta)}{GATE if online else ""}<div id="app"{" hidden" if online else ""}>\n{BODY.replace("{links}", links)}'
+            f'{HEADER.format(meta=meta)}{GATE if online else ""}<div id="app"{" hidden" if online else ""}>\n{body}'
             f'<footer id="notes"><h2>说明</h2><ul>{notes}</ul></footer>\n</div>\n</main>\n{VIEW if online else ""}'
-            f'{embed}<script>{web.NAV_SCRIPT}</script>\n{viz.tag()}'
-            f'<script>const CFG = {json.dumps(cfg)};\n{SCRIPT}</script>\n</body>\n</html>\n')
+            f'{embed}<script>{web.NAV_SCRIPT}</script>\n<script>{web.A11Y_SCRIPT}</script>\n{viz.tag()}'
+            f'<script>const CFG = {json.dumps(cfg)};\n{SCRIPT if online else LOCAL_SCRIPT}</script>\n</body>\n</html>\n')
     if not online:
         return html
     # 版本号是页面其余内容的摘要，代码不变它就不变。online.site_files 把同一个号放进 data.json，
@@ -155,5 +177,7 @@ SCRIPT_VIEW = assets.text('live-view.js')
 SCRIPT_BOOT = assets.text('live-boot.js')
 
 SCRIPT = SCRIPT_FETCH + SCRIPT_JUDGE + SCRIPT_VIEW + SCRIPT_BOOT
+LOCAL_SCRIPT = (SCRIPT_FETCH + SCRIPT_JUDGE + SCRIPT_VIEW + assets.text('daily-change.js')
+                + assets.text('watch-change.js') + assets.text('live-watch.js') + SCRIPT_BOOT)
 
 CSS = assets.text('live.css')

@@ -449,9 +449,9 @@ def best(res: pd.DataFrame, setup: str, kind: str, cond: str, k: int = 3, sure: 
 
 
 def describe(r) -> str:
-    """一行说清：做法、两段结果、随便买同样做法的结果。"""
-    return (f"{name(r)}：2019–22 {_p(r['early'])}、2023–26 {_p(r['late'])}"
-            f"（随便买一只同样做法 {_p(r['base_early'])} / {_p(r['base_late'])}），"
+    """只在同一批信号日比较名单和对照。"""
+    return (f"{name(r)}：同日配对，2019–22 {_p(r['paired_early'])}、2023–26 {_p(r['paired_late'])}"
+            f"（随机对照 {_p(r['base_early'])} / {_p(r['base_late'])}），"
             f"赚钱 {r['win']:.0f}%，平均拿 {r['hold']:.1f} 天")
 
 
@@ -462,12 +462,12 @@ def _cond_title(kind: str, cond: str, setup: str = '') -> str:
 
 
 def _row(r) -> str:
-    return (f"| {_cond_title(r['kind'], r['cond'], r['setup'])} | {name(r)} | {_p(r['early'])} | {_p(r['late'])} "
+    return (f"| {_cond_title(r['kind'], r['cond'], r['setup'])} | {name(r)} | {_p(r['paired_early'])} | {_p(r['paired_late'])} "
             f"| {_p(r['base_early'])} / {_p(r['base_late'])} | {r['win']:.0f}% | {r['hold']:.1f} "
             f"| {r['trig']:.0f}% | {r['n']}（{r['days']}天） |")
 
 
-HEADER = ['| 情况 | 做法 | 2019–22 | 2023–26 | 随便买同样做法 | 赚钱比例 | 平均拿几天 | 买到的比例 | 笔数（天数） |',
+HEADER = ['| 情况 | 做法 | 配对日 2019–22 | 配对日 2023–26 | 同日随机对照 | 赚钱比例 | 平均拿几天 | 模拟买到比例 | 笔数（天数） |',
           '|---|---|---|---|---|---|---|---|---|']
 
 
@@ -494,15 +494,19 @@ def render(res: pd.DataFrame, span: tuple[str, str], generated: datetime, top: i
     tested = res[res['setup'] != 'all']
     control = is_control[tested.index]
     screened, passed = int((~control).sum()), int(tested['stable'].sum())
+    sample = tested[~control]
+    ideal = sample[~sample['sure']]
+    short = sample[['early_days', 'late_days', 'paired_early_days', 'paired_late_days']].min(axis=1) < MIN_DAYS
     verdict = (f'结论：一共算了 {len(tested)} 个组合，其中 {int(control.sum())} 个只作对照（尾盘买、事后分组），'
                f'进入筛选的 {screened} 个里 {passed} 个达到「待验证」。'
-               + ('没有一种做法在保守口径下站得住，名单只是缩小范围，不是买入理由。' if not passed
-                  else '待验证只是「历史上没被推翻」，不是买入理由。'))
-    L = ['# 规则实验：不同情况下，哪种买法、卖法待验证（沪深主板）', '',
+               + ('名单只用于缩小范围，不是买入理由。' if not passed else '通过历史初筛不是买入理由。'))
+    L = ['# 规则实验：哪些做法通过了历史初筛', '',
          f'数据：{span[0]} 到 {span[1]} 的日线。生成于 {generated:%Y-%m-%d %H:%M}。', '',
          verdict, '',
-         '不再只用一种固定的买卖规则：把你说过的几种买入时间、几种卖出信号全部组合起来，'
-         '按不同情况分开，找出待验证的做法。' + VALIDATION_NOTE, '',
+         f'不依赖排板的 {screened - len(ideal)} 个，达标 {passed - int(ideal["stable"].sum())} 个；'
+         f'假设触板能成交的 {len(ideal)} 个，达标 {int(ideal["stable"].sum())} 个。'
+         f'两类中共有 {int(short.sum())} 个至少一段结算日或配对日不足 {MIN_DAYS} 天，证据不足。', '',
+         '冻结观察和历史初筛是两回事。' + VALIDATION_NOTE, '',
          '## 怎么算的', '',
          '- 买法：' + '；'.join(ENTRIES.values()) + '。尾盘买按收盘集合竞价的收盘价估算。回调、突破和当天情绪要等收盘才确认；尾盘排板也不保证成交。所有尾盘组合只作事后对照，不参与筛选。次日停牌的不买；'
          '当天打板 = 当天盘中碰到涨停价就按涨停价买，后来炸板的也算买到（只用于「当天首板 / 连板打板」两节）；'
@@ -512,7 +516,7 @@ def render(res: pd.DataFrame, span: tuple[str, str], generated: datetime, top: i
          '「拿 N 天」从买入后的下一个交易日数起，周一买、拿 2 天就是周三收盘卖（体检里的「第 2 天」把买入当天算第 1 天，是周二）。'
          '「默认拿 3 天、上升趋势就放长」：买入后头 2 个交易日只在长上影、放量滞涨或止损时卖；第 3 个交易日起只要收盘还站在均线上、'
          '均线向上、价格高于买入价就继续拿，否则当天收盘卖。其余几种是「上涨趋势没走完就一直拿」，'
-         '只在出现见顶信号时卖。长上影 = 上影线超过昨收的 3%；放量滞涨 = 量是前 5 日均量 2 倍以上、涨不到 2%、没涨停。',
+          f'只在出现见顶信号时卖。长上影 = 上影线长度至少为昨收的 {SHADOW:.0%}；放量滞涨 = 量是前 5 日均量 2 倍以上、涨不到 2%、没涨停。',
          f'- 止损 -7% 和 -10% 各算一遍。未触发盘中卖出时，收盘涨停就继续拿；买入后第 {MAX_HOLD} 个交易日到期卖，'
          f'每天记账那种做法是第 {patterns.MAX_HOLD} 个交易日到期卖。收盘卖按收盘集合竞价的收盘价算。'
          '「收盘没封涨停就卖」「收盘破均线」「放量滞涨」这类要看收盘才确认的卖法，按同一个收盘价成交是事后判定的理想成交，'
@@ -522,24 +526,22 @@ def render(res: pd.DataFrame, span: tuple[str, str], generated: datetime, top: i
          '次日开盘高低（竞价结果，只用于次日买的做法）；连板数。当天打板的用前一天的情绪（盘中还不知道当天收盘的情绪）。'
          '例外是「次日开盘买」按开盘高低分的组：开盘买要在竞价前挂单，按最终竞价涨幅分组只是事后归组，'
          '看到高开再按同一个开盘价买是做不到的。',
-         '- 收益是按天平均：先算每天所有信号的平均，再对天平均。与随便买比较时，只取两边都有已结算交易的信号日，两段各至少 40 天；'
-         '表中名单收益列用全部已结算日，对照列用配对日，两边在配对日的数字见 rules.csv。当天打板的对照也用前一天情绪、当天碰板才买。',
+         '- 收益按信号日等权。分组表里的两段收益与随机对照仅取双方都有已结算交易的同一天。赚钱比例、持有天数和笔数仍统计全部已结算交易。'
+          '当天打板的对照也用前一天情绪、当天碰板才买。',
          f'- 「待验证」：2019–2022 和 2023–2026 两段分开看都赚钱，两段都好过「随便买一只用同样做法」，'
-         f'每段至少 {MIN_DAYS} 个交易日，全期 t 值 ≥ {MIN_T:.0f}（按天算，粗略说就是不太像运气）；'
+          f'每段结算日、同日配对日各至少 {MIN_DAYS} 天，全期 t 值 ≥ {MIN_T:.0f}（检验名单日均收益与零的差，不检验相对对照的优势）；'
          f'按笔平均也赚钱；去掉最好的 {TRIM * 100:.0f}% 的交易日以后两段仍然赚钱（不是靠一两只暴涨股撑起来的）。'
          '两段按信号日期切：2022 年最后几天的信号要到 2023 年才卖出，所以这不是「只用当时已经知道的结果往前推」；'
          '那种前推在「相似日」一节和冻结后的逐日记账里另做。',
-         f'- 一共试了 {len(tested)} 个组合（名单 × 情况 × 买法 × 卖法 × 止损），待验证 {int(tested["stable"].sum())} 个。'
-         '试得多总会碰上几个碰巧好看的；两段分开验证能挡掉大部分，挡不掉全部。待验证的意思只是「历史上没被推翻」。', '',
+         '- 不同组合共用许多股票和交易日，持仓时间也会重叠。没有对多次筛选做统计校正，两段历史都参与了筛选，仍需用事前固定的规则跟踪新数据。', '',
          '## 这里检验不了的', '',
-         '- 主力净流出就卖：没有历史上每天的主力资金。只能从开始用起每天记账积累（见每日复盘「这些名单以前怎么样」）。',
-         '- 封单大小、分时走势、板块联动、盘中看到的东西：同样没有历史数据。',
+         '- 主力净流出就卖：本实验没有足够的同口径全期资金数据。现有存档的覆盖与来源见「历史」。',
+         '- 封单大小、分时走势、板块联动：部分日期已有封单和分钟采样，不覆盖本实验全期，不能据此推断成交顺序。',
          '- 按涨停价成交的做法（尾盘排板、当天 / 次日打板，标 ＊）单独列：历史日线只知道收在涨停价，不知道你能不能排到。'
          '实际排不到的往往是封得最死、后来走得最好的，排到的往往是要开板的，所以这类结果偏乐观，不和别的混在一起排。',
          '- 每个信号单独算一笔，不是账户收益；同一天信号很多时实际只能买几只。', '']
     for setup in SETUPS + HIT_SETUPS:
         part = res[res['setup'] == setup]
-        sure = setup not in HIT_SETUPS     # 当天打板一律按涨停价成交，没有「有保证」的
         cur = part[(part['kind'] == 'all') & (part['entry'] == CURRENT[0]) & (part['exit'] == CURRENT[1])
                    & (part['stop'] == CURRENT[2])]
         L += [f'## {TITLES[setup]}', '']
@@ -547,41 +549,38 @@ def render(res: pd.DataFrame, span: tuple[str, str], generated: datetime, top: i
             c = cur.iloc[0]
             L += [f"每天记账用的那一种（次日开盘买，不涨停就收盘卖，止损 7%，买入后第 10 个交易日到期）：2019–22 {_p(c['early'])}，"
                   f"2023–26 {_p(c['late'])}。", '']
-        L += HEADER
-        for kind in KINDS:
-            for cond in COND_ORDER:
-                cell = part[(part['kind'] == kind) & (part['cond'] == cond)]
-                if cell.empty or cell['n'].max() == 0:
-                    continue
-                if kind in INFO_KINDS:
-                    continue
-                good = best(res, setup, kind, cond, top, sure=sure)
-                if good.empty:
-                    L.append(f'| {_cond_title(kind, cond, setup)} | 没有待验证的做法 | | | | | | | |')
-                else:
-                    L += [_row(r) for _, r in good.iterrows()]
-        if setup in LIMIT_SETUPS:
-            limit = best(res, setup, 'all', '全部', top, sure=False)
-            L += ['', '次日打板且通过历史检验的做法（成交没保证；尾盘排板只作对照，不参与筛选）：', '']
-            L += ([*HEADER, *[_row(r) for _, r in limit.iterrows()]] if len(limit) else ['没有。'])
+        candidates = part[part['stable']]
+        if candidates.empty:
+            L.append('没有待验证的做法。')
+        for sure, label in ((True, '不依赖排板'), (False, '假设触板能成交（＊，排队成交没保证）')):
+            groups = candidates[candidates['sure'] == sure].groupby(['kind', 'cond'], sort=False)
+            if not groups.ngroups:
+                continue
+            L += [label + '：', '', *HEADER]
+            for (kind, cond), _ in groups:
+                L += [_row(r) for _, r in best(part, setup, kind, cond, top, sure=sure).iterrows()]
+            L.append('')
         if setup in HIT_SETUPS:
             whole = part[part['kind'] == 'all'].sort_values('score', ascending=False)
             sealed = part[(part['kind'] == 'sealed') & (part['entry'] == 'hit') & (part['exit'] == CURRENT[1])
                           & (part['stop'] == CURRENT[2])].set_index('cond')['n']
             if len(whole):
-                L += ['', f'不分情况、结果最好的一种：{describe(whole.iloc[0])}。']
+                L += ['', f'事后对照（按两段中较低收益排序的首项，假设排到板）：{describe(whole.iloc[0])}。']
             if sealed.sum():
                 L.append(f"打板以后炸板的占 {sealed.get('炸板', 0) / sealed.sum() * 100:.0f}%。")
             L += ['', '打板以后封住和炸板分开看（买的时候不知道，只用来看结果是怎么来的）：', '']
             L += _sealed(part, whole.head(1))
         L.append('')
     alone = res[(res['setup'] == 'all') & res['positive']].sort_values('score', ascending=False).head(5)
-    L += ['## 对照：随便买一只也赚钱的情况', '']
+    L += ['## 随机对照本身的表现', '']
     if alone.empty:
-        L += ['没有。也就是说，上面待验证的做法，赚的不是「那种行情下买什么都赚」的钱。', '']
+        L += ['没有随机对照达到收益和样本门槛。仅凭这一点不能判断名单有没有优势。', '']
     else:
-        L += ['这些情况下随便买一只用同样做法也赚，说明主要是行情本身，不是名单的功劳：', '', *HEADER]
-        L += [_row(r) for _, r in alone.iterrows()] + ['']
+        L += ['以下随机样本在两段历史中均为正收益，最多列 5 项。不能据此判断收益来自行情还是名单。', '',
+              '| 情况 | 做法 | 2019–22 | 2023–26 | 结算天数 |', '|---|---|---|---|---|']
+        for _, r in alone.iterrows():
+            L.append(f"| {_cond_title(r['kind'], r['cond'])} | {name(r)} | {_p(r['early'])} | {_p(r['late'])} | {r['days']} |")
+        L.append('')
     return '\n'.join(L) + '\n'
 
 

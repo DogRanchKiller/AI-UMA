@@ -30,6 +30,20 @@ def test_pool_dates(api):
     assert sources.pool('zt', date(2026, 9, 1))[0] is None
 
 
+def test_snapshot_keeps_batches_before_and_after_failure(monkeypatch):
+    def fetch(part):
+        if part == ['1.600002']:
+            raise HTTPError('单批失败')
+        return [{**dict.fromkeys(sources.SNAP_FIELDS, 1), 'f12': part[0][2:], 'f14': '甲', 'f297': 20261211}]
+
+    monkeypatch.setattr(sources, 'BATCH', 1)
+    monkeypatch.setattr(sources, '_ulist', fetch)
+    snap = sources.snapshot(['1.600001', '1.600002', '1.600003'])
+    assert snap.code.tolist() == ['sh600001', 'sh600003'] and snap.attrs['partial']
+    with pytest.raises(HTTPError):
+        sources.snapshot(['1.600002'])
+
+
 def test_null_names_stay_unknown_in_snapshot_and_pool(monkeypatch):
     row = {'f12': '600000', 'f13': 1, 'f14': None, 'f2': 10, 'f3': 1, 'f17': 10, 'f15': 10, 'f16': 10, 'f18': 9.9,
            'f5': 100, 'f6': 1e5, 'f8': 1, 'f10': 1, 'f62': 0, 'f100': '银行', 'f297': 20261209}

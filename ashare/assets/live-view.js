@@ -1,24 +1,25 @@
 
-const srcKeys = () => Object.keys(LOADERS).filter(k => k !== 'quotes' || uniqueRows().length);
+const srcKeys = () => Object.keys(LOADERS).filter(k => k !== 'quotes' || allRows().length || S.watch?.codes.length);
 
 function statusBox() {
   const now = bj(Date.now()), p = phase(now), trading = p === 'am' || p === 'pm', keys = srcKeys();
   const latest = keys.map(k => S[k].day).filter(Boolean).sort().pop() || '', live = latest === now.day;
   let text;
-  if (!latest) text = keys.some(k => S[k].busy) ? '正在取数…' : '还没取到数据';
+  if (!latest) text = keys.some(k => S[k].busy) ? '正在取数…' : PAUSE[p] ? PAUSE[p] + ' · 行情暂停自动更新' : '还没取到数据';
   else if (live) text = trading ? '交易中，名单每分钟、资金和池子每 2 分钟更新' : p === 'lunch' ? '午休 · 13:00 以后接着更新' :
                         p === 'pre' ? (auction(S.quotes) ? '集合竞价已出' : '还没开盘') + ' · 9:30 开始更新' : '已收盘';
   else if (p === 'pre' || (trading && now.min < 575)) {
     text = (p === 'pre' ? '还没开盘' : '等今天第一分钟的数据') + ' · 先显示 ' + md(latest) + ' 的数据';
-  } else if (p === 'closed' || keys.some(k => S[k].day && S[k].at && bj(S[k].at).day === now.day && bj(S[k].at).min >= 575)) {
-    // 周末，或者今天 9:35 以后取到了、给的还是旧数据
-    text = '休市 · 显示最近一个交易日 ' + md(latest) + ' 的数据';
-  } else text = '今天的数据还没取到 · 先显示 ' + md(latest) + ' 的数据';
+  } else if (p === 'closed') text = '休市 · 显示 ' + md(latest) + ' 的数据';
+  else text = '今天的数据还没取到 · 先显示 ' + md(latest) + ' 的数据';
   const errs = keys.filter(k => S[k].error).map(k => {
     const s = S[k], again = s.next - Date.now() <= 15 * MIN ? '，' + hm(s.next) + ' 自动再试' : '，可以按「现在刷新」再试';
     const got = s.at ? (bj(s.at).day === now.day ? '' : md(bj(s.at).day) + ' ') + hm(s.at) : '';
     return '<li>' + SOURCES[k][0] + '：' + esc(s.error) + again + (got ? '。显示的是 ' + got + ' 取到的数' : '') + '</li>';
   });
+  const states = Object.fromEntries(keys.map(k => [k, linkState(k)]));
+  const behind = keys.filter(k => states[k][0] === 'warn');
+  if (behind.length) errs.push('<li>请核对数据覆盖和时点：' + behind.map(k => SOURCES[k][0]).join('、') + '</li>');
   if (CFG.online && S.dataError) errs.push('<li>名单和点评：' + esc(S.dataError) + '</li>');
   const stale = staleList(), late = sentLate();
   if (stale) errs.push('<li>复盘：' + stale + '</li>');
@@ -27,10 +28,10 @@ function statusBox() {
   $('status').className = 'status ' + (errs.length ? 'bad' : live && trading ? 'live' : 'idle');
   $('status-text').textContent = text;
   const at = Math.max(0, ...keys.map(k => S[k].at));
-  $('status-at').textContent = at ? '更新于 ' + hms(at) : '';
+  $('status-at').textContent = at ? '最近取数 ' + (bj(at).day === now.day ? hms(at) : stamp(at)) : '';
   $('status-errs').innerHTML = errs.join('');
   $('status-errs').hidden = !errs.length;
-  linksBox(stale, late);
+  linksBox(stale, late, states);
 }
 
 // 线上这一版（Last-Modified）今天还没更新过：只在今天开市（今天的行情或池子已经取到）、过了 9:40 才说。
@@ -44,21 +45,77 @@ function sentLate() {
 
 // 数据链路图：每一路取数的结果；名单过期（电脑端盘后没跑出来）或线上 data.json 解不开也算断
 const LINK_RATE = {flow: '每 2 分钟 2 个请求', pools: '每 2 分钟 3 个请求', quotes: '每分钟 1 个请求'};
-function linkState(k) {
-  const s = S[k], now = bj(Date.now());
-  if (k === 'quotes' && !uniqueRows().length) return ['idle', '名单是空的，没有要取的股票'];
-  if (s.error) return ['err', s.error + (s.at ? '；显示的是 ' + (bj(s.at).day === now.day ? '' : md(bj(s.at).day) + ' ') + hm(s.at) + ' 取到的数' : '')];
-  if (!s.at) return ['idle', s.busy ? '正在取数…' : '还没取到'];
-  if (k === 'flow' && !(s.rows && s.rows.length)) return ['idle', '连上了，暂无可用的分时资金（开盘前是正常的）'];
-  return ['ok', LINK_RATE[k] + ' · ' + hm(s.at) + ' 取到' + (s.day ? ' ' + md(s.day) + ' 的数' : '')];
+// 和 loadQuotes 用同一范围。只看最新一笔，会把同一批的缺报和旧报价盖住。
+function quoteCoverage(s, opened, late) {
+  const codes = new Set([...allRows().map(r => r.code), ...(S.watch?.codes || [])]);
+  const count = {缺报: 0, 重复: 0, 无效: 0, 滞后: 0, 尚无成交: 0, 停牌: 0, 名称排除: 0}, times = [];
+  for (const code of codes) {
+    const x = s.data?.get(code);
+    if (s.duplicate?.has(code)) count.重复 += 1;
+    else if (s.excluded?.has(code)) count.名称排除 += 1;
+    else if (!x) count.缺报 += 1;
+    else if (x.suspended) count.停牌 += 1;
+    else if (x.vol === 0) count.尚无成交 += 1;
+    else if (!traded(x) || !Number.isFinite(x.ts) || x.ts > s.at) count.无效 += 1;
+    else {
+      times.push(x.ts);
+      if (late(x.ts)) count.滞后 += 1;
+    }
+  }
+  const total = codes.size - count.停牌 - count.名称排除, good = times.length - count.滞后;
+  const parts = [total ? `可用 ${good}/${total}` : '无适用股票'];
+  for (const [key, n] of Object.entries(count)) if (n) parts.push(`${key} ${n}`);
+  if (times.length) {
+    const first = Math.min(...times), last = Math.max(...times);
+    parts.push('报价 ' + hms(first) + (first === last ? '' : '–' + hms(last)));
+  }
+  const incomplete = good + (opened ? 0 : count.尚无成交) < total;
+  return {state: incomplete ? 'warn' : good ? 'ok' : 'idle', detail: parts.join(' · ')};
 }
-function linksBox(stale, late) {
+function linkState(k) {
+  const s = S[k], ms = Date.now(), now = bj(ms), p = phase(now);
+  if (k === 'quotes' && !allRows().length && !S.watch?.codes.length) return ['idle', '名单是空的，没有要取的股票'];
+  if (s.error) return ['err', s.error + (s.at ? '；显示的是 ' + (bj(s.at).day === now.day ? '' : md(bj(s.at).day) + ' ') + hm(s.at) + ' 取到的数' : '')];
+  if (!s.at) return ['idle', s.busy ? '正在取数…' : PAUSE[p] ? '等待交易时段' : '还没取到'];
+  const opened = p !== 'closed' && now.min >= 575 && srcKeys().some(key => S[key].day === now.day);
+  if (k === 'flow' && !s.rows.length) return [opened ? 'warn' : 'idle', '连上了，暂无可用的分时资金'];
+  const fetched = (bj(s.at).day === now.day ? hms(s.at) : stamp(s.at)) + ' 取到';
+  // 午休不计入延迟。交易中超过两个刷新周期才提示；池子没有行情分钟，只核对取数时间。
+  const tradingTime = t => {
+    const clock = (t + H8) % DAY;
+    return Math.min(clock, 690 * MIN) + Math.max(0, Math.min(clock, 900 * MIN) - 780 * MIN);
+  };
+  const late = t => opened && s.day === now.day && tradingTime(ms) - tradingTime(t) > EVERY[k] * 2;
+  let asOf = s.day ? md(s.day) : '日期不明', time = s.at, state = 'ok';
+  if (k === 'flow') {
+    const last = s.rows[s.rows.length - 1];
+    asOf += ' ' + last.hm;
+    time = Date.parse(last.day + 'T' + last.hm + ':00+08:00');
+  } else if (k === 'quotes') {
+    const coverage = quoteCoverage(s, opened, late);
+    state = coverage.state;
+    asOf += ' · ' + coverage.detail;
+  }
+  const detail = asOf + ' · ' + fetched;
+  if (!s.day || s.day > now.day || !Number.isFinite(time) || time > ms) return ['warn', '时点待核对 · ' + detail];
+  if (p !== 'closed' && now.min >= 575 && s.day < now.day)
+    return ['warn', (opened ? '仍是旧数据' : '未见今日数据，休市日除外') + ' · ' + detail];
+  if (state !== 'ok') return [state, detail];
+  if (late(time)) return ['warn', '数据已落后 · ' + detail];
+  return ['ok', detail + ' · ' + LINK_RATE[k]];
+}
+function linksBox(stale, late, states = {}) {
   const box = $('links-3d');
   if (!box || !window.V3) return;
   const model = JSON.parse(box.querySelector('script.v3-data').textContent);
   for (const n of model.nodes) {
-    if (LOADERS[n.id]) [n.state, n.detail] = linkState(n.id);
-    else if (n.id === 'list') {
+    if (n.kind === 'hub') {
+      const pause = PAUSE[phase(bj(Date.now()))];
+      if (pause && !srcKeys().some(k => S[k].busy)) n.pause = pause + ' · 行情尚未取数';
+    } else if (LOADERS[n.id]) {
+      [n.state, n.detail] = states[n.id] || linkState(n.id);
+      if (n.state === 'idle') n.word = S[n.id].busy ? '取数中' : '等待';
+    } else if (n.id === 'list') {
       const d = S.data;
       [n.state, n.detail] = CFG.online && S.dataError ? ['err', S.dataError] : stale ? ['err', stale] : late ? ['err', late] :
         d && d.day ? ['ok', '名单是 ' + md(d.day) + ' 收盘选的' + (d.made ? '，生成于 ' + d.made : '') +
@@ -70,6 +127,19 @@ function linksBox(stale, late) {
 
 function judgeBox() {
   const rows = [['资金', flowLines()], ['情绪', moodLines()], ['名单', listLines()]], ch = changeLines(), p = phase(bj(Date.now()));
+  const last = own(S.data?.day);
+  const paused = last && PAUSE[p] && !['flow','pools','quotes'].some(k => S[k].at || S[k].error || S[k].busy);
+  $('now-title').textContent = paused ? md(last.day) + ' 收盘' : '现在的盘面';
+  if (paused) {
+    const num = key => Number.isFinite(last[key]) ? last[key] : '—';
+    const recap = viewLinks.find(a => a.dataset.v === '复盘');
+    $('judge').innerHTML = `<div class="close-stats"><div><span>接力情绪</span><b>${esc(last.mood || '—')}</b></div>
+      <div><span>涨停</span><b class="up">${num('zt')}</b></div><div><span>炸板</span><b>${num('zb')}</b></div>
+      <div><span>跌停</span><b class="down">${num('dt')}</b></div></div>
+      <div class="close-links">${recap ? `<a href="${esc(recap.href)}">查看复盘</a>` : ''}
+      <a href="#list">名单股 · ${uniqueRows().length} 只</a></div>`;
+    return;
+  }
   if (ch) rows.push(['变化', ch]);
   else if ((p === 'am' || p === 'pm') && [S.pools.day, S.quotes.day].includes(today())) {
     rows.push(['变化', ['页面开着几分钟以后，这里写和大约 ' + CFG.back + ' 分钟前比有什么变化（只在这次打开的页面里比，不存盘）。']]);
@@ -92,12 +162,14 @@ function commentsBox() {
   $('comments').hidden = !items.length;
   if (!items.length) return;
   const when = n.day === today() ? '今天' : md(n.day);
-  $('comments-body').innerHTML = items.map(it => {
+  const html = items.map(it => {
     const redo = redone(n.day, it);
+    const lines = String(it.text).split(/\n+/).filter(s => s.trim()).map(s => '<p>' + esc(s) + '</p>');
     return '<article><h3>' + esc(it.slot) + '<small>' + when + ' ' + esc(it.at) + '</small></h3>' +
-      (redo ? '<p class="redo">' + redo + '</p>' : '') +
-      String(it.text).split(/\n+/).filter(s => s.trim()).map(s => '<p>' + esc(s) + '</p>').join('') + '</article>';
+        (redo ? '<p class="redo">' + redo + '</p>' : '') +
+        (lines.shift() || '') + (lines.length ? '<details><summary>完整点评</summary>' + lines.join('') + '</details>' : '') + '</article>';
   }).join('');
+  if (html !== S.commentHTML) $('comments-body').innerHTML = S.commentHTML = html;
 }
 
 function kpis() {
@@ -310,15 +382,58 @@ function poolBox() {
     }
   }
   $('pool-lines').innerHTML = lines.map(l => '<p>' + l + '</p>').join('') ||
-    '<p class="empty">' + (p.error ? '取不到：' + esc(p.error) : '正在取数…') + '</p>';
+    '<p class="empty">' + (p.error ? '取不到：' + esc(p.error) : waiting('pools')) + '</p>';
 }
 
 const SHOW = 15;
-const STATE_TAG = {zt: ['up', '封住'], zb: ['mid', '炸开'], dt: ['down', '跌停'], none: ['', '没成交'], unk: ['mid', '封板不明']};
+const STATE_TAG = {zt: ['up', '封住'], zb: ['mid', '炸开'], dt: ['down', '跌停'], none: ['', '没成交'], unk: ['mid', '封板不明'],
+                   missing: ['', '行情不全']};
 const head = c => '<thead><tr><th class="name">名称</th><th class="code">代码</th><th>现价</th>' +
   (c.auc ? '<th>竞价涨幅</th><th>占昨日成交</th>' : '<th>涨跌</th>') + '<th class="c">状态</th><th>封单</th><th>封单变化</th><th>量比</th><th>开盘</th>' +
   (c.trig ? '<th>触发价 / 穿价</th><th class="c">到没到</th>' : '') + (c.why ? '<th class="why">涨停原因</th>' : '') + '</tr></thead>';
 const p2 = v => Number.isFinite(v) ? v.toFixed(2) : '—';
+
+// 当前委托按档位列，变化只比较相同价格上的量。换价、缺档和涨停卖一空档不能算作挂单增减。
+const bookNum = (v, unit, sign = false) => Number.isFinite(v) ?
+  (sign && v > 0 ? '+' : '') + v.toLocaleString('zh-CN', {maximumFractionDigits: 2}) + ' ' + unit : '—';
+const bookRow = (k, v) => '<div><dt>' + k + '</dt><dd>' + v + '</dd></div>';
+const bookSides = [['买一', 'bid', 'bidVol'], ['卖一', 'ask', 'askVol']];
+function bookContent(code) {
+  const {x, prev, why} = bookSnapshot(code);
+  if (!x) return '<p class="muted">' + why + '</p>';
+  const when = ms => (bj(ms).day === today() ? '' : bj(ms).day + ' ') + hms(ms);
+  const tag = STATE_TAG[state(x)], fund = seal(x);
+  const lag = Math.floor((S.quotes.at - x.ts) / 1000);
+  const delay = lag < 0 ? '' : lag < 60 ? '（相差 ' + lag + ' 秒）' : '（相差 ' + Math.floor(lag / 60) + ' 分 ' + lag % 60 + ' 秒）';
+  const spread = x.bid > 0 && x.ask > x.bid && x.bidVol > 0 && x.askVol > 0 ? p2(x.ask - x.bid) + ' 元' : '—';
+  let html = '<p class="book-when"><span>腾讯报价 ' + when(x.ts) + '</span><span>' + when(S.quotes.at) + ' 取到' + delay + '</span></p>' +
+    '<p class="book-last">' + (traded(x) ? '<b>' + p2(x.price) + ' 元</b> ' + pc(x.pct) : '') +
+    (tag ? '<span class="pill ' + tag[0] + '">' + tag[1] + '</span>' : '') + '</p>' +
+    '<table><thead><tr><th>档位</th><th>委托价</th><th>委托量</th></tr></thead><tbody>' +
+    bookSides.map(([name, price, vol]) => '<tr><th scope="row">' + name + '</th><td>' +
+      (x[price] > 0 ? p2(x[price]) + ' 元' : x[price] === 0 && x[vol] === 0 ? '无挂单' : '—') + '</td><td>' +
+      bookNum(x[vol], '手') + '</td></tr>').join('') + '</tbody></table>' +
+    '<dl>' + bookRow('买卖价差', spread) + (state(x) === 'zt' ? bookRow('涨停封单', bookNum(fund, '元')) : '') + '</dl>';
+  if (!prev) return html + '<p class="book-why">' + why + '，暂无可比变化。</p>';
+  html += '<h3>与 ' + hms(prev.ts) + ' 比<small>间隔 ' + (x.ts - prev.ts) / 1000 + ' 秒</small></h3><dl>';
+  for (const [name, price, vol] of bookSides) {
+    if (!(prev[price] > 0 && x[price] > 0 && prev[vol] > 0 && x[vol] > 0)) html += bookRow(name + '变化', '—');
+    else if (x[price] !== prev[price]) html += bookRow(name + '换价', p2(prev[price]) + ' → ' + p2(x[price]) + ' 元');
+    else html += bookRow(name + '同价挂单', bookNum(x[vol] - prev[vol], '手', true));
+  }
+  if (state(x) === 'zt' || state(prev) === 'zt') {
+    const before = seal(prev);
+    html += bookRow('封单变化', before > 0 && fund > 0 && prev.bid === x.bid ? bookNum(fund - before, '元', true) : '—');
+  }
+  return html + bookRow('区间成交', bookNum(x.vol - prev.vol, '手') + ' · ' + bookNum(x.amount - prev.amount, '元')) +
+    '</dl><p class="muted">两次快照只能看到挂单量之差，无法判断变化原因。</p>';
+}
+
+function bookBox() {
+  const b = S.book, body = $('book-body');
+  const html = listRows().some(r => r.code === b.code) ? bookContent(b.code) : '<p class="muted">这只股票已不在名单中。</p>';
+  if (html !== b.html) body.innerHTML = b.html = html;
+}
 
 // 今天用的触发价、穿价（单位：分），和冻结账本同一套整数算法；今天的昨收和名单收盘对不上（除权）就按昨收重算
 const cents = v => Math.round(v * 100);
@@ -343,7 +458,7 @@ function reach(n, x, when) {
 
 function stockRow(r, x, b, c) {
   const st = state(x), was = b && b.snap.get(r.code), s = seal(x), live = traded(x), tag = x ? STATE_TAG[st] : null;
-  let ch = s && was && was.st === 'zt' && was.seal > 0 ? (s / was.seal - 1) * 100 : NaN;
+  let ch = s && was && x.ts > was.ts && was.st === 'zt' && was.seal > 0 ? (s / was.seal - 1) * 100 : NaN;
   if (Math.abs(ch) < 0.5) ch = NaN;                  // 没怎么变就空着
   const t = r.trigger && r.trigger.price > 0 ? r.trigger : null;
   const n = t && c.when === 'now' && live ? trigNow(t, x) : null, redo = n && n.redo;
@@ -354,14 +469,15 @@ function stockRow(r, x, b, c) {
   const why = (r.reason ? esc(r.reason).split('+').map((p, i, a) => '<span>' + p + (i < a.length - 1 ? '+' : '') + '</span>').join('<wbr>') : '') +
     (r.top_concept ? (r.reason ? ' ' : '') + '<span class="tag">' + esc(r.top_concept) + '</span>' : '');
   return '<tr><td class="name">' + esc(r.name) + (r.list === 'ladder' && r.boards ? '<small>' + r.boards + ' 板</small>' : '') +
-    '</td><td class="code">' + esc(r.code.slice(2)) + '</td>' +
+    '</td><td class="code">' + esc(r.code.slice(2)) + '<button type="button" class="book-open" id="book-' + esc(r.list + '-' + r.code) +
+    '" data-book="' + esc(r.code) + '" aria-haspopup="dialog" aria-label="' + esc(r.name + ' ' + r.code.slice(2)) + ' 盘口快照">盘口</button></td>' +
     '<td>' + (live ? '<span class="' + (x.pct > 0 ? 'up' : x.pct < 0 ? 'down' : '') + '">' + p2(x.price) + '</span>' : '—') + '</td>' +
     '<td>' + (live ? pc(x.pct) : '—') + '</td>' +
     // 9:25–9:30：竞价成交 ÷ 名单那天的成交额（和复盘里竞价表的「占昨日成交」一样）；名单里没有成交额的写 —
     (c.auc ? '<td' + (live && x.amount > 0 ? ' title="竞价成交 ' + wan(x.amount) + (r.amount > 0 ? '，昨日成交 ' + wan(r.amount) : '') + '"' : '') +
       '>' + (live && x.amount > 0 && r.amount > 0 ? (x.amount / r.amount * 100).toFixed(1) + '%' : '—') + '</td>' : '') +
     '<td class="c">' + (tag ? '<span class="pill ' + tag[0] + '">' + tag[1] + '</span>' : '') + '</td>' +
-    '<td>' + (s ? wan(s) : '') + '</td><td>' + (Number.isFinite(ch) ? pc(ch, 0) : '') + '</td>' +
+    '<td>' + (s ? wan(s) : st === 'zt' || st === 'unk' ? '—' : '') + '</td><td>' + (Number.isFinite(ch) ? pc(ch, 0) : '') + '</td>' +
     '<td>' + (live && x.vr > 0 ? x.vr.toFixed(2) : '—') + '</td>' +
     '<td>' + (live && x.pre > 0 && x.open > 0 ? pc((x.open / x.pre - 1) * 100) : '—') + '</td>' +
     (c.trig ? trig : '') +
@@ -370,15 +486,18 @@ function stockRow(r, x, b, c) {
 
 function listBox() {
   const d = S.data, q = S.quotes, b = base('quotes'), body = $('list-body');
+  if (S.book) bookBox();
   if (!d || !listRows().length) {
     body.innerHTML = '<p class="empty">' + (!d ? '没有名单数据。' : d.day ? md(d.day) + ' 没有选出名单。' : '还没有复盘，没有名单。') + '</p>';
     $('list-note').textContent = '';
     return;
   }
   const same = q.data && !(q.day > d.day);
-  $('list-note').textContent = md(d.day) + ' 收盘选的' + (q.at ? ' · 腾讯行情 ' + hms(q.at) + (auction(q) ? '（集合竞价）' : '') : '') +
+  $('list-note').textContent = md(d.day) + ' 收盘选的' + (q.at ? ' · 腾讯行情 ' + hms(q.at) + (auction(q) ? '（集合竞价）' : '') + ' 取到' : '') +
+    (q.error && q.at ? ' · 这次没取到，显示上次快照' : '') +
     (same ? ' · 下面是它们 ' + asOf(q) + '的样子' : '') + (b ? ' · 封单变化和 ' + hm(b.at) + ' 比' : '');
   const when = !(q.data && q.day > d.day) ? 'later' : fresh() ? 'now' : 'stale';
+  const focused = document.activeElement?.id;
   body.innerHTML = LISTS.map(([k, t]) => {
     const rows = listRows().filter(r => r.list === k).map(r => ({r, x: q.data ? q.data.get(r.code) : null}));
     if (!rows.length) return '';
@@ -391,10 +510,11 @@ function listBox() {
     // 触发价是按哪条算的，再加上和复盘一样的口径说明（里面已经写了观察对象没通过检验，这里不再重复 trigger.note）
     const how = [...new Set(rows.filter(o => o.r.trigger && o.r.trigger.rule).map(o => '触发价按「' + o.r.trigger.rule + '」算。'))];
     const foot = c.trig ? '<p class="note">' + esc(how.join('') + CFG.trig_note) + '</p>' : '';
-    return '<div class="list"><h3>' + t + '<small>' + note + '</small></h3><div class="tbl"><table>' + head(c) + '<tbody>' +
+    return '<div class="list"><h3>' + t + '<small>' + note + '</small></h3><div class="tbl" data-scroll-label="' + t + '名单，可横向滚动"><table>' + head(c) + '<tbody>' +
       shown.map(o => stockRow(o.r, o.x, b, c)).join('') + '</tbody></table></div>' +
       (open ? '' : '<button type="button" class="more" data-list="' + k + '">显示全部 ' + rows.length + ' 只</button>') + foot + '</div>';
   }).join('');
+  if (focused?.startsWith('book-') && !S.book) $(focused)?.focus({preventScroll: true});
 }
 
 function render() {
@@ -436,6 +556,23 @@ $('refresh').addEventListener('click', () => {
 $('list-body').addEventListener('click', e => {
   const b = e.target.closest('button.more');
   if (b) { S.open[b.dataset.list] = true; listBox(); }
+  const btn = e.target.closest('button[data-book]');
+  if (!btn) return;
+  const r = listRows().find(r => r.code === btn.dataset.book);
+  if (!r) return;
+  S.book = {code: r.code, opener: btn.id};
+  $('book-title').innerHTML = esc(r.name) + '<small>' + esc(r.code.slice(2)) + ' · 盘口快照</small>';
+  bookBox();
+  $('book').showModal();
+});
+$('book').addEventListener('click', e => {
+  if (e.target === $('book') || e.target === $('book-close')) $('book').close();
+});
+$('book').addEventListener('close', () => {
+  // 行情刷新会重建表格，原按钮可能已被替换。
+  const btn = $(S.book.opener);
+  S.book = null;
+  btn?.focus({preventScroll: true});
 });
 document.addEventListener('visibilitychange', tick);
 if (window.ResizeObserver) new ResizeObserver(() => requestAnimationFrame(chart)).observe(box);

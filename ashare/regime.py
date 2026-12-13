@@ -8,7 +8,7 @@ from time import perf_counter
 import numpy as np
 import pandas as pd
 
-from . import board, paths, patterns, recap, rules, track
+from . import board, paths, patterns, recap, rules, sources, track
 from .regime_groups import BANDS, CONDITIONS, stock_bins
 
 K, MIN_PAIRS, PENALTY, LIMIT = 80, 30, 2., 2
@@ -34,8 +34,11 @@ def known_names_ok(f):
     for file in paths.DAILY.glob('????-??-??/market.csv'):
         if file.parent.name not in dates:
             continue
-        names = pd.read_csv(file, usecols=['code', 'name'])
-        bad = names.loc[~names['name'].map(board.tradable_name), 'code']
+        names = sources.saved_table(file)
+        if names is None or names.empty or 'name' not in names:
+            ok.loc[f.date.eq(file.parent.name)] = False
+            continue
+        bad = names.loc[~names['name'].fillna('').map(board.tradable_name), 'code']
         if len(bad):
             idx = f.index[f['date'].eq(file.parent.name)]
             ok.loc[idx] = ~f.loc[idx, 'code'].isin(bad)

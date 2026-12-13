@@ -6,7 +6,7 @@ from html.parser import HTMLParser
 
 import pytest
 
-from ashare import live, patterns, recap, web
+from ashare import live, patterns, recap, web, web_decision
 from helpers import make_bars
 
 NODE = shutil.which('node')
@@ -60,6 +60,7 @@ def test_page_scripts(tmp_path):
     pages = {'本地盘中': live.page({'day': summary['day'], 'lists': []}, online=False),
              '线上盘中': live.page(online=True),
              '复盘': web.page(summary, [summary], r['lists'], None, now),
+             '本机决策': web_decision.page({'day': summary['day'], 'stocks': {'sh600001': {'name': '</script>甲'}}}),
              '复盘带分析所选': web.page(summary, [summary], r['lists'], None, now,
                                   advice={'day': summary['day'], 'flow': '', 'stocks': {}}),
              '历史': web.history_page([], {}, now),

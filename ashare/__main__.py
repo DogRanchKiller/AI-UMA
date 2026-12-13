@@ -3,6 +3,9 @@
   close      盘后复盘（15:00 后；电脑晚开也行，会整理最近一个交易日）
   midday     午间资金快照（11:30–13:00）
   auction    早盘竞价对照（9:25–9:30）
+  reveal     本机收取锁定文件、揭晓人机选股并更新历史页
+  factors    从本机存档重出因子研究中心和历史页
+  discover   从存档重出主板发现、历史页和本机决策页
   backfill   补最近 N 个交易日的复盘（默认 15）
   checkup    体检和规则实验：四种买点 2019 年以来的历史表现、各种买卖法（几分钟）
   note       写一段点评到盘中页：note noon|close 文件（UTF-8 文本），写完更新盘中页和线上页
@@ -25,9 +28,12 @@ def main(argv=None) -> int:
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='cmd', required=True)
     c = sub.add_parser('close')
-    c.add_argument('--force', action='store_true', help='不检查时间，强制重做最近一个交易日')
+    c.add_argument('--force', action='store_true', help='强制重做最近一个交易日，当天行情须等到 15:00 收盘')
     sub.add_parser('midday')
     sub.add_parser('auction')
+    sub.add_parser('reveal').add_argument('--open', action='store_true', help='完成后打开本机历史页')
+    sub.add_parser('factors')
+    sub.add_parser('discover')
     b = sub.add_parser('backfill')
     b.add_argument('-n', type=int, default=15)
     b.add_argument('--force', action='store_true', help='已整理过的日子也重做')
@@ -38,31 +44,62 @@ def main(argv=None) -> int:
     sub.add_parser('password')
     sub.add_parser('live')
     paper_cmd = sub.add_parser('paper').add_subparsers(dest='operation', required=True)
-    paper_cmd.add_parser('pack')
-    paper_cmd.add_parser('settle')
-    paper_cmd.add_parser('order').add_argument('file', type=Path)
+    for operation in ('pack', 'settle', 'order'):
+        cmd = paper_cmd.add_parser(operation)
+        cmd.add_argument('--account', choices=('A1', 'A2'), default='A1')
+        if operation == 'order':
+            cmd.add_argument('file', type=Path)
     args = p.parse_args(argv)
     started = datetime.now()
 
-    from . import backup, checkup, daily, online, paths, run_status, user_picks
+    from . import backup, checkup, daily, duel, online, paths, run_status, user_picks
     from . import paper
+    if args.cmd in ('password', 'live') and not paths.PUSH_ENABLED:
+        p.error('独立目录试跑未启用发布')
+    if args.cmd == 'discover':
+        if not daily.write_discover_page(print):
+            return 1
+        daily.write_history_page(local_only=True)
+        print('已更新复盘/发现.html 和历史页。' + ('本机决策页：复盘/决策.html。' if paths.HOME == paths.ROOT else ''))
+        return 0
+    if args.cmd == 'factors':
+        if not daily.write_factor_page(print):
+            return 1
+        daily.write_history_page(local_only=True)
+        print('已更新本机复盘/因子研究.html 和历史页。')
+        return 0
+    if args.cmd == 'reveal':
+        try:
+            received = user_picks.collect(print)
+            opened = duel.reveal(print)
+            if opened:
+                daily.write_factor_page(print)
+            daily.write_history_page(local_only=True)
+            print(f'收取 {received} 份，新揭晓 {opened} 晚。详见复盘/历史.html 的「人机选股」。')
+            if args.open:
+                import webbrowser
+                webbrowser.open((paths.REPORTS / '历史.html').as_uri() + '#duel')
+        except Exception as exc:
+            print(f'人机选股：{exc}', file=sys.stderr)
+            return 1
+        return 0
     if args.cmd == 'paper':
         sys.stdout.reconfigure(encoding='utf-8')
         sys.stderr.reconfigure(encoding='utf-8')
         try:
             if args.operation == 'order':
-                print(paper.order(args.file, print))
+                print(paper.order(args.file, print, account=args.account))
                 # 锁单以后马上重出模拟页，不然要等第二天收盘结算，当晚页面一直写「还没有单子」
                 try:
-                    paper.settle(print)
+                    paper.settle(print, account=args.account)
                     if not daily.refresh_live():
                         print('单子已收下，线上模拟页尚未更新。', file=sys.stderr)
                 except Exception as exc:
                     print(f'单子已收下，重出模拟页失败：{exc}', file=sys.stderr)
             elif args.operation == 'pack':
-                print(paper.pack())
+                print(paper.pack(account=args.account))
             else:
-                paper.settle(print)
+                paper.settle(print, account=args.account)
         except daily.Skip as exc:
             print(f'跳过：{exc}')
         except Exception as exc:
@@ -137,9 +174,20 @@ def main(argv=None) -> int:
             except Exception as status_exc:
                 daily.log(f'记录模拟结算状态失败：{status_exc}')
         try:
+            paper.settle(daily.log, account='A2')
+        except Exception as exc:
+            daily.log(f'A2 模拟结算失败：{exc}')
+            try:
+                run_status.record('paper-a2', 'error', str(exc))
+            except Exception as status_exc:
+                daily.log(f'记录 A2 模拟结算状态失败：{status_exc}')
+        try:
             user_picks.collect(daily.log)
+            duel.reveal(daily.log)
         except Exception as exc:
             daily.log(f'收「锁定今晚所选」的文件失败：{exc}')
+        daily.write_factor_page(daily.log)
+        daily.write_discover_page(daily.log)
     if refresh:
         try:
             published = daily.refresh_live()

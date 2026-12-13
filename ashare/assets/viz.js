@@ -31,6 +31,19 @@ function ticks(peak) {
   const step = (m <= 1 ? 1 : m <= 2 ? 2 : m <= 2.5 && p >= 10 ? 2.5 : m <= 5 ? 5 : 10) * Math.max(1, p);
   return {step, top: Math.max(step, Math.ceil(peak / step) * step)};
 }
+// 特别高的柱子截断（和 viz.py 的 clip_top 同一个规则）：至少 4 天有数，有的天最高那根超过各天最高那根中位数的
+// 2.5 倍时，返回其余天里最高的数（纵轴按它取整），不用截断时 null
+function clipAt(rows, n) {
+  const tops = [];
+  for (let i = 0; i < n; i++) {
+    const vs = rows.map(r => r.values[i]).filter(v => v !== null && v !== undefined);
+    if (vs.length) tops.push(Math.max(...vs));
+  }
+  if (tops.length < 4) return null;
+  const s = tops.slice().sort((a, b) => a - b), h = s.length >> 1;
+  const limit = (s.length % 2 ? s[h] : (s[h - 1] + s[h]) / 2) * 2.5, rest = s.filter(v => v <= limit);
+  return rest.length < s.length && rest.length && rest[rest.length - 1] > 0 ? rest[rest.length - 1] : null;
+}
 
 // —— 链路的状态：到点没跑的任务标「注意」（不知道今天是不是休市，所以不标红）；线的颜色跟着两头的点走 ——
 function prep(model, ms) {
@@ -40,9 +53,15 @@ function prep(model, ms) {
   for (const n of nodes) {
     if (!n.due || n.state === 'err' || wd === 0 || wd === 6) continue;
     const [h, m] = n.due.split(':').map(Number);
-    if (min < h * 60 + m + (n.grace || 20) || (n.at && n.at.slice(0, 10) >= day)) continue;
+    const due = h * 60 + m + (n.grace || 20);
+    if (min < due || (n.at && n.at.slice(0, 10) >= day)) continue;
     n.state = 'warn';
-    n.detail = '今天 ' + n.due + ' 该跑，到现在没有记录' + (n.at ? '（上次 ' + n.at.slice(5) + '）' : '') + '；休市日不用管';
+    const generated = model.generated;
+    const old = generated && (generated.slice(0, 10) < day || (generated.slice(0, 10) === day &&
+                Number(generated.slice(11, 13)) * 60 + Number(generated.slice(14)) < due));
+    n.word = old ? '待刷新' : '待核对';
+    n.detail = (old ? '本页生成较早，请刷新核对' : '本页未见今天 ' + n.due + ' 的记录，休市日除外') +
+               (n.at ? '（上次 ' + n.at.slice(5) + '）' : '');
   }
   const by = Object.fromEntries(nodes.map(n => [n.id, n]));
   const worse = (a, b) => RANK[a] >= RANK[b] ? a : b;
@@ -62,6 +81,8 @@ function summary(nodes) {
   const spare = own.filter(n => n.state === 'err' && n.backup).map(n => n.label + '没取到，用了' + n.backup), more = warn.length + spare.length;
   if (bad.length) return ['err', '链路报警：' + bad.length + ' 处断了（' + bad.join('、') + '）' + (more ? '，另有 ' + more + ' 处要注意' : '')];
   if (more) return ['warn', spare.concat(warn.length ? [warn.length + ' 处要注意（' + warn.join('、') + '）'] : []).join('；')];
+  const hub = nodes.find(n => n.kind === 'hub');
+  if (hub && own.every(n => n.id === 'list' || n.state === 'idle')) return ['idle', hub.pause || '等待取数'];
   if (own.length && own.every(n => n.state === 'idle')) return ['idle', '等待取数'];
   return ['ok', '链路正常'];
 }
@@ -77,7 +98,7 @@ function words(box, model) {
 
 function items(nodes) {
   return nodes.filter(n => n.kind !== 'hub').map(n => '<li class="s-' + n.state + '"><span class="d"></span><span><strong>' + esc(n.label) + '</strong> ' +
-    WORD[n.state] + (n.detail ? ' · ' + esc(n.detail) : '') + '</span></li>').join('');
+    esc(n.word || WORD[n.state]) + (n.detail ? ' · ' + esc(n.detail) : '') + '</span></li>').join('');
 }
 
 // —— 透视投影：绕竖轴转 yaw、再绕横轴转 pitch，相机在 dist 远处 ——
@@ -102,7 +123,7 @@ class Scene {
     this.ctx = this.cv.getContext('2d');
     this.cap = box.querySelector('.v3-cap');
     this.hint = this.cap ? this.cap.textContent : '';
-    this.yaw = -0.4; this.pitch = 0.8; this.t0 = performance.now(); this.rest = 0; this.pick = null; this.marks = [];
+    this.yaw = -0.14; this.pitch = 1.04; this.t0 = performance.now(); this.rest = 0; this.pick = null; this.marks = [];
     this.visible = true; this.raf = 0; this.last = 0;
     this.font = getComputedStyle(document.body).fontFamily;
     this.bind();
@@ -174,8 +195,8 @@ class Scene {
   }
   say() {
     if (!this.cap) return;
-    const m = this.pick && this.find(this.pick.id);
-    this.cap.textContent = m ? m.text : this.hint + (this.extra || '');
+    const m = this.pick && (this.view ? this.view.nodes.find(n => n.id === this.pick.id) : this.find(this.pick.id));
+    this.cap.textContent = m ? (this.view ? m.label + ' · ' + (m.word || WORD[m.state]) + (m.detail ? ' · ' + m.detail : '') : m.text) : this.hint + (this.extra || '');
     this.cap.classList.toggle('on', !!m);
   }
   kick() {
@@ -188,7 +209,7 @@ class Scene {
     if (this.moving() && t > this.rest) {
       if (this.home === undefined || this.homeYaw !== this.yaw) { this.home = this.yaw; this.sway = 0; }
       this.sway += Math.min(64, t - (this.last || t)) * 0.0004;
-      this.yaw = this.homeYaw = this.home + Math.sin(this.sway) * (this.model.kind === 'links' ? 0.12 : 0.05);
+      this.yaw = this.homeYaw = this.home + Math.sin(this.sway) * (this.model.kind === 'links' ? 0.08 : 0.05);
     }
     this.last = t;
     this.draw((t - this.t0) / 1000);
@@ -206,10 +227,18 @@ class Scene {
     g.clearRect(0, 0, w, h);
     this.marks = [];
     if (this.model.kind === 'links') {
-      const P = camera(w, h, this.yaw, this.pitch, this.R, 0.5, w < 520 ? 0.82 : 1);
+      const P = camera(w, h, this.yaw, this.pitch, this.R, 0.47, 0.91);
       this.floor(g, P);
       this.links(g, P, sec, w);
     } else this.bars(g, w, h);
+  }
+  // 柱子图上面那行图例：有柱子截断时写出纵轴顶，没有就藏起来（每帧都会调，没变就不动 DOM）
+  cutNote(top) {
+    const el = this.box.querySelector('.v3-cut');
+    if (!el || el.dataset.top === String(top)) return;
+    el.dataset.top = String(top);
+    el.hidden = top === null;
+    el.textContent = top === null ? '' : '带断口的超过 ' + top + ' 家，截短了画，顶上是实际数';
   }
   label(g, s, x, y, size, color, align, weight) {
     g.font = (weight || 400) + ' ' + size + 'px ' + this.font;
@@ -240,10 +269,10 @@ class Scene {
     }
   }
   links(g, P, sec, w) {
-    const {nodes, edges} = this.view, small = w < 520;
+    const {nodes, edges} = this.view;
     for (const l of this.model.layers || []) {
       const p = P(l.pos);
-      this.text(g, l.label, p.x, p.y, 11, INK.layer);
+      if (p.x > 26 && p.x < w - 26 && p.y < this.cv.clientHeight - 38) this.text(g, l.label, p.x, p.y, 11, INK.layer);
     }
     const items = [];
     for (const e of edges) {
@@ -252,7 +281,7 @@ class Scene {
     }
     for (const n of nodes) {
       const p = P(n.pos);
-      items.push({z: p.z, draw: () => this.node(g, n, p, sec, small)});
+      items.push({z: p.z, draw: () => this.node(g, n, p, sec, w)});
     }
     items.sort((x, y) => y.z - x.z).forEach(it => it.draw());
   }
@@ -279,7 +308,7 @@ class Scene {
       }
     }
   }
-  node(g, n, p, sec, small) {
+  node(g, n, p, sec, w) {
     const hub = n.kind === 'hub', c = hub ? COLOR.hub : COLOR[n.state], r = (hub ? 13 : 9.5) * p.s;
     const picked = this.pick && this.pick.id === n.id;
     if (n.state === 'err' || picked) {
@@ -292,9 +321,11 @@ class Scene {
     g.fillStyle = grd;
     g.beginPath(); g.arc(p.x, p.y, r, 0, 6.283); g.fill();
     if (picked) { g.strokeStyle = INK.ring; g.lineWidth = 1.5; g.stroke(); }
-    const size = small ? 10.5 : 11.5;
-    this.text(g, n.label, p.x, p.y + r + 10, size, n.state === 'err' ? INK.err : INK.text);
-    this.marks.push({id: n.id, x: p.x, y: p.y, text: n.label + ' · ' + WORD[n.state] + (n.detail ? ' · ' + n.detail : '')});
+    const size = w < 520 ? 10.5 : 11.5;
+    const label = n.kind === 'out' ? n.label.split(' ')[0] : n.label;
+    const inset = size * label.length / 2 + 4;
+    this.text(g, label, Math.max(inset, Math.min(w - inset, p.x)), p.y + r + 10, size, n.state === 'err' ? INK.err : INK.text);
+    this.marks.push({id: n.id, x: p.x, y: p.y});
   }
   // —— 柱子图：一天一组、三根并排站成一排（不会前排挡后排），站在一块底板上，后墙画刻度；整张图自己居中铺满画布 ——
   bars(g, w, h) {
@@ -307,14 +338,17 @@ class Scene {
     const n = cols.length, k = rows.length;
     let peak = 0;
     for (const r of rows) for (const v of r.values) if (v > peak) peak = v;
-    const {step, top} = ticks(peak);
+    // 特别高的几天截断画：纵轴按其余天里最高的取整，高过纵轴顶的柱子画到顶上面一点（roof）、中间留断口
+    const base = clipAt(rows, n), {step, top} = ticks(base === null ? peak : base), over = peak > top;
+    this.cutNote(over ? top : null);
     // 世界坐标：一组占 1 宽，柱子截面是正方形；高度按画布的宽高比定，铺满时不扁也不瘦
     const cw = 0.2, gap = 0.035, span = k * cw + (k - 1) * gap, H = Math.max(1.4, n * h / w * 0.82), D = 0.34;
+    const roof = over ? H * 1.07 : H;
     // 底板左边多留一点，后墙的刻度数不被第一组柱子挡住；相机放远一些，近大远小不那么明显，底边不歪
     const xL = -n / 2 - 0.3, xR = n / 2 + 0.1, x0 = -n / 2, yOf = v => v / top * H;
     const C = camera(1, 1, this.yaw, this.pitch, Math.max(n / 2, H) * 1.8, 0.5, 1);
     let x1 = Infinity, x2 = -Infinity, y1 = Infinity, y2 = -Infinity;
-    for (const x of [xL, xR]) for (const y of [0, H]) for (const z of [-D, D]) {
+    for (const x of [xL, xR]) for (const y of [0, roof]) for (const z of [-D, D]) {
       const q = C([x, y, z]);
       x1 = Math.min(x1, q.x); x2 = Math.max(x2, q.x); y1 = Math.min(y1, q.y); y2 = Math.max(y2, q.y);
     }
@@ -336,9 +370,13 @@ class Scene {
     // 柱子：远的先画
     const items = [], pick = this.pick && this.pick.id, tops = [];
     rows.forEach((row, j) => row.values.forEach((v, i) => {
-      const x = x0 + i + 0.5 - span / 2 + cw / 2 + j * (cw + gap), miss = v === null || v === undefined;
-      const hgt = miss ? H * 0.06 : Math.max(H * 0.006, yOf(v)), id = (i + skip) + ':' + j, a = P([x, hgt, -cw / 2]), b = P([x, 0, -cw / 2]);
-      items.push({z: P([x, hgt / 2, 0]).z, draw: () => this.box3(g, P, x, cw, hgt, INK.fill[row.color] || COLOR[row.color], miss, pick === id)});
+      const x = x0 + i + 0.5 - span / 2 + cw / 2 + j * (cw + gap), miss = v === null || v === undefined, cut = !miss && v > top;
+      const hgt = miss ? H * 0.06 : cut ? roof : Math.max(H * 0.006, yOf(v)), id = (i + skip) + ':' + j, a = P([x, hgt, -cw / 2]), b = P([x, 0, -cw / 2]);
+      const fill = INK.fill[row.color] || COLOR[row.color], sel = pick === id;
+      // 截断的柱子分两段：下段到纵轴顶的 80%，上段从 88% 到 roof，中间的缝表示省掉了一截
+      items.push({z: P([x, hgt / 2, 0]).z, draw: () => cut
+        ? (this.box3(g, P, x, cw, H * 0.8, fill, false, sel, 0, hgt), this.box3(g, P, x, cw, hgt, fill, false, sel, H * 0.88))
+        : this.box3(g, P, x, cw, hgt, fill, miss, sel)});
       this.marks.push({id, x: a.x, y: a.y, y0: b.y, r: Math.max(8, (P([x + cw / 2, 0, -cw / 2]).x - b.x) + 4),
                        text: cols[i] + ' ' + row.label + ' ' + (miss ? '没取到' : v + ' 家')});
       const back = P([x, hgt, cw / 2]);     // 数写在顶面后沿上方，宽画布上顶面高，写在前沿会压住顶面
@@ -367,16 +405,17 @@ class Scene {
       this.label(g, cols[i], p.x, p.y + 13, small ? 10 : 11, INK.dim);
     }
   }
-  box3(g, P, x, cw, hgt, c, miss, picked) {
+  // 柱子从 y0 画到 hgt；正面的明暗按整根（0 到 full）算，截断柱的两段颜色接得上
+  box3(g, P, x, cw, hgt, c, miss, picked, y0 = 0, full = hgt) {
     const X = [x - cw / 2, x + cw / 2], Z = [-cw / 2, cw / 2];
     const v = (i, y, k) => P([X[i], y, Z[k]]);
     const base = picked ? mix(c, 0.18) : c;
     const faces = [
       {pts: [v(0, hgt, 0), v(1, hgt, 0), v(1, hgt, 1), v(0, hgt, 1)], fill: mix(base, 0.3)},     // 顶
-      {pts: [v(0, 0, 0), v(1, 0, 0), v(1, hgt, 0), v(0, hgt, 0)], fill: 'front'},              // 前
-      {pts: [v(0, 0, 1), v(0, 0, 0), v(0, hgt, 0), v(0, hgt, 1)], fill: mix(base, -0.3)},     // 左
-      {pts: [v(1, 0, 0), v(1, 0, 1), v(1, hgt, 1), v(1, hgt, 0)], fill: mix(base, -0.3)},     // 右
-      {pts: [v(1, 0, 1), v(0, 0, 1), v(0, hgt, 1), v(1, hgt, 1)], fill: mix(base, -0.45)}];   // 后
+      {pts: [v(0, y0, 0), v(1, y0, 0), v(1, hgt, 0), v(0, hgt, 0)], fill: 'front'},            // 前
+      {pts: [v(0, y0, 1), v(0, y0, 0), v(0, hgt, 0), v(0, hgt, 1)], fill: mix(base, -0.3)},   // 左
+      {pts: [v(1, y0, 0), v(1, y0, 1), v(1, hgt, 1), v(1, hgt, 0)], fill: mix(base, -0.3)},   // 右
+      {pts: [v(1, y0, 1), v(0, y0, 1), v(0, hgt, 1), v(1, hgt, 1)], fill: mix(base, -0.45)}]; // 后
     // 凸的盒子：远的面先画、近的面盖上去，不用判断正反面
     for (const f of faces) f.z = f.pts.reduce((n, q) => n + q.z, 0) / 4;
     faces.sort((a, b) => b.z - a.z);
@@ -391,7 +430,7 @@ class Scene {
       }
       let fill = f.fill;
       if (fill === 'front') {      // 正面上亮下暗一点，像有顶光
-        fill = g.createLinearGradient(0, p[2].y, 0, p[0].y);
+        fill = g.createLinearGradient(0, v(1, full, 0).y, 0, v(0, 0, 0).y);
         fill.addColorStop(0, base); fill.addColorStop(1, mix(base, -0.16));
       }
       // 用同色细描一圈，盖住面和面之间抗锯齿留下的缝
@@ -418,7 +457,7 @@ function show(box, model) {
   s.set(model);
 }
 
-window.V3 = {show, prep, summary};
+window.V3 = {show, prep, summary, clipAt, ticks};
 // 页面开着时系统换了浅色 / 深色：换一套字色，重画一帧（不动的画面不会自己重画）
 if (lightQ && lightQ.addEventListener) lightQ.addEventListener('change', () => {
   INK = INKS[lightQ.matches ? 'light' : 'dark'];

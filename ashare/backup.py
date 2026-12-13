@@ -18,16 +18,17 @@ DAILY = {'market.csv','picks.csv','summary.json','zt.csv','zb.csv','dt.csv','yzt
 
 
 def _paper_files():
-    root = paths.DATA / 'paper'
-    files = [root / name for name in ('account.json', 'ledger.json', 'settled.csv', 'corrections.csv')]
-    files.extend(root.glob('inputs/????-??-??/manifest.json'))
-    files.extend(p for p in root.glob('orders/*.json')
-                 if re.fullmatch(r'\d{4}-\d\d-\d\d(?:\.receipt)?\.json', p.name))
+    files = []
+    for root in (paths.DATA / 'paper', paths.DATA / 'paper-a2'):
+        files.extend(root / name for name in ('account.json', 'ledger.json', 'settled.csv', 'corrections.csv'))
+        files.extend(root.glob('inputs/????-??-??/manifest.json'))
+        files.extend(p for p in root.glob('orders/*.json')
+                     if re.fullmatch(r'\d{4}-\d\d-\d\d(?:\.receipt)?\.json', p.name))
     return files
 
 
-def sync_paper(log):
-    if not (paths.DATA / 'backup_enabled').is_file():
+def sync_paper(log, folder='paper'):
+    if not paths.PUSH_ENABLED or not (paths.DATA / 'backup_enabled').is_file():
         return {'pushed': False, 'commit': None, 'error': '没开备份'}
     repo = paths.DATA / 'backup'
     git = partial(online._git, cwd=repo)
@@ -39,22 +40,23 @@ def sync_paper(log):
             git('remote', 'add', 'origin', REMOTE)
         online._check_remote(git, REMOTE)
         files = []
+        # 只带本账户的文件：另一个账户的文件读不到或正在写，都不该耽误这张单的时间凭证；日终备份再带全
         for src in _paper_files():
-            if src.is_file() and src.resolve() == src.absolute():
+            if src.is_relative_to(paths.DATA / folder) and src.is_file() and src.resolve() == src.absolute():
                 rel = src.relative_to(paths.DATA)
                 dst = repo / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(src, dst)
                 files.append(rel.as_posix())
-        day = max(Path(p).stem for p in files if re.fullmatch(r'paper/orders/[\d-]{10}\.json', p))
+        order = max(p for p in files if re.fullmatch(rf'{re.escape(folder)}/orders/[\d-]{{10}}\.json', p))
+        day = Path(order).stem
         online._check_index(git, files)
         git('-c', 'core.autocrlf=false', 'add', '--', *files)  # 保留锁单原件的换行字节。
         online._check_index(git, files)
         if git('diff', '--cached', '--quiet', '--', *files, check=False).returncode:
-            git('commit', '-q', '-m', f'模拟单 {day}')
+            git('commit', '-q', '-m', f'模拟单 A2 {day}' if folder == 'paper-a2' else f'模拟单 {day}')
         # 推送失败时本地提交还在，之后 auction、midday、close 等命令末尾的 sync 会补推；记下提交号，好去 GitHub 上核对补推时间
         commit = git('rev-parse', 'HEAD').stdout.strip()
-        order = f'paper/orders/{day}.json'
         blob = git('hash-object', '--no-filters', str(paths.DATA/order)).stdout.strip()
         if git('rev-parse', f'{commit}:{order}').stdout.strip() != blob:
             raise ValueError('本地提交中的订单与原件不符')
@@ -69,6 +71,8 @@ def sync_paper(log):
 
 
 def sync(log, day=None, *, note=False):
+    if not paths.PUSH_ENABLED:
+        return
     repo = paths.DATA / 'backup'
     if not (paths.DATA / 'backup_enabled').is_file():
         if day is not None:

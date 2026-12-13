@@ -259,8 +259,8 @@ def _s(key):
 
 FIRST_COLS = [('名称', 'name', _s('name')), ('代码', 'code', lambda r: r['code'][2:]),
               ('行业', 'industry', _s('industry')),
-              ('涨停原因', 'reason', lambda r: r.get('reason', '') or ''),
-              ('最靠前概念', 'top_concept', lambda r: r.get('top_concept', '') or ''),
+              ('涨停原因', 'reason', lambda r: r['reason'] if isinstance(r.get('reason'), str) else ''),
+              ('最靠前概念', 'top_concept', lambda r: r['top_concept'] if isinstance(r.get('top_concept'), str) else ''),
               ('首封', 'first_seal', _s('first_seal')),
               ('炸板', 'breaks', lambda r: _num(r['breaks'], '{:.0f}')), ('封单', 'seal_fund', lambda r: _amt(r['seal_fund'])),
               ('成交额', 'amount', lambda r: _amt(r['amount'])), ('换手', 'turnover', lambda r: _num(r['turnover'], '{:.1f}%')),
@@ -290,8 +290,8 @@ TRACK_NOTE = ('记账固定用一种做法，为了前后可比一直不变（�
               '名单出来后的下一个交易日开盘买入；第 2 天起盘中跌到 -7% 止损，收盘涨停就继续拿，'
               '否则当天收盘卖。「买入当天收盘」是未扣成本的浮盈，其余收益已扣 0.3%。'
               '对照取名单出现日所有符合条件的主板股。只数按股次累计，收益和比例先按当天有结果的股票平均，再按天平均。')
-SINA_NOTE = '今天的个股主力净额取自新浪（东财没取到）。口径和东财不同，只能比较同一天的个股，不算主板和行业合计。'
-NOTES = ['情绪：昨天涨停的今天平均涨 ≥2% 且炸板率 ≤30% 记「偏强」；平均为负或炸板率 ≥45% 记「偏弱」；其余「一般」。',
+SINA_NOTE = '今天的个股主力净额取自新浪。口径和东财不同，只能比较同一天的个股，不算主板和行业合计。'
+NOTES = ['情绪只看昨日涨停股今天的平均涨跌幅和今天的炸板率。平均涨幅 ≥2% 且炸板率 ≤30% 记「偏强」；平均为负或炸板率 ≥45% 记「偏弱」；其余「一般」，缺数记「不明」。主板中长期走势另看市场宽度。',
          '「上午/下午」：上午取 11:35 那次快照的主力净额，下午 = 全天减上午。东财和新浪混用时不拆分。个股缺数记「—」，不当成 0；'
          '主板合计要九成八以上的票有午间数才拆（午间快照里没有的多半是上午停牌，按 0 算）。',
          '只看沪深主板（600/601/603/605/000/001/002/003），去掉 ST 和刚上市的新股。',
@@ -481,9 +481,10 @@ def _history(h: pd.DataFrame | None) -> list[str]:
     line = '2019 年以来按同样规则：' + '，'.join(parts) + '。'
     if (vs := vs_random(h)) is not None:
         better, worse = vs
-        line += (f"明显好过「随便买一只」的：{'、'.join(better)}。" if better else '没有一个名单明显好过「随便买一只」。')
+        line += (f"按笔均值比随机对照高至少 0.5 个百分点的：{'、'.join(better)}。" if better else '没有名单的按笔均值比随机对照高出 0.5 个百分点。')
         if worse:
-            line += f"比随便买还差的：{'、'.join(worse)}。"
+            line += f"均值低于对照的：{'、'.join(worse)}。"
+        line += '两组信号日和笔数不同，0.5 个百分点是展示门槛，不是显著性检验。'
     return [line + '名单只是帮你缩小范围，本身不是买入理由；详见 复盘/体检.md。']
 
 
@@ -601,9 +602,60 @@ def _industry_section(ind5):
     return out + ['']
 
 
+def flow_note(s):
+    count, total = s.get('flow_count'), s.get('flow_total')
+    coverage = f'个股资金 {count}/{total} 只，' if count and total else ''
+    if s.get('flow_source') == '新浪':
+        return coverage + '新浪个股净额不算主板合计'
+    return coverage + '未达主板合计覆盖要求' if coverage else '这天没有资金数据'
+
+
+def list_changes(s, lists, prior, previous, pool):
+    """按代码核对相邻两次完整收盘名单；盘口各字段独立计数，0 次开板也算有数。"""
+    today = pd.concat([df.assign(list=k) for k, df in lists.items()], ignore_index=True)
+    sealed = today[today['list'].isin(('first', 'ladder'))]['code'].drop_duplicates()
+    n = len(sealed)
+    coverage = '涨停池没取到，封板数据不可核对'
+    if pool is not None and 'zt' not in s.get('pool_missing', []):
+        z = pool.drop_duplicates('code').set_index('code').reindex(index=sealed,
+            columns=['first_seal', 'last_seal', 'breaks', 'seal_fund'])
+        first, last = (z[k].astype(str).str.fullmatch(r'(?:09|10|11|13|14|15):[0-5]\d').sum()
+                       for k in ('first_seal', 'last_seal'))
+        breaks, funds = (pd.to_numeric(z[k], errors='coerce') for k in ('breaks', 'seal_fund'))
+        valid = breaks.ge(0) & breaks.mod(1).eq(0)
+        coverage = (f'封板数据 · 首封 {first}/{n} · 末封 {last}/{n} · 炸板次数 {valid.sum()}/{n}'
+                    f'（未开板 {breaks.eq(0).sum()} 只）· 封单额 {(funds.ge(0) & funds.lt(float("inf"))).sum()}/{n}'
+                    if n else '当日没有涨停股')
+    result = dict(coverage=coverage, caption='缺相邻交易日完整名单，变化不可比', groups={})
+    if (previous is None or not prior or prior['day'] != s.get('previous_day')
+            or not {'code', 'list', 'name'} <= set(previous)):
+        return result
+    for summary, frame in ((s, today), (prior, previous)):
+        count = frame.loc[frame['list'].isin(('first', 'ladder')), 'code'].nunique()
+        if ('zt' in summary.get('pool_missing', []) or summary.get('missing_bar_days')
+                or count != summary.get('zt') or not frame['list'].isin(LIST_TITLES).all()):
+            return result
+    def membership(frame):
+        return {code: '/'.join(LIST_TITLES[k] for k in LIST_TITLES if k in keys)
+                for code, keys in frame.groupby('code', sort=False)['list'].agg(set).items()}
+
+    old, new = membership(previous), membership(today)
+    names = dict(zip(previous.code, previous.name)) | dict(zip(today.code, today.name))
+    groups = {'新进': [], '换榜': [], '退出': []}
+    for code in dict.fromkeys([*new, *old]):
+        if new.get(code) == old.get(code):
+            continue
+        kind = '退出' if code not in new else '新进' if code not in old else '换榜'
+        change = ' → '.join(v[code] for v in (old, new) if code in v)
+        groups[kind].append((code, names[code] if pd.notna(names[code]) else code, change))
+    result.update(caption=f'较 {prior["day"][5:]} · ' + ' · '.join(f'{k} {len(v)}' for k, v in groups.items()),
+                  groups=groups)
+    return result
+
+
 def daily(s: dict, trend: list[dict], lists: dict, track_summary, generated: datetime,
           auction: list[str] | None = None, history: pd.DataFrame | None = None,
-          rule_res: pd.DataFrame | None = None, fate=None, ind5=None, theme5=None) -> str:
+          rule_res: pd.DataFrame | None = None, fate=None, ind5=None, theme5=None, changes=None) -> str:
     L = [f"# {_day(s['day'])} 主板复盘", '']
     if auction:
         L += auction
@@ -620,7 +672,7 @@ def daily(s: dict, trend: list[dict], lists: dict, track_summary, generated: dat
             line += f"（上午 {s['net_am']:+.0f} 亿，下午 {_num(s.get('net_pm'), '{:+.0f} 亿')}）"
         L += [f'{line}；{breadth}，{amount}。']
     else:
-        note = '新浪个股净额不算主板合计' if s.get('flow_source') == '新浪' else '全天没有资金数据'
+        note = flow_note(s)
         L += [f'{breadth}，{amount}。没有主板主力净额（{note}）。']
     if s.get('source'):
         L += [f"注意：{s['source']}。"]
@@ -635,6 +687,11 @@ def daily(s: dict, trend: list[dict], lists: dict, track_summary, generated: dat
         if s.get(key):
             L += [title + '：' + '，'.join(f'{k} {v:+.1f}亿' for k, v in s[key]), '']
     L += ['## 明天可以看的', '']
+    if changes:
+        L += [changes['caption'], '', changes['coverage'], '']
+        for key, items in changes['groups'].items():
+            if items:
+                L += [key + '：' + '、'.join(f'{name} {code[2:]}（{change}）' for code, name, change in items), '']
     if s.get('flow_source') == '新浪':
         L += [SINA_NOTE, '']
     for key, cols, name, how in LISTS:

@@ -1,7 +1,96 @@
 
 (() => {
   const nav = document.querySelector('nav.site'), box = nav && nav.querySelector('.side-toc');
+  const views = nav?.querySelector('.views');
+  if (!views) return;
+  const extra = document.createElement('details');
+  extra.className = 'more-views';
+  extra.innerHTML = '<summary>更多</summary><div class="tool-list"></div>';
+  const tools = extra.lastElementChild;
+  const names = {明日:'明日候选', 决策:'投资决策', 模拟:'模拟账户', 体检:'名单体检', 规则:'规则实验', 因子:'因子研究'};
+  const wide = matchMedia('(min-width:1240px),(min-width:800px) and (hover:hover) and (pointer:fine)');
+  function group() {
+    for (const link of views.querySelectorAll(':scope > a')) {
+      const name = names[link.dataset.v];
+      if (!name) continue;
+      link.textContent = name;
+      tools.append(link);
+    }
+    extra.hidden = !tools.querySelector(document.documentElement.classList.contains('embed') ? 'a:not(.local)' : 'a');
+    extra.classList.toggle('current', !!tools.querySelector('[aria-current=page]'));
+  }
+  views.append(extra);
+  group();
+  const layout = () => { extra.open = wide.matches && extra.classList.contains('current'); };
+  layout();
+  wide.addEventListener('change', layout);
+  // 线上路由会补齐旧存档缺少的链接，并在外层切换当前页。
+  new MutationObserver(group).observe(views, {childList:true, subtree:true, attributes:true, attributeFilter:['aria-current']});
+  document.addEventListener('click', e => {
+    if (!wide.matches && (!extra.contains(e.target) || e.target.closest('a'))) extra.open = false;
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && extra.open && !wide.matches) {
+      extra.open = false;
+      extra.firstElementChild.focus();
+    }
+  });
+  extra.addEventListener('focusout', e => {
+    if (e.relatedTarget && !extra.contains(e.relatedTarget) && !wide.matches) extra.open = false;
+  });
+  const page = views.querySelector('[aria-current=page]')?.dataset.v;
+  // 手机上滚过标题后，顶栏仍能辨认当前栏目，尤其是从「更多」打开的页面。
+  const brand = nav.querySelector('.brand'), phone = matchMedia('(max-width:640px)');
+  if (brand && page) {
+    const title = brand.textContent;
+    const label = () => { brand.textContent = phone.matches ? `${title} · ${names[page] || page}` : title; };
+    label();
+    phone.addEventListener('change', label);
+  }
   if (!box) return;
+  const secondary = {
+    复盘: 'ladder fate relay hot trend rules track notes',
+    盘中: 'list links notes',
+    明日: 'audit env why track ledger notes',
+    历史: 'duel mine links status',
+    因子: 'market library combos attribution method',
+    模拟: 'rank both trades orders rules'
+  };
+  function fold(heading, nodes) {
+    const details = document.createElement('details'), summary = document.createElement('summary');
+    details.className = 'fold';
+    heading.before(details);
+    summary.append(heading);
+    details.append(summary, ...nodes);
+  }
+  for (const key of secondary[page]?.split(' ') || []) {
+    for (const id of page === '模拟' ? ['p-'+key, 'a2-'+key] : [key]) {
+      const section = document.getElementById(id), heading = section?.querySelector(':scope > h2');
+      if (heading) fold(heading, [...section.children].filter(child => child !== heading));
+    }
+  }
+  const doc = document.querySelector('article.doc');
+  if (doc) {
+    for (const heading of doc.querySelectorAll(':scope > h2')) {
+      if (page === '体检' && heading.id === 's1') continue;
+      const nodes = [];
+      for (let el = heading.nextElementSibling; el && el.tagName !== 'H2'; el = el.nextElementSibling) nodes.push(el);
+      fold(heading, nodes);
+    }
+  }
+  // 页内链接、浏览器前进后退、线上 srcdoc 都要先展开目标，再定位。
+  function reveal(hash) {
+    const target = document.getElementById(hash.slice(1));
+    if (!target) return;
+    const details = target.closest('details.fold') || target.querySelector(':scope > details.fold');
+    if (details) details.open = true;
+  }
+  document.addEventListener('click', e => {
+    const a = e.target.closest('a[href^="#"]');
+    if (a) reveal(a.getAttribute('href'));
+  }, true);
+  addEventListener('hashchange', () => reveal(location.hash));
+  reveal(location.hash);
   const btn = nav.querySelector('.toc-btn');
   const items = [...box.querySelectorAll('a[href^="#"]')].map(a => ({a, el: document.getElementById(a.getAttribute('href').slice(1))}));
   let shown = [];
@@ -35,7 +124,7 @@
   const open = on => { nav.classList.toggle('open', on); btn.setAttribute('aria-expanded', String(on)); };
   btn.addEventListener('click', () => open(!nav.classList.contains('open')));
   box.addEventListener('click', e => { if (e.target.closest('a')) open(false); });
-  document.addEventListener('click', e => { if (!nav.contains(e.target)) open(false); });
+  document.addEventListener('click', e => { if (!nav.contains(e.target) || views.contains(e.target)) open(false); });
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && nav.classList.contains('open')) { open(false); btn.focus(); }
   });

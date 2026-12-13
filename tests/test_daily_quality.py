@@ -172,9 +172,10 @@ def test_old_pool_cannot_rename_stock(env):
 def test_previous_verified_pool_and_dt_source(env):
     f=daily._features(bars.load()); d=HIST[-1]; prev=HIST[-2]
     f=f[~((f.date==prev)&(f.code==CODES[0]))].copy(); f.loc[f.date==d,'dt']=True
-    prior=_snap().iloc[:1].assign(boards=1); prior_day=date.fromisoformat(prev)
+    prior_day=date.fromisoformat(prev)
+    prior=_snap(prior_day).iloc[:1].assign(boards=1)
     daily._write_csv(prior,paths.day_dir(prior_day)/'zt.csv')
-    pool=dict(yzt=prior.assign(y_boards=1,pct=3.82),dt=prior.iloc[:0]); r=daily.process_day(date.fromisoformat(d),f,pools=pool)
+    pool=dict(yzt=prior.assign(trade_date=d,y_boards=1,pct=3.82),dt=prior.iloc[:0]); r=daily.process_day(date.fromisoformat(d),f,pools=pool)
     assert r['summary']['y_zt_avg']==3.82 and r['fate'].fate.item()=='其他'
     assert r['summary']['fate_dt_source']=='跌停池'
 

@@ -12,7 +12,7 @@ import os
 import numpy as np
 import pandas as pd
 
-from . import bars, board, paths, patterns
+from . import bars, board, paths, patterns, sources
 
 PICK_COLS = ['date', 'list', 'code', 'name', 'industry', 'boards', 'net_main', 'net_am', 'net_pm']
 GAP_ORDER = ['低开', '平开', '高开', '大幅高开']
@@ -32,7 +32,7 @@ def gap_label(g: float) -> str:
 def flow_label(am, pm) -> str:
     if pd.isna(am) or pd.isna(pm):
         return ''
-    return f"上午{'进' if am > 0 else '出'}下午{'进' if pm > 0 else '出'}"
+    return f"上午{'进' if am > 0 else '出' if am < 0 else '平'}下午{'进' if pm > 0 else '出' if pm < 0 else '平'}"
 
 
 def _write(df: pd.DataFrame, path) -> None:
@@ -130,7 +130,9 @@ def _baseline(f, dates, info):
         day_names = group.code.map(names)
         snapshot = paths.DAILY / day / 'market.csv'
         if snapshot.is_file():
-            snap = pd.read_csv(snapshot, usecols=['code', 'name']).drop_duplicates('code', keep='last')
+            snap = sources.saved_table(snapshot)
+            if snap is None or snap.empty or 'name' not in snap:
+                continue  # 这天有存档但无法核实当时的名称，跳过该日对照
             day_names = group.code.map(snap.set_index('code').name).fillna(day_names)
         indices.extend(group.index[day_names.fillna('').map(board.tradable_name)])
     if not indices:

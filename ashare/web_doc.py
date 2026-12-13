@@ -85,8 +85,7 @@ def md_html(md: str) -> tuple[str, str, list[tuple[str, str]]]:
 
 
 DOC_NOTE = {'体检': '四种买点 2019 年以来按固定规则买卖的历史表现。历史统计，不是买入信号。',
-            '规则': '各种买法、卖法、止损按情况分开的历史检验，按保守口径算（每笔成本 0.3%，低吸要穿价）。'
-                    '「待验证」「观察对象」都只是历史筛选的结果，不是买入信号。'}
+            '规则': '每笔扣 0.3% 成本，低吸要穿价。「待验证」指历史初筛达标；「观察对象」单独跟踪，不代表达标。'}
 
 
 def doc_page(kind: str, md: str, generated: datetime) -> str:
@@ -95,6 +94,11 @@ def doc_page(kind: str, md: str, generated: datetime) -> str:
 
     title, html, toc = md_html(md)
     title = title or kind
+    if kind == '体检' and toc:
+        intro, marker, results = html.partition('<h2 id="s1">')
+        date_line, _, method = intro.partition('\n')
+        html = (date_line + '<details class="doc-method"><summary>买卖规则与样本口径</summary>'
+                + method + '</details>' + marker + results)
     body = (f'<header class="top"><div><h1>{_e(title)}</h1><p>{_e(DOC_NOTE.get(kind, ""))}</p></div>'
             f'<p class="meta">网页生成于 {generated:%m-%d %H:%M}</p></header>'
             f'<article class="doc">{html}</article>')

@@ -239,14 +239,16 @@ def test_history_line_compares_with_random():
     h = pd.DataFrame({'list': ['top', 'ladder', 'first', 'all'], 'n': [10, 10, 10, 10], 'done': [9, 9, 9, 9],
                       'rule': [0.8, -1.12, -0.3, -0.02], 'win': [42, 37, 42, 46]})
     line = report._history(h)[0]
-    assert '明显好过「随便买一只」的：最高板' in line and '比随便买还差的：连板、首板。' in line   # 差不到 0.5 也要列
+    assert '高至少 0.5 个百分点的：最高板' in line and '均值低于对照的：连板、首板。' in line
+    assert '不是显著性检验' in line
     assert '首板' in line.split('。')[0]
-    assert '没有一个名单明显好过' in report._history(h[h['list'] != 'top'])[0]
+    assert '没有名单的按笔均值比随机对照高出 0.5 个百分点' in report._history(h[h['list'] != 'top'])[0]
 
 
 def _rule(**kw):
     r = dict(setup='pullback', kind='mood', cond='偏强', entry='dip', exit='weak', stop=-0.1, stable=True, sure=True,
-             score=0.8, early=0.8, late=1.1, base_early=0.68, base_late=0.36, win=52.0, hold=1.1)
+             score=0.8, early=0.8, late=1.1, paired_early=0.74, paired_late=1.06,
+             base_early=0.68, base_late=0.36, win=52.0, hold=1.1)
     return r | kw
 
 
@@ -255,7 +257,7 @@ def test_daily_report_lists_rules_for_todays_mood():
                         _rule(setup='first', entry='close', sure=False, score=2.0),   # 尾盘排板：盘后已经过去，不列
                         _rule(setup='ladder', cond='偏弱')])
     out = '\n'.join(report._rules_today(res, '偏强'))
-    assert '次日回落 3% 低吸，不涨停就收盘卖，止损 10%：2019–22 +0.80%' in out
+    assert '次日回落 3% 低吸，不涨停就收盘卖，止损 10%：同日配对，2019–22 +0.74%、2023–26 +1.06%' in out
     assert '次日涨停时打板＊' in out and '当天尾盘买' not in out and '＊ = 要按涨停价成交' in out
     assert '- 其余（最高板、连板、放量突破、' in out and '**连板**' not in out
     none = report._rules_today(res, '一般')                              # 都没有：一行带过，不逐张列「没有」
@@ -385,6 +387,40 @@ def test_web_auction_section():
     assert '<span class="up">+3.20%</span>' in out and '<span class="down">-2.50%</span>' in out
     assert '乙&amp;' in out and '一共 5 只' in out and '高开：次日开盘买' in out
     assert '都没有竞价数据' in web.auction_section('2026-03-02', rows.iloc[:0])
+
+
+def test_changes_deduplicate_switches_and_distinguish_missing_from_zero():
+    old = pd.DataFrame([dict(code='sz000001', name='甲', list='first'), dict(code='sz000002', name='乙', list='breakout')])
+    prior, today = dict(day='2026-12-10', zt=1), dict(previous_day='2026-12-10', zt=2)
+    lists = {'ladder': old.iloc[:1], 'first': pd.DataFrame([dict(code='sh600003', name='丙')])}
+    pool = pd.DataFrame([dict(code='sz000001', first_seal='09:25', breaks=0), dict(code='sh600003', breaks=np.nan)])
+    res = report.list_changes(today, lists, prior, old, pool)
+    assert '新进 1 · 换榜 1 · 退出 1' in res['caption']
+    assert '炸板次数 1/2（未开板 1 只）' in res['coverage']
+    assert '首板 → 连板' in web._changes(res) and '#stock-sz000002' not in web._changes(res)
+    assert not report.list_changes(today, lists, dict(prior, pool_missing=['zt']), old, pool)['groups']
+    assert '1/50' in report.flow_note(dict(flow_count=1, flow_total=50))
+
+
+def test_auction_rows_carry_plan_mark_slots():
+    # 9:26 的预案标记只读竞价价、涨幅、是否开在涨停价；没有竞价价的旧存档不写 0
+    rows = pd.DataFrame({'list': ['first', 'first'], 'code': ['sz000001', 'sz000002'], 'name': ['甲', '乙'],
+                         'pct': [3.2, np.nan], 'amount': [2e7, 1e7], 'ratio': [0.05, np.nan],
+                         'label': ['高开', None], 'close': [10.5, np.nan], 'at_limit': [True, np.nan]})
+    out = web.auction_section('2026-03-02', rows)
+    assert 'data-p="10.50"' in out and 'data-pct="3.20"' in out and 'data-limit="1"' in out
+    assert 'data-p=""' in out and 'data-plan-code="sz000001"' in out
+    assert 'data-day="2026-03-02"' in out and 'data-limit=""' in out
+    assert out.count('class="auc-plan"') == 2
+
+
+def test_lock_dialog_has_plan_editor():
+    out = web._lock({'day': '2026-03-02'})
+    assert 'id="lock-plans"' in out and '建仓预案' in out
+    raw = re.search(r'<script type="application/json" id="plan-enums">(.*?)</script>', out, re.S).group(1)
+    enums = json.loads(raw)
+    assert set(enums) == {'mood', 'trigger', 'giveup'}
+    assert enums['trigger']['dip'] == '回落 3% 低吸' and enums['giveup']['one_word'] == '一字板就放弃'
 
 
 def test_auction_tiers_use_whole_last_night_list():

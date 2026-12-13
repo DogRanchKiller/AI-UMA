@@ -19,6 +19,26 @@ def test_parse_sina_flow():
             sources.parse_sina_flow(bad)
 
 
+def test_conflicting_flow_is_unknown_even_across_pages(monkeypatch):
+    row = dict(symbol='sh600001', trade='10', amount='100000', netamount='3400')
+    other = dict(row, netamount='-3400')
+    for pair in ([row, other], [other, row]):
+        assert sources.parse_sina_flow(pair).net_main.isna().all()
+    page = [row, other] + [dict(row, symbol=f'sh{600002+i}') for i in range(998)]
+    replies = iter([page, [row, dict(other, symbol='sh600002'), dict(row, symbol='sh600003')]])
+
+    def get(*args, **kwargs):
+        response = requests.Response()
+        response.status_code, response._content = 200, json.dumps(next(replies)).encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, 'get', get)
+    monkeypatch.setattr(sources.time, 'sleep', lambda _: None)
+    net = sources.sina_flow().set_index('code').net_main
+    assert net.index.is_unique and set(net[net.isna()].index) == {'sh600001', 'sh600002'}
+    assert net['sh600003'] == 3400
+
+
 @pytest.mark.parametrize('end', [b'null', b'', b'""', b'[]'])
 def test_sina_flow_paging_and_retry(monkeypatch, end):
     page = [{'symbol': f'sh{600000+i}', 'trade': '1', 'amount': '1', 'netamount': '0'} for i in range(1000)]

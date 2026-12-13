@@ -12,6 +12,7 @@ import json
 import pandas as pd
 
 from . import board, paths
+from .sources import saved_table
 
 TIERS = (('首板', 1, 1), ('2 板', 2, 2), ('3 板及以上', 3, 99))
 WINDOW = 5
@@ -24,19 +25,23 @@ NOTE = ('只数是昨天这一档的非 ST 主板股里、今天有成交的（�
 
 
 def _csv(path) -> pd.DataFrame | None:
-    if not path.is_file():
-        return None
-    try:
-        return pd.read_csv(path, dtype={'code': str})
-    except pd.errors.EmptyDataError:
-        return None
+    frame = saved_table(path)
+    if frame is not None and path.name == 'market.csv' and {'open', 'high', 'low', 'close'} <= set(frame):
+        prices = frame[['open', 'high', 'low', 'close']].apply(pd.to_numeric, errors='coerce')
+        valid = (prices.low.gt(0) & prices.high.lt(float('inf')) & prices.open.between(prices.low, prices.high)
+                 & prices.close.between(prices.low, prices.high))
+        frame.loc[~valid, ['open', 'high', 'close']] = float('nan')
+        if 'pct' in frame:
+            frame.loc[~valid, 'pct'] = float('nan')
+    return frame
 
 
 def _summary(day: str) -> dict | None:
     path = paths.day_dir(day) / 'summary.json'
     try:
-        return json.loads(path.read_text(encoding='utf-8')) if path.is_file() else None
-    except ValueError:
+        s = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else None
+        return s if isinstance(s, dict) and s.get('day', day) == day else None
+    except (OSError, ValueError):
         return None
 
 
@@ -76,7 +81,7 @@ def _names(day: str, *frames) -> pd.Series:
     names = pd.Series(dtype=str)
     for frame in (*frames, _csv(paths.day_dir(day) / 'market.csv')):
         if frame is not None and 'name' in frame and len(frame):
-            got = frame.dropna(subset=['name']).drop_duplicates('code', keep='last').set_index('code')['name']
+            got = frame.dropna(subset=['name']).set_index('code')['name']
             names = got.astype(str).combine_first(names)
     return names
 
@@ -103,7 +108,7 @@ def _evidence(day: str, traded: dict | None, *pools) -> set | None:
 
 def _eligible(day: str, pool: pd.DataFrame) -> pd.DataFrame:
     """那天涨停池里按那天名称算的非 ST 主板股，板数转成数。"""
-    pool = pool.drop_duplicates('code').assign(boards=lambda d: pd.to_numeric(d['boards'], errors='coerce'))
+    pool = pool.assign(boards=lambda d: pd.to_numeric(d['boards'], errors='coerce'))
     return pool.loc[_tradable(pool['code'], _names(day, pool))]
 
 
@@ -193,12 +198,11 @@ def _sealed_vs_broken(day: str, calendar=(), traded=None) -> dict | None:
         return None
     if set(y_zt['code']) & set(y_zb['code']):              # 昨天两池矛盾，两组分不开
         return None
-    pct = market.drop_duplicates('code').set_index('code')['pct']
+    pct = pd.to_numeric(market.set_index('code')['pct'], errors='coerce')
     pct = pct[pct.between(-float('inf'), float('inf'), inclusive='neither')]
     today = _names(day)
     out = {}
     for key, pool in (('sealed', y_zt), ('broken', y_zb)):
-        pool = pool.drop_duplicates('code')
         codes = pool.loc[_tradable(pool['code'], _names(prev, pool)), 'code']
         codes = codes[~codes.isin(today.index) | _tradable(codes, today)]
         got = pct.reindex(codes).dropna()
@@ -240,7 +244,8 @@ def _broken_top(day: str, calendar=(), traded=None) -> dict | None:
         frame = _csv(paths.day_dir(where) / file)
         if frame is None or 'pct' not in frame:
             return pd.Series(float('nan'), index=rows.index)
-        return rows['code'].map(frame.drop_duplicates('code').set_index('code')['pct'])
+        values = pd.to_numeric(frame.set_index('code')['pct'], errors='coerce')
+        return rows['code'].map(values.replace([float('inf'), -float('inf')], float('nan')))
 
     today = _pool(day, 'zt')
     sealed = rows['code'].isin(set(today['code'])) if today is not None else pd.Series(None, index=rows.index, dtype=object)

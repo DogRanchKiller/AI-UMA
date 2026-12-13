@@ -1,0 +1,18 @@
+#company .metrics small{display:block;color:var(--text2);font-size:13px;font-weight:400;margin-top:5px}
+#company .panel,#company .co-line{margin-top:14px}
+#company .co-line+.co-line,#company .co-time li+li{padding-top:14px;border-top:1px solid var(--line)}
+#company .co-time{padding:0;margin:0;list-style:none}
+#company .co-time li{margin-bottom:14px}
+#company :is(.co-time,.co-line) p{margin:4px 0;color:var(--text2);font-size:13px}
+#company .co-time .note,#company .co-line .note{color:var(--text3)}
+#company .co-calc>p:first-of-type{font-size:14px;color:var(--text2)}
+#company .tbl th.name{font-weight:500;white-space:normal;min-width:7em;max-width:14em;overflow-wrap:anywhere}
+#company #co-json{display:block;margin-top:6px;font-family:var(--mono)}
+#company :is(#co-status,#co-result):not(:empty){margin-block:10px;color:var(--accent)}
+#company h3 small{min-width:0}
+@media(max-width:520px){
+  #company .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  #company .metrics>div>b{font-size:17px}
+  #company .actions{gap:8px}
+  #company .actions .more{padding-inline:10px}
+}

@@ -180,7 +180,7 @@ def _finished(log, result, msg):
 
 
 def retry_pending(log):
-    if not paths.SITE_KEY.is_file():
+    if not paths.PUSH_ENABLED or not paths.SITE_KEY.is_file():
         return
     try:
         if (paths.DATA/'online_repack.pending').exists():
@@ -223,8 +223,10 @@ def site_files(data: dict, pages: dict | None, key: bytes, salt: str, iterations
 def publish(data: dict, log, pages: dict | None = None) -> bool:
     """加密写进仓库副本，提交并推送。没设密码就不发；出错只记日志，不抛出。返回是否推送成功。
 
-    pages：页面名 → 整页 HTML（复盘、历史、体检、规则），用同一把钥匙加密成 pages.json，线上页点开对应栏目时才取。
+    pages：栏目名 → 整页 HTML，用同一把钥匙加密成 pages.json，线上页点开对应栏目时才取。
     """
+    if not paths.PUSH_ENABLED:
+        return _finished(log, 'skip', '独立目录试跑，仅生成本地页面')
     if not paths.SITE_KEY.exists():
         return _finished(log, 'skip', '线上页没设密码，没有更新（设密码：python -m ashare password）')
     try:

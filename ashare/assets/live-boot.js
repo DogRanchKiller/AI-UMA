@@ -75,12 +75,13 @@ function take(box, data) {
   const pagesChanged = !S.data || S.data.pages_v !== data.pages_v;   // pages_v：pages.json 内容的摘要
   Object.assign(S, {box, data, dataError: '', sent: box.sent});
   if (pagesChanged) S.pagesStale = true;
-  if (changed) run('quotes');        // 换了一批名单（比如收盘后选出新的），马上取它们的行情
+  if (changed) autoRun('quotes');   // 换名单也遵守交易时段和上一轮安排的取数间隔
   if (pagesChanged && S.ready && S.view) route();   // 正看着别的栏目时换成新版
 }
 
 // 密码换过、或者记住的密钥解不开时回到密码框
 function gate(msg) {
+  if ($('book').open) $('book').close();
   Object.assign(S, {ready: false, key: null, keyFor: '', box: null, pages: null, view: ''});
   try { localStorage.removeItem(KEY_STORE); } catch (e) { /* 同上 */ }
   $('view').hidden = true;
@@ -140,12 +141,13 @@ function start() {
   S.ready = true;
   if (CFG.online) { $('gate').hidden = true; $('app').hidden = false; route(); }
   render();
-  refreshAll();
+  for (const k in LOADERS) autoRun(k);
   if (!S.timer) S.timer = setInterval(tick, 5e3);
 }
 
-// —— 线上版的其余栏目：复盘、历史、体检、规则整页加密在 pages.json，第一次点开时取，解开后放进 iframe ——
-const VIEWS = [...document.querySelectorAll('.site a[data-v]')].map(a => a.dataset.v);
+// —— 线上版的其余栏目整页加密在 pages.json，第一次点开时取，解开后放进 iframe ——
+const viewLinks = [...document.querySelectorAll('.site a[data-v]')];
+const VIEWS = viewLinks.map(a => a.dataset.v);
 let pagesLoad = null;
 
 function viewName() {
@@ -198,13 +200,15 @@ function back(w, k) {
 
 async function route() {
   const v = S.ready ? viewName() : '盘中';
-  document.querySelectorAll('.site a[data-v]').forEach(a => {
+  if (v !== '盘中' && $('book').open) $('book').close();
+  viewLinks.forEach(a => {
     if (a.dataset.v === v) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   });
   const view = $('view'), f = $('view-f'), msg = $('view-msg');
   $('main').hidden = v !== '盘中';
   view.hidden = v === '盘中';
-  if (v === '盘中') { document.title = '盘中'; return; }
+  document.title = v;
+  if (v === '盘中') return;
   if (S.view === v && !S.pagesStale && !f.hidden) return;     // iframe 里就是这一页
   // iframe 里的页面自带栏目，显示时铺满窗口；取数中或取不到时让出外层的栏目，好切到别处
   const frame = on => { f.hidden = !on; view.classList.toggle('wait', !on); };
@@ -243,10 +247,20 @@ async function route() {
   frame(true);
   msg.textContent = '';
   S.view = v;
-  document.title = v;
 }
 
 if (CFG.online) {
+  // 存档的复盘等页面可能早于新增栏目。只给嵌入页补缺少的入口和图标。
+  $('view-f').addEventListener('load', () => {
+    const nav = $('view-f').contentDocument.querySelector('.site .views');
+    if (!nav) return;
+    for (const a of viewLinks) {
+      if (nav.querySelector(`[data-v="${a.dataset.v}"]`)) continue;
+      const link = a.cloneNode(true), style = getComputedStyle(a);
+      for (const key of ['--ico', '--tile']) link.style.setProperty(key, style.getPropertyValue(key));
+      nav.append(link);
+    }
+  });
   addEventListener('hashchange', () => { if (S.ready) route(); });
   $('view').addEventListener('click', e => {
     if (e.target.id === 'view-retry') { S.pagesStale = true; route(); }
@@ -260,6 +274,7 @@ async function boot() {
   if (!CFG.online) {
     const el = $('page-data');
     S.data = el ? JSON.parse(el.textContent) : null;
+    S.watch.start();
     return start();
   }
   if (!(window.isSecureContext && window.crypto && crypto.subtle)) {

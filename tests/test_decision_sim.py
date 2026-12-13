@@ -1,0 +1,260 @@
+import json
+from datetime import datetime
+
+import pytest
+
+from ashare import decision_auto as auto, decision_sim as sim, paths
+
+
+A, B = 'sh600001', 'sz000001'
+FRI, MON, TUE, WED = '2026-12-11', '2026-12-14', '2026-12-15', '2026-12-16'
+
+
+@pytest.fixture(autouse=True)
+def local(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, 'DATA', tmp_path)
+    monkeypatch.setattr(paths, 'DAILY', tmp_path/'daily')
+
+
+def desk(day, close=10):
+    q = dict(name='甲', industry='银行', pct=10, close=close, ma20=9, ma60=8, r20=13, peer20=5,
+             atr=.5, vx=1.2, lists='首板', new60=False, retest=False)
+    report = dict(period='2026-09-30', published='2026-10-30', profit=1e8)
+    feed = dict(complete=True, updated=day+'T16:35', reports={A:report}, values={A:dict(pe=16,pb=2)}, news={A:dict(rows=[])})
+    return dict(day=day, fallback=False, candidates=[A], stocks={A:q}, feed=feed,
+                flows={A:dict(net=1e7, amount=1e8, floatEstimate=1e9)},
+                overhead={A:dict(days=120, above=0, wall=None)},
+                breadth=dict(n=1, above20=1, above60=1, high60=1, low60=0), allocation=dict(funds=[]))
+
+
+def run(d, at='21:00', update=True):
+    return sim.report(d, update=update, now=datetime.fromisoformat(d['day']+'T'+at+'+08:00'))
+
+
+def market(day, prior, op, close):
+    folder = paths.day_dir(day)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder/'market.csv').write_text('trade_date,code,name,preclose,open,high,low,close,volume\n'
+        f'{day},{A},甲,{prior},{op},{max(op,close)},{min(op,close)},{close},2000\n', encoding='utf8')
+    return folder
+
+
+def test_preview_expiry_coverage_and_missing():
+    d = desk(FRI)
+    assert run(d, '16:35')['plan']['target'] == MON
+    assert not run(d, update=False)['plan'].get('sealed')
+    late = sim.report(d, update=True, now=datetime.fromisoformat(MON+'T09:01+08:00'))
+    assert late['issue'] and late['plan']['rows'][0]['qty'] == 0
+    assert not sim._root().exists()
+    d['feed']['news'][A]['rows'] = [dict(day=MON, title='未来公告')]
+    assert run(d, update=False)['plan']['counts'] == {'待核':1}
+    d['feed']['news'][A]['rows'] = [dict(day=FRI, title='股东减持')]
+    assert run(d, update=False)['plan']['counts'] == {'等待':1}
+    assert run(desk('2026-12-31'))['issue']
+    assert not sim._root().exists()
+
+
+def test_forward_only_fills_blocked_exit_and_replay():
+    d = desk(FRI)
+    plan = run(d)['plan']
+    assert plan['rows'][0]['budget'] == 204502 and sim.watch(MON) == [A]
+    d['flows'][A]['net'] = -1
+    assert run(d)['plan'] == plan
+    assert run(desk(MON))['issue'] and not sim.watch(TUE)
+    folder = market(MON, 10, 10, 9.3)
+    (folder/'auction.csv').write_text(f'code,pct\n{A},0\n',encoding='utf8')
+    slot = paths.DATA/'minute'/MON/'slots'
+    slot.mkdir(parents=True)
+    (slot/'0930.json').write_text(json.dumps(dict(day=MON,minute='09:30',rows={A:dict(price=10,issues=[])})))
+    m = run(desk(MON, 9.3))
+    assert m['account']['cash'] == 1799498 and m['equity'] == 1985498
+    assert m['history'][0]['checks'][A] == dict(auction=0,samples=1,low=10,high=10)
+    assert m['plan']['rows'][0]['action'] == '清仓'
+    assert run(desk(MON, 9.3)) == m
+    market(TUE, 9.3, 8.37, 8.5)
+    t = run(desk(TUE, 8.5))
+    assert t['history'][0]['trades'][0]['reason'] == '开盘跌停'
+    assert t['plan']['rows'][0]['qty'] == 200 and t['comparison'][0]['n'] == 0
+    market(WED, 8.5, 8.6, 8.8)
+    w = run(desk(WED, 8.8))
+    assert w['fills'] == 2 and not w['account']['positions'] and w['fees'] == 1090
+    assert w['equity'] == 1970910 and w['realized'] == -29090
+    assert run(desk(WED, 8.8), update=False) == w
+
+
+@pytest.mark.parametrize('op,reason', [(11,'开盘涨停'), (10.21,'开盘超出预案区间'), (0,'停牌、缺档或报价不适用')])
+def test_no_fill(op,reason):
+    run(desk(FRI))
+    folder = market(MON,10,op,10)
+    with (folder/'market.csv').open('a',encoding='utf8') as f:
+        f.write(f'{MON},{B},乙,12,12,12,12,12,1000\n')
+    result = run(desk(MON))
+    assert result['history'][0]['trades'][0]['reason'] == reason
+    assert result['equity'] == 2000000 and not result['fills']
+
+
+def test_budget_sector_and_partial_exit():
+    d = desk(FRI)
+    d['candidates'].append(B)
+    d['stocks'][B] = dict(d['stocks'][A], name='乙')
+    d['breadth'].update(n=2, above20=2, above60=2)
+    d['flows'][B] = dict(d['flows'][A], net=1e6)
+    d['overhead'][B] = d['overhead'][A]
+    for key in ('reports','values','news'):
+        d['feed'][key][B] = d['feed'][key][A]
+    p = run(d)['plan']
+    assert p['counts'] == {'建仓':1, '等待':1} and '行业' in p['rows'][1]['reason']
+    market(MON,10,10.2,10.3)
+    m = desk(MON,10.3)
+    m['feed']['complete'] = False
+    assert run(m,'16:35')['plan']['counts'] == {'持有':1}
+    m['feed']['complete'] = True
+    m['breadth']['above20'] = 0
+    assert run(m)['plan']['rows'][0]['qty'] == 100
+    market(TUE,10.3,10.5,10.4)
+    t = run(desk(TUE,10.4))
+    assert t['account']['positions'][A]['qty'] == 100
+    assert t['comparison'][0]['n'] == 1 and t['comparison'][0]['net'] == pytest.approx(1.906, abs=.01)
+    assert t['account']['cash'] + t['account']['positions'][A]['cost'] == auto.CAPITAL + t['realized']
+
+
+def test_cutoffs_and_partial_market_do_not_commit_wrong_day():
+    d = desk(FRI)
+    assert run(d, '14:59')['issue'] and not sim.watch(MON)
+    assert not run(d, '20:44')['plan'].get('sealed')
+    plan = run(d, '20:45')['plan']
+    late = sim.report(d, update=True, now=datetime.fromisoformat(MON+'T01:25+00:00'))
+    assert late['plan'] == plan and '开盘已过' in late['status'] and not late['sessions']
+    folder = market(MON,10,10,10)
+    summary = folder/'summary.json'
+    summary.write_text(json.dumps(dict(day=MON,partial_snapshot=True)))
+    assert run(desk(MON))['issue'] and not sim.watch(TUE)
+    assert not (sim._root()/'book'/f'{MON}.json').exists()
+    summary.write_text(json.dumps(dict(day=MON,partial_snapshot=False)))
+    assert run(desk(MON))['fills'] == 1
+
+
+def test_add_once_then_exit_with_missing_fundamentals():
+    run(desk(FRI))
+    market(MON,10,10,10.7)
+    d = desk(MON,10.7)
+    d['stocks'][A]['new60'] = True
+    add = run(d)['plan']
+    assert add['counts'] == {'加仓':1} and add['rows'][0]['qty'] == 100
+    assert add['risk']['weight'] == 16.26  # 3,273 元 / 含买费净值 20,134.98 元
+    market(TUE,10.7,10.8,11.5)
+    d = desk(TUE,11.5)
+    d['stocks'][A]['new60'] = True
+    result = run(d)
+    pos = result['account']['positions'][A]
+    assert pos['qty'] == 300 and pos['added'] and pos['stop'] == 1004
+    assert result['plan']['counts'] == {'持有':1}
+    market(WED,11.5,11.4,11.3)
+    d = desk(WED,11.3)
+    d['feed']['reports'].clear()
+    row = run(d)['plan']['rows'][0]
+    assert row['action'] == '清仓' and row['qty'] == 300 and '可见财报' in row['missing']
+
+
+def test_gap_after_no_fill_keeps_comparison_horizon_and_allows_next_plan():
+    run(desk(FRI))
+    market(MON,10,10.3,10.5)
+    result = run(desk(MON,10.5),'16:35')
+    assert result['history'][0]['trades'][0]['opening'] == 1030
+    market(WED,10.5,10.6,10.7)
+    result = run(desk(WED,10.7))
+    assert not result['issue'] and result['plan'].get('sealed')
+    assert result['comparison'] == [dict(days=1,group='买入未成交',n=0,total=1,sessions=0,net=None)]
+
+
+def test_open_position_stops_on_market_gap_and_rejects_changed_basis():
+    run(desk(FRI))
+    market(MON,10,10,10)
+    run(desk(MON),'16:35')
+    market(WED,9.5,9.5,9.6)
+    assert TUE in run(desk(WED,9.6))['issue']
+    market(TUE,9.4,9.5,9.5)
+    result = run(desk(WED,9.6))
+    assert result['equity'] is None and result['plan']['risk']['risk'] is None
+    assert result['plan']['counts'] == {'待核':1} and result['fills'] == 1
+
+
+def test_minute_capture_uses_only_sealed_codes(monkeypatch):
+    monkeypatch.setattr(sim.user_picks, '_downloads', lambda: None)
+    folder = paths.day_dir(MON)
+    folder.mkdir(parents=True)
+    (folder/'auction_picks.csv').write_text(f'list,code,name\nfirst,{B},乙\n',encoding='utf8')
+    run(desk(FRI),'16:35')
+    assert not sim.watch(MON)
+    run(desk(FRI))
+    clock = datetime.fromisoformat(MON+'T09:30+08:00')
+    plan = sim.minute._plan(clock.date(), scheduled=clock)
+    assert plan['codes'] == [A,B] and plan['extra'] == 1
+
+
+def test_entry_strength_divergence_stretched_peer_and_coverage():
+    d = desk(FRI)
+    d['flows'][A].update(am=7e6, pm=3e6, amAmount=95e6, floatValue=2e9)
+    d['stocks'][A].update(r20=41)
+    for code in ('sh600002','sh600003','sh600004','sh600005','sh600006'):
+        d['stocks'][code] = dict(d['stocks'][A], pct=-1)
+    d['breadth'].update(n=6, above20=6, above60=6)
+    r = run(d, update=False)['plan']['rows'][0]
+    assert r['qty'] == 0 and '行业偏弱' in r['reason'] and '不判加速' in r['entry']['pace']
+    assert r['entry']['size'] == .005 and r['entry']['share'] == .1
+    d['overhead'].clear()
+    assert run(d, update=False)['plan']['counts'] == {'待核':1}
+
+
+def test_wall_and_fees_can_veto_entry_without_preventing_exit():
+    d = desk(FRI)
+    d['overhead'][A].update(wall=11, above=30)
+    r = run(d, update=False)['plan']['rows'][0]
+    assert r['entry']['target'] == 1100 and r['entry']['gain'] < r['entry']['loss'] and not r['qty']
+    run(desk(FRI))
+    market(MON,10,10,9.2)
+    d = desk(MON,9.2)
+    d['overhead'].clear()
+    d['flows'].clear()
+    assert run(d)['plan']['counts'] == {'清仓':1}
+
+
+def test_strategy_first_and_one_choice_reject_absolute_net_ranking():
+    d = desk(FRI)
+    c = 'sz000002'
+    for code in (B,c):
+        d['candidates'].append(code)
+        d['stocks'][code] = dict(d['stocks'][A], name=code, industry=code)
+        d['overhead'][code] = d['overhead'][A]
+        for key in ('reports','values','news'):
+            d['feed'][key][code] = d['feed'][key][A]
+    d['stocks'][c].update(lists='', new60=True)
+    d['breadth'].update(n=3, above20=3, above60=1)
+    d['flows'][A].update(net=5e7, amount=1e9, floatEstimate=1e10, am=4e7, pm=1e7, amAmount=5e8)
+    d['flows'][B] = dict(net=2e7, amount=1e8, floatEstimate=1e9, am=5e6, pm=15e6, amAmount=5e7)
+    d['flows'][c] = dict(net=1e6, amount=1e8, floatEstimate=1e10)
+    d['stocks'][c].update(close=18, ma20=17, atr=.9)
+    d['stocks'][A].update(close=12, ma20=11, atr=.65)
+    plan = run(d)['plan']
+    assert plan['single'] == B
+    assert {r['code']:r['qty'] for r in plan['rows']} == {A:0,B:200,c:100}
+    # 先留出第二种策略的 1,836 元，再用剩余仓位给第一种补一手，两笔各收一次佣金。
+    assert plan['risk']['gross'] == 387600 and plan['risk']['reserved'] == 388604
+    assert plan['version'] == 2 and run(d)['plan'] == plan
+
+
+def test_old_seal_uses_identical_inputs_for_trial_and_keeps_original_orders():
+    d = desk(FRI)
+    original = run(d, update=False)['plan']
+    original.update(version=1, sealed=FRI+'T21:00:00+08:00',dataTime=d['feed']['updated'])
+    path = sim._root()/'plans'/f'{MON}.json'
+    sim._save(path, original)
+    before = path.read_bytes()
+    d['overhead'][A]['wall'] = 10.3
+    s = run(d)
+    assert s['trial']['counts'] == {'等待':1} and s['plan'] == original
+    assert sim.watch(MON) == [A] and path.read_bytes() == before
+    d['flows'][A]['net'] += 1
+    assert not run(d)['trial']
+    market(MON,10,10,10)
+    assert run(desk(MON))['fills'] == 1

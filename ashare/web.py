@@ -36,24 +36,38 @@ ALIGN = {'name': 'name', 'code': 'code', 'industry': 'ind', 'first_seal': 'c', '
          'reason': 'why', 'top_concept': 'ind'}   # 其余列是数字，右对齐
 
 
-PAGES = (('复盘', '最新.html'), ('盘中', '盘中.html'), ('历史', '历史.html'), ('体检', '体检.html'), ('规则', '规则.html'),
-         ('模拟', '模拟.html'))
-LOCAL_PAGES = set()   # 只在本机的栏目：线上版不放，放进线上 iframe 时也藏起来（.embed .local）。12-08 起模拟页也上线，现在没有
+PAGES = (('复盘', '最新.html'), ('盘中', '盘中.html'), ('发现', '发现.html'), ('历史', '历史.html'),
+         ('明日', '明日.html'), ('决策', '决策.html'), ('模拟', '模拟.html'), ('体检', '体检.html'),
+         ('规则', '规则.html'), ('因子', '因子研究.html'))
+LOCAL_PAGES = {'明日', '决策'}  # 线上版不放，放进线上 iframe 时也藏起来（.embed .local）
+COPY_PAGES = ('最新.html', '盘中.html', '历史.html', '体检.html', '规则.html')
 # viewport-fit=cover：iPhone 上页面铺到刘海和底部横条下面，靠 CSS 的 env(safe-area-inset-*) 让开
 VIEWPORT = '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">'
 # 各页侧边栏「本页」里的小节：(锚点, 名字)。页面里没有的那节（比如还没插进来的今早竞价）由 NAV_SCRIPT 藏起来
-RECAP_TOC = (('auction', '今早竞价'), ('mood', '今天情绪'), ('lists', '明天可以看的'), ('ladder', '连板梯队'),
-             ('fate', '昨天涨停的今天去哪了'), ('relay', '接力'), ('hot', '热点和主力资金'), ('trend', '近几个交易日'),
-             ('rules', '今天这种情绪下的做法'), ('track', '这些名单以前怎么样'), ('notes', '说明'))
+RECAP_TOC = (('auction', '今早竞价'), ('mood', '收盘概况'), ('lists', '候选名单'), ('ladder', '连板梯队'),
+             ('fate', '昨日涨停去向'), ('relay', '接力'), ('hot', '热点与资金'), ('trend', '近期走势'),
+             ('rules', '情绪与规则'), ('track', '名单表现'), ('notes', '说明'))
 # 线上版把这些页面用 srcdoc 放进铺满窗口的 iframe：页面自己认出来，藏起只在本机能打开的链接；
 # 栏目链接（data-v）改成切换外层的 #v=栏目；srcdoc 里的 #锚点 会按外层网址跳（iframe 里又载入一遍外层页），所以改成页内滚动
 EMBED = '<script>' + assets.text('embed.js') + '</script>\n'
 # 「本页」只列页面里有、而且没藏起来的小节（盘中页的点评、线上版输密码前的整页都可能藏着），滚动时标出看到哪一节
 NAV_SCRIPT = assets.text('nav.js')
+# 宽表格在窄屏能横向滚，但滚动区默认 Tab 到不了；只在真溢出时补 tabindex/role（见 a11y.js）
+A11Y_SCRIPT = assets.text('a11y.js')
 
 
 def _e(v) -> str:
     return escape(str(v))
+
+
+def copy_page(page, available):
+    """日期版可能保留旧导航，只去掉同步目录不提供的入口。"""
+    head, marker, tail = page.partition('<div class="views">')
+    links, end, body = tail.partition('</div>')
+    if not end:
+        return page
+    links = re.sub(r'<a href="([^"]+)"[^>]*>[^<]*</a>', lambda m: m[0] if m[1] in available else '', links)
+    return head + marker + links + end + body
 
 
 def nav(current: str, online: bool = False, toc=()) -> str:
@@ -68,15 +82,16 @@ def nav(current: str, online: bool = False, toc=()) -> str:
         links = ''.join(f'<a href="#{a}">{_e(t)}</a>' for a, t in toc)
         side = ('<button type="button" class="toc-btn" aria-expanded="false" aria-controls="side-toc">本页</button>'
                 f'<div class="side-toc" id="side-toc"><p class="side-h">本页</p>{links}</div>')
-    return (f'<nav class="site" aria-label="栏目"><div class="site-in"><p class="brand">沪深主板短线</p>'
-            f'<p class="side-h">栏目</p><div class="views">{items}</div>{side}</div></nav>\n')
+    return (f'<nav class="site" aria-label="栏目"><div class="site-in"><p class="brand">沪深主板</p>'
+            f'<p class="side-h">日常</p><div class="views">{items}</div>{side}</div></nav>\n')
 
 
-def _doc(title: str, body: str, script: str = '') -> str:
+def _doc(title: str, body: str, script: str = '', css: str = '') -> str:
     return ('<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
             f'{VIEWPORT}\n'
-            f'<title>{_e(title)}</title>\n{EMBED}<style>{CSS}{viz.CSS}</style>\n</head>\n<body>\n{body}'
-            f'<script>{NAV_SCRIPT}</script>\n' + (f'<script>{script}</script>\n' if script else '') + '</body>\n</html>\n')
+            f'<title>{_e(title)}</title>\n{EMBED}<style>{CSS}{viz.CSS}{css}</style>\n</head>\n<body>\n{body}'
+            f'<script>{NAV_SCRIPT}</script>\n<script>{A11Y_SCRIPT}</script>\n'
+            + (f'<script>{script}</script>\n' if script else '') + '</body>\n</html>\n')
 
 
 def _num_attr(v) -> str:
@@ -189,7 +204,7 @@ def _frame(head: str, shown: str, rest: str = '', n_rest: int = 0, tid: str = ''
 
 
 def _sort_head(cols) -> str:
-    return ''.join(f'<th scope="col" class="{ALIGN.get(key, "")}" aria-sort="none"><button type="button" data-sort="{i}">'
+    return ''.join(f'<th scope="col" class="{ALIGN.get(key, "")}" data-k="{key or "flow"}" aria-sort="none"><button type="button" data-sort="{i}">'
                    f'{_e(title)}</button></th>' for i, (title, key, _) in enumerate(cols))
 
 
@@ -211,12 +226,12 @@ def _section(sid: str, title: str, body: str, note: str = '') -> str:
     if not body:
         return ''
     small = f'<small>{note}</small>' if note else ''
-    return f'<section id="{sid}"><h2>{_e(title)}{small}</h2>{body}</section>'
+    return f'<section id="{sid}"><h2><span class="h2-t">{_e(title)}</span>{small}</h2>{body}</section>'
 
 
 def _header(title: str, generated: datetime) -> str:
-    return (f'<header class="top"><div><h1>{_e(title)}</h1>'
-            '<p>只整理行情、缩小范围，不替你下单，也不预测涨跌</p></div>'
+    day, _, label = title.rpartition(' ')
+    return (f'<header class="top recap-top"><h1>{_e(day)}<span> {_e(label)}</span></h1>'
             f'<p class="meta">生成于 {generated:%m-%d %H:%M}</p></header>')
 
 
@@ -254,8 +269,7 @@ def _hero(s: dict, ladder: pd.DataFrame, trend: list[dict], lists: dict | None =
         idx = f'<p class="idx">{idx}</p>'
     else:
         idx = f'<p class="idx">{_e(report.indices_text(s))}</p>'
-    mood = (f'<div class="mood {cls}"><span class="k">今天情绪</span>{idx}<strong>{_e(s["mood"])}</strong>'
-            f'<dl>{"".join(basis)}</dl><a href="#notes">怎么判断</a></div>')
+    mood = (f'<div class="mood {cls}"><span class="k">涨停接力</span><strong>{_e(s["mood"])}</strong>{idx}</div>')
 
     top = ladder.loc[ladder['boards'] == s['top_boards'], 'name'].tolist() if s['top_boards'] >= 2 else []
     net = _signed(s.get('net_main'), lambda v: f'{v:+.0f}亿')
@@ -265,7 +279,7 @@ def _hero(s: dict, ladder: pd.DataFrame, trend: list[dict], lists: dict | None =
     elif s.get('net_main') is not None:
         split = '上午 / 下午要 11:35 那次运行成功、取到主力净额才有'
     else:
-        split = '新浪个股净额不算主板合计' if s.get('flow_source') == '新浪' else '这天没有资金数据'
+        split = report.flow_note(s)
     # 家数是 None = 那个池子没取到，和 0 家分开写
     zb = f"炸板 {s['zb']} 家" if s.get('zb') is not None else '炸板家数没取到'
     dt = (f'<span class="down">{s["dt"]}</span>', '') if s.get('dt') is not None else ('—', '没取到')
@@ -283,8 +297,17 @@ def _hero(s: dict, ladder: pd.DataFrame, trend: list[dict], lists: dict | None =
         kpis += [('主力净额', net, split), updown]
     cells = ''.join(f'<div class="kpi{" " + k[3] if len(k) > 3 else ""}"><span class="k">{k[0]}</span><b>{k[1]}</b>'
                     f'<small>{_e(k[2])}</small></div>' for k in kpis)
-    return (f'<section id="mood" class="hero panel" aria-label="今天情绪">{mood}<div class="kpis">{cells}</div>'
-            f'{_days(trend, s["day"])}{_jump(lists)}</section>')
+    brief = ''.join(f'<div><span>{kpis[i][0]}</span><b>{kpis[i][1]}</b></div>' for i in (0, 1, 3, -1))
+    breadth = ''
+    if s.get('up') is not None and s.get('down') is not None and s['up'] + s['down'] > 0:
+        breadth = (f'<div class="breadth-strip" aria-hidden="true"><i class="up" style="flex:{s["up"]}"></i>'
+                   f'<i class="down" style="flex:{s["down"]}"></i></div>')
+    return (f'<section id="mood" class="hero" aria-label="今天情绪">{mood}<div class="close-stats">{brief}</div>{breadth}'
+            '<div class="close-tools"><details class="market-more"><summary>情绪依据与近况</summary>'
+            f'<dl>{"".join(basis)}</dl><a href="#notes">怎么判断</a><div class="kpis">{cells}</div>'
+            f'{_days(trend, s["day"])}{_jump(lists)}</details>'
+            '<div class="recap-research local" hidden><a data-shortcut="明日" hidden>明日候选</a>'
+            '<a data-shortcut="决策" hidden>仓位试算</a><a data-shortcut="发现" hidden>市场宽度</a></div></div></section>')
 
 
 def _jump(lists: dict | None) -> str:
@@ -293,7 +316,7 @@ def _jump(lists: dict | None) -> str:
         return ''
     items = ''.join(f'<button type="button" data-jump="{key}">{name}<b>{len(lists[key])}</b></button>'
                     for key, name in TAGS.items() if lists.get(key) is not None)
-    return f'<nav class="jump" aria-label="明天可以看的名单"><span class="k">明天可以看的</span>{items}</nav>'
+    return f'<nav class="jump" aria-label="明天可以看的名单"><span class="k">名单</span>{items}</nav>'
 
 
 def _trend(rows: list[dict]) -> str:
@@ -426,7 +449,7 @@ def _merged(lists: dict) -> pd.DataFrame:
     return m.drop_duplicates('code').assign(lists=lambda d: d['code'].map(tags)).reset_index(drop=True)
 
 
-def _lists(lists: dict, advice: bool = False) -> str:
+def _lists(lists: dict, advice: bool = False, blind=None) -> str:
     merged = _merged(lists)
     boxes = [('all', '全部', ALL_COLS, merged)] + [(key, TAGS[key], LIST_COLS[key], lists[key]) for key in TAGS]
     tabs = ''.join(f'<button type="button" role="tab" id="t-{key}" tabindex="{0 if key == "all" else -1}" data-tab="{key}" aria-controls="l-{key}" '
@@ -438,26 +461,34 @@ def _lists(lists: dict, advice: bool = False) -> str:
                                                              for k, n in inds.items())
     split = 'net_am' in merged and merged['net_am'].notna().any()     # 没有午间数时不给上午 / 下午两项
     flow_opts = ''.join(f'<option value="{k}">{v}</option>' for k, v in FLOW_FILTERS if split or '-' not in k)
+    match = ''
+    if blind:
+        state = '本晚已揭晓 · 再锁只作补记' if blind.get('revealed') else '机器已锁定'
+        match = ('<div class="duel-line"><b>人机选股</b>'
+                 f'<span id="duel-state" aria-live="polite">{state}</span>'
+                 '<a class="local" href="历史.html#duel">历史对账</a></div>')
     tools = (f'<div class="lt" id="lt"><div class="tabs" role="tablist" aria-label="名单">{tabs}</div>'
-             f'<div class="filters"><label><span class="sr">行业</span><select data-f="ind">{ind_opts}</select></label>'
+             '<label class="all-columns"><input type="checkbox">完整列</label>'
+             f'<details class="list-options"><summary>筛选与<span class="phone-sort">排序</span><span class="desk-copy">复制</span></summary><div class="filters"><label><span class="sr">行业</span><select data-f="ind">{ind_opts}</select></label>'
              f'<label><span class="sr">资金</span><select data-f="flow">{flow_opts}</select></label>'
              '<label class="q"><span class="sr">名称或代码</span><input type="search" data-f="q" placeholder="名称或代码" '
              'autocomplete="off"></label><button type="button" class="more" data-f="reset" hidden>清除筛选</button>'
-             '<button type="button" class="more" data-f="copy">复制代码</button></div>'
+             '<button type="button" class="more" data-f="copy">复制代码</button></div></details>'
              '<div class="picked" id="lt-picked" hidden><span id="lt-picked-n"></span>'
              '<span id="lt-picked-st" class="picked-st" aria-live="polite"></span>'
              '<button type="button" class="more" data-f="copy-picked">复制所选</button>'
              + ('<button type="button" class="more" data-f="advice" aria-haspopup="dialog">分析所选</button>' if advice else '')
              + '<button type="button" class="more" data-f="clear-picked">清空</button>'
              '<button type="button" class="more pri" data-f="lock" aria-haspopup="dialog" hidden>锁定今晚所选</button></div>'
-             '<p class="cnt" id="lt-cnt" aria-live="polite"></p><p class="cnt" id="lt-copy" aria-live="polite"></p></div>')
+             '<p class="cnt" id="lt-cnt" aria-live="polite"></p><p class="cnt" id="lt-copy" aria-live="polite"></p>'
+             '<p class="cnt phone-sort" id="lt-sort" aria-live="polite"></p></div>')
     out = [tools]
     for key, name, cols, df in boxes:
         body = _list_table(df, cols, f'l-{key}') if len(df) else '<p class="empty">今天没有。</p>'
         out.append(f'<div class="list" id="l-{key}" data-list="{key}" role="tabpanel" aria-labelledby="t-{key}"'
                    f'{"" if key == "all" else " hidden"}><h3>{name}<small>{len(df)} 只 · {LIST_HOW[key]}</small></h3>'
                    f'{body}</div>')
-    return ''.join(out)
+    return ''.join(out) + match
 
 
 FATES = ('连板', '炸板', '跌停', '其他', '停牌或缺行情')
@@ -751,7 +782,7 @@ def auction_section(day: str, rows: pd.DataFrame, hints: dict | None = None, tot
                                                          for k, c in cover.items()))
                  + '。没有可用报价的可能是停牌，也可能是没取到，不当成平开。</p>') if rows.empty else ''
     if rows.empty:
-        return (f'<section id="auction" class="auction">{head}'
+        return (f'<section id="auction" class="auction" data-day="{_e(day)}">{head}'
                 f'<p class="empty">{_e(st or "昨晚名单里的股票今早都没有竞价数据。")}</p>'
                 + ('' if hints else f'<p class="note">{_no_pass()}</p>') + '</section>')
     cols = ('<th scope="col" class="name">名称</th><th scope="col" class="code auc-wide">代码</th>'
@@ -763,9 +794,17 @@ def auction_section(day: str, rows: pd.DataFrame, hints: dict | None = None, tot
         for r in group.itertuples():
             code = _e(r.code[2:])
             label = _e(r.label) if isinstance(r.label, str) and r.label else '—'
-            limit = '<small class="auc-limit">涨停价</small>' if getattr(r, 'at_limit', False) == True else ''  # noqa: E712
+            flag = getattr(r, 'at_limit', None)
+            at = '' if pd.isna(flag) else '1' if flag else '0'
+            limit = '<small class="auc-limit">涨停价</small>' if at == '1' else ''
             ratio = report._num(r.ratio * 100, '{:.1f}%') if pd.notna(r.ratio) else '—'
-            trs.append(f'<tr><td class="name">{_e(r.name)}{limit}<small class="auc-picked" data-auction-code="{_e(r.code)}" hidden>已选</small>'
+            # data-p / data-pct / data-limit 给 SCRIPT 标预案用：9:26 只有竞价价和涨幅，没有开盘后的走势
+            price = getattr(r, 'close', None)
+            price = '' if price is None or pd.isna(price) else f'{float(price):.2f}'
+            pct = '' if pd.isna(r.pct) else f'{float(r.pct):.2f}'
+            trs.append(f'<tr data-p="{price}" data-pct="{pct}" data-limit="{at}"><td class="name">{_e(r.name)}{limit}'
+                       f'<small class="auc-picked" data-auction-code="{_e(r.code)}" hidden>已选</small>'
+                       f'<small class="auc-plan" data-plan-code="{_e(r.code)}" hidden></small>'
                        f'<small class="auc-compact">{code}</small></td><td class="code auc-wide">{code}</td>'
                        f'<td>{_signed(r.pct, report._pctv)}<small class="auc-compact">{label}</small></td>'
                        f'<td>{report.auction_amount(r.amount)}</td><td>{ratio}</td><td class="c auc-wide">'
@@ -790,11 +829,12 @@ def auction_section(day: str, rows: pd.DataFrame, hints: dict | None = None, tot
         out.append(f'<div class="hints"><h3>符合昨晚名单与情绪的已通过做法</h3><ul>{items}</ul></div>')
     else:
         out.append(f'<p class="note">{_no_pass()}</p>')
-    return f'<section id="auction" class="auction">{"".join(out)}</section>'
+    return f'<section id="auction" class="auction" data-day="{_e(day)}">{"".join(out)}</section>'
 
 
-def _lock(s: dict) -> str:
-    """「锁定今晚所选」的面板；勾了哪些、下载文件由 SCRIPT 管，这里只放「明天市场」四项和今天的读数。"""
+def _lock(s: dict, recent=(), advice=None, blind=None) -> str:
+    """锁定面板：手填与独立生成的两版共用勾选范围。"""
+    auto = user_picks.auto_version(s, recent, advice)
     rows = []
     for key, (title, field, eps, unit) in user_picks.MARKET.items():
         v = s.get(field)
@@ -802,20 +842,35 @@ def _lock(s: dict) -> str:
         rule = f'差 {eps} {unit}以内算平' if key == 'zt' else '差 5 个百分点以内算平' if unit == '%' else '一样才算平'
         opts = ''.join(f'<label><input type="radio" name="mk-{key}" value="{value}"{"" if value else " checked"}>'
                        f'<span>{text}</span></label>' for value, text in (('', '不填'), *user_picks.CALLS.items()))
-        rows.append(f'<div class="mk-row"><span>{title}<small>今天 {_e(today)} · {rule}</small></span>'
+        rows.append(f'<div class="mk-row" data-metric="{key}"><span>{title}<small>今天 {_e(today)} · {rule}</small></span>'
                     f'<span class="seg" role="radiogroup" aria-label="{title}">{opts}</span></div>')
-    return ('<dialog id="lock" class="card lock" aria-labelledby="lock-title"><div class="card-in">'
+    cutoff = user_picks._cutoff(s['day'], []).isoformat()
+    status = ''
+    if blind:
+        status = ('<div class="duel-lock"><b>人机选股</b> <span id="duel-lock-state"></span>'
+                  '<p class="muted">人机对账取揭晓前最后一份准时稿，揭晓后再锁只作补记。两版预案都用你勾的股票。</p></div>')
+    return (f'<dialog id="lock" class="card lock" aria-labelledby="lock-title" data-cutoff="{cutoff}"><div class="card-in">'
             '<div class="card-top"><div><h2 id="lock-title">锁定今晚所选</h2><p id="lock-sub" class="muted"></p></div>'
-            '<button type="button" class="x" data-close aria-label="关闭">×</button></div>'
-            '<p id="lock-picks" class="card-tags"></p>'
+            '<button type="button" class="x" data-close aria-label="关闭"><span aria-hidden="true">×</span></button></div>'
+            f'{status}<div class="plan-mode" role="group" aria-label="建仓预案视图">'
+            '<button type="button" data-mode="mine" aria-pressed="true">我的版本</button>'
+            '<button type="button" data-mode="auto" aria-pressed="false">自动版本</button>'
+            '<button type="button" data-mode="compare" aria-pressed="false">对照</button></div>'
+            '<div id="lock-plans" class="plan-list" aria-label="建仓预案" role="group"></div>'
+            '<div id="lock-readonly" hidden></div><div id="lock-inputs">'
             f'<fieldset class="mk"><legend>明天市场<small>可不填</small></legend>{"".join(rows)}</fieldset>'
-            '<label class="lock-note"><span>备注<small>可不填，只存在本机</small></span>'
-            '<textarea id="lock-text" maxlength="500" rows="3" placeholder="理由、什么情况算看错…"></textarea></label>'
-            '<p class="note">锁定会下载一个文件，电脑下一次盘后（15:40 或 18:00）从下载文件夹收进本机，'
-            '历史页「我的挑选」第二天起对账。下一个交易日 9:15 前可以再锁，以最后一次为准；9:15 以后锁的算补记。'
-            '手机上锁的文件要放进电脑的下载文件夹才算。</p>'
-            '<div class="lock-acts"><button type="button" class="more" data-close>取消</button>'
-            '<button type="button" class="more pri" data-lock-go>锁定并下载</button></div></div></dialog>\n')
+            '<label class="lock-note"><span>我的备注<small>随文件保存在本机</small></span>'
+            '<textarea id="lock-text" maxlength="500" rows="2" placeholder="理由、什么情况算看错…"></textarea></label></div>'
+            '<details class="lock-info"><summary>次日 9:15 前最后一份为准 · 两版一起保存</summary>'
+            '<p>手机文件需放进电脑下载文件夹。盘后收取，历史页对账；9:15 起算补记。竞价只核对当前浏览器里的价格条件。</p></details>'
+            '<div class="lock-acts"><label>主版本 <select id="lock-primary"><option value="mine">我的</option>'
+            '<option value="auto">自动</option></select></label>'
+            '<button type="button" class="more" data-close>关闭</button>'
+            '<button type="button" class="more pri" data-lock-go>锁定并下载</button></div></div></dialog>\n'
+            f'<script type="application/json" id="plan-auto">{_json(auto)}</script>\n'
+            '<script type="application/json" id="plan-enums">'
+            + _json(dict(mood=user_picks.MOOD_FLOOR, trigger=user_picks.PLAN_TRIGGERS,
+                         giveup=user_picks.PLAN_GIVEUP)) + '</script>\n')
 
 
 ADVICE_FLOW = {'东财': '资金是东财口径', '新浪': '资金是新浪口径（和东财不同）'}
@@ -827,24 +882,45 @@ def _advice_box(advice: dict, history: pd.DataFrame | None) -> str:
     if vs is None:
         checkup = '体检还没算，说不了这几种买点以前赚不赚钱。'
     elif vs[0]:
-        checkup = f"体检里次日开盘买、按规则卖，明显好过随便买一只的只有{'、'.join(vs[0])}。"
+        checkup = f"体检里次日开盘买、按规则卖，按笔均值比随机对照高至少 0.5 个百分点的只有{'、'.join(vs[0])}。"
     else:
-        checkup = '体检里四种买点次日开盘买、按规则卖，都没有明显好过随便买一只。'
+        checkup = '体检里次日开盘买、按规则卖，没有名单的按笔均值比随机对照高出 0.5 个百分点。'
     flow = ADVICE_FLOW.get(advice.get('flow'), '这天没有资金数据，没核对主力净流出')
     note = f"数据截至 {advice['day'][5:]} 收盘，{flow}。按你说过的买卖规则逐条核对，不是收益判断：{checkup}"
     return ('<dialog id="adv" class="card adv" aria-labelledby="adv-title"><div class="card-in">'
             '<div class="card-top"><div><h2 id="adv-title">分析所选</h2><p id="adv-sub" class="muted"></p></div>'
-            '<button type="button" class="x" data-close aria-label="关闭">×</button></div>'
-            '<form id="adv-add" class="adv-add"><label for="adv-code">加一只已持有的</label>'
-            '<input id="adv-code" type="text" maxlength="8" autocomplete="off" placeholder="代码或名称，如 600396">'
-            '<button type="submit" class="more">加上</button><p id="adv-add-st" class="cnt" aria-live="polite"></p></form>'
-            f'<div id="adv-list" class="adv-list"></div><p class="note">{_e(note)}</p></div></dialog>\n')
+            '<button type="button" class="x" data-close aria-label="关闭"><span aria-hidden="true">×</span></button></div>'
+            '<form id="adv-add" class="adv-add"><label for="adv-code">主板股票</label>'
+            '<input id="adv-code" type="text" autocomplete="off" placeholder="代码或名称，如 600396">'
+            '<button type="submit" class="more">查看</button><button type="submit" name="hold" class="more">加为持仓</button>'
+            '<p id="adv-add-st" class="cnt" aria-live="polite"></p></form>'
+            '<div id="adv-watch"></div>'
+            f'<p class="note">{_e(note)}</p><div id="adv-list" class="adv-list"></div></div></dialog>\n')
+
+
+def _changes(changes) -> str:
+    if not changes:
+        return ''
+    body = []
+    for kind, items in changes['groups'].items():
+        if not items:
+            continue
+        body.append(f'<h3>{kind}<small>{len(items)} 只</small></h3><ul>')
+        for code, name, text in items:
+            label = _e(name) + ' <small>' + _e(code[2:]) + '</small>'
+            if kind != '退出':
+                label = f'<a href="#stock-{_e(code)}">{label}</a>'
+            body.append(f'<li><span>{label}</span><span>{_e(text)}</span></li>')
+        body.append('</ul>')
+    caption = _e(changes['caption'])
+    return (f'<div class="list-delta"><details><summary>{caption}</summary>'
+            f'<p>{_e(changes["coverage"])}</p>{"".join(body)}</details></div>')
 
 
 def page(s: dict, trend: list[dict], lists: dict, track_summary, generated: datetime,
          history: pd.DataFrame | None = None, fate: pd.DataFrame | None = None,
          ind5: dict | None = None, cards: dict | None = None, theme5: dict | None = None,
-         seals: dict | None = None, advice: dict | None = None) -> str:
+         seals: dict | None = None, advice: dict | None = None, changes=None, blind=None) -> str:
     title = f"{report._day(s['day'])} 主板复盘"
     flow_note = f'<p class="note">{report.SINA_NOTE}</p>' if s.get('flow_source') == '新浪' else ''
     ladder = lists['ladder']
@@ -856,7 +932,8 @@ def page(s: dict, trend: list[dict], lists: dict, track_summary, generated: date
             f'<p class="warn">注意：{_e(s["source"])}。</p>' if s.get('source') else '',
             _hero(s, ladder, trend, lists),
             # 用户盘后要做的决定是「明天看哪几只」，名单紧跟情绪（MD 的顺序另有一套，内容一样）
-            _section('lists', '明天可以看的', flow_note + _lists(lists, bool(advice)), '名单只是把几千只缩到几十只，不是买入理由；点一行看走势'),
+            _section('lists', '候选名单', _changes(changes) + _lists(lists, bool(advice), blind) + flow_note,
+                     ('新浪资金 · ' if flow_note else '') + '仅缩小范围，不是买入理由'),
             _section('ladder', '连板梯队', _ladder(ladder), tiers),
             _section('fate', '昨天涨停的今天去哪了', _fate(s, fate), y_note),
             relay.SLOT,   # 晚间补充段只进最新版，日期版留空位（见 relay.py）
@@ -871,21 +948,24 @@ def page(s: dict, trend: list[dict], lists: dict, track_summary, generated: date
     data = (f'<script type="application/json" id="cards">{_json(_card_data(lists, fate, cards, seals))}</script>\n'
             '<script type="application/json" id="universe">'
             f'{_json(dict(day=s["day"], id=user_picks.universe_id(uni), lists=uni))}</script>\n')
+    if blind:
+        data += f'<script type="application/json" id="duel-seal">{_json(blind)}</script>\n'
     if advice:
         data += _advice_box(advice, history) + f'<script type="application/json" id="advice">{_json(advice)}</script>\n'
     return _doc(title, nav('复盘', toc=RECAP_TOC) + '<main class="wrap">\n' + '\n'.join(b for b in body if b)
-                + '\n</main>\n' + CARD + _lock(s) + data + (viz.tag() if trend else ''),
+                + '\n</main>\n' + CARD + _lock(s, trend, advice, blind) + data + (viz.tag() if trend else ''),
                 SCRIPT + CARD_SCRIPT + (ADVICE_SCRIPT if advice else ''))
 
 
 CARD = """<dialog id="card" class="card" aria-labelledby="card-name"><div class="card-in">
 <div class="card-top"><div><h2 id="card-name"></h2><p id="card-tags" class="card-tags"></p></div>
-<button type="button" class="x" data-close aria-label="关闭">×</button></div>
+<button type="button" class="x" data-close aria-label="关闭"><span aria-hidden="true">×</span></button></div>
 <div id="card-chart" class="card-chart"></div><p id="card-tip" class="card-tip"></p>
 <p class="legend"><i class="l5"></i>5 日<i class="l10"></i>10 日<i class="l20"></i>20 日 · 前复权 · 红点 = 收盘涨停 · 下面是成交量</p>
 <ul id="card-desc" class="chips"></ul><dl id="card-facts" class="facts"></dl>
 <p class="note" id="card-seal" hidden>末封是最后一次封住的时间；首封到末封之间可能开过板，不是一直封着。</p>
 <p class="note">只描述走势和当天的数，不是买入理由；按走势分组的历史表现见「规则」页。</p>
+<p class="note local"><a id="card-decision">多周期走势、公司与仓位试算</a></p>
 <div class="card-nav"><button type="button" class="more" data-step="-1">上一只</button><span id="card-pos"></span>
 <button type="button" class="more" data-step="1">下一只</button></div></div></dialog>
 """
@@ -897,7 +977,7 @@ SCRIPT = SCRIPT.replace('__SHOW__', str(report.SHOW))
 CARD_SCRIPT = assets.text('card.js')
 
 # 「分析所选」：要接在 CARD_SCRIPT 后面，用到它的 CARDS、show、esc 和 recap.js 的 PICKED
-ADVICE_SCRIPT = assets.text('advice.js')
+ADVICE_SCRIPT = assets.text('daily-change.js') + '\n' + assets.text('advice.js')
 
 CSS = assets.text('site.css')
 
@@ -909,15 +989,22 @@ LIGHT_CSS = assets.text('site-light.css')
 # iPhone 上左右的刘海、底部的横条用 env(safe-area-inset-*) 让开（要配合 VIEWPORT 里的 viewport-fit=cover）。
 TABBAR_CSS = assets.text('site-tabbar.css')
 
-# 电脑上（宽 ≥641px、用鼠标或触控板）照 macOS：灰黑窗口、方角按钮，宽 ≥800 就用系统设置那样的侧栏（1240 以下侧栏收窄到 200）；手机和平板仍是上面 iOS 的样子
+# 电脑上（宽 ≥641px、用鼠标或触控板）照 macOS：方角按钮，宽 ≥800 用侧栏；手机和平板仍是上面 iOS 的样子
 MAC_CSS = assets.text('site-mac.css')
 
 # 栏目图标（手机标签栏、宽屏侧栏）：24×24 的 SVG 只当遮罩，颜色跟着文字或强调色。PAGES 加栏目时这里也要加
 NAV_ICONS = {
     '复盘': "<path fill-rule='evenodd' d='M7.5 2.5h9A2.5 2.5 0 0 1 19 5v14a2.5 2.5 0 0 1-2.5 2.5h-9A2.5 2.5 0 0 1 5 19V5a2.5 2.5 0 0 1 2.5-2.5z"
             "M8.5 7.2h7v1.7h-7zm0 4h7v1.7h-7zm0 4h4.5v1.7H8.5z'/>",
+    '明日': "<g fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round'>"
+            "<circle cx='12' cy='12' r='7.6'/><circle cx='12' cy='12' r='2.8'/>"
+            "<path d='M12 1.8v3.4M12 18.8v3.4M1.8 12h3.4M18.8 12h3.4'/></g>",
     '盘中': "<g fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'>"
             "<path d='M3.5 3.5v17h17'/><path d='M7.5 15.5l3.8-4.3 3 2.6 5.2-5.8M16 8h3.5v3.5'/></g>",
+    '发现': "<g fill='none' stroke='black' stroke-width='2.3' stroke-linecap='round'>"
+            "<circle cx='10.5' cy='10.5' r='7.5'/><path d='m16 16 5 5'/></g>",
+    '决策': "<g fill='none' stroke='black' stroke-width='2.1' stroke-linejoin='round'>"
+            "<circle cx='12' cy='12' r='9.2'/><path d='M16.9 7.1l-3.1 6.7-6.7 3.1 3.1-6.7z'/></g>",
     '历史': "<mask id='m'><rect width='24' height='24' fill='white'/><path d='M12 6.8V12l3.6 2.2' fill='none' stroke='black' "
             "stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/></mask><circle cx='12' cy='12' r='9.8' mask='url(#m)'/>",
     '体检': "<mask id='m'><rect width='24' height='24' fill='white'/><path d='M7.6 12.4l3 3 5.8-6.4' fill='none' stroke='black' "
@@ -925,6 +1012,7 @@ NAV_ICONS = {
     '规则': "<path d='M3 5.2c2.9-1.4 5.9-1.3 8.1.5v14.1c-2.3-1.5-5.2-1.6-8.1-.5zM21 5.2c-2.9-1.4-5.9-1.3-8.1.5v14.1c2.3-1.5 5.2-1.6 8.1-.5z'/>",
     '模拟': "<path fill-rule='evenodd' d='M3.5 6h17a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-17a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z"
             "M12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6zM5.5 11a1 1 0 1 0 0 2 1 1 0 0 0 0-2zm13 0a1 1 0 1 0 0 2 1 1 0 0 0 0-2z'/>",
+    '因子': "<path fill='none' stroke='black' stroke-width='3.5' stroke-linecap='round' d='M5 19V9M12 19V4M19 19v-6'/>",
 }
 _SVG = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>{}</svg>"
 CSS += LIGHT_CSS + TABBAR_CSS + MAC_CSS + ''.join(

@@ -1,0 +1,140 @@
+"""用真实按钮和输入回调核对仓位试算，不读取用户账户或当日行情。"""
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+
+pytestmark = pytest.mark.skipif(not shutil.which('node'), reason='需要 Node 执行浏览器脚本')
+
+HARNESS = r'''
+const assert = require('node:assert/strict');
+const source = require('fs').readFileSync('ashare/assets/sizing.js','utf8');
+const a='sh600356', b='sh600126', day='2026-12-11';
+const prices={sh600356:12.22,sh600126:5.92,sz000812:4.07,sh600797:8.13,
+  sh603191:12.30,sh603166:13.34,sz002032:56.07,sh600729:19.92};
+const top=Object.keys(prices), dates=Array.from({length:11},(_,i)=>'2026-12-'+String(i+1).padStart(2,'0'));
+const stocks=Object.fromEntries(top.map(c=>[c,{name:c,industry:'测试行业',close:prices[c],series:[1,2,3,2,3,4,3,4,5,6,7]}]));
+const events={}, nodes={}, data={}, node={querySelector:sel=>nodes[sel]??=Object.create(nodeProto),
+  addEventListener(k,fn){events[k]=fn}};
+const nodeProto={focus(){},querySelector:node.querySelector};
+const document={getElementById:()=>node, addEventListener:node.addEventListener};
+const desk={day,dates,code:a,top,stocks,esc:v=>String(v).replaceAll('<','&lt;'),
+  save(k,v){data[k]=structuredClone(v);return true},read(k,fallback){return structuredClone(data[k]??fallback)}};
+const clock=class extends Date {constructor(...args){super(...(args.length?args:['2026-12-13T08:00:00Z']))}};
+const boot=()=>require('vm').runInNewContext(source,{window:{desk},document,Date:clock});
+const click=id=>events.click({target:{closest:()=>({dataset:{sizeAction:id}})}});
+const input=(key,value,scope=desk.code)=>events.input({target:{dataset:{scope:String(scope),key},
+    type:typeof value==='boolean'?'checkbox':'number',checked:value,value:String(value)}});
+const select=c=>{desk.code=c;events['desk:stock']()};
+const text=id=>nodes['#sz-'+id].innerHTML.replace(/<[^>]+>/g,' ').replace(/\s+/g,' ');
+const result=()=>text('result')+' '+text('detail'),total=()=>text('total');
+const account=(key,v)=>input(key,v,'account');
+boot();
+'''
+
+
+def run(script):
+    result = subprocess.run(['node', '-'], input=HARNESS + script, capture_output=True,
+                            cwd=Path(__file__).resolve().parents[1], encoding='utf-8')
+    assert result.returncode == 0, result.stderr
+
+
+def test_batch_and_actual_book_are_independent():
+    run(r'''
+desk.candidates=[...top,'sh600000'];
+const cfg={cash:20000,cap:400,fall:7,gap:10};
+const x=desk.batchRisk(cfg);
+assert.equal(x.rows.size,8);
+assert.equal(x.rows.get(a).max,300);
+assert.equal(x.rows.get('sz002032').max,0);
+assert.equal(x.basket.cost,1323713);
+assert.equal(x.basket.plan,100840);
+assert.equal(x.basket.stress,140519);
+assert.throws(()=>desk.batchRisk({...cfg,gap:5}),/压力跌幅/);
+const accountData={cash:1000,equity:2222,positions:[{code:a,date:day,price:12.22,qty:100,fee:5.01}]};
+const risk=desk.accountRisk(accountData,cfg);
+assert.equal(risk.rows[0].cut,null);
+assert.equal(risk.total.stress,13257);
+assert.match(risk.rows[0].add.why.join(),/现金不足/);
+assert.equal(Object.keys(data).length,0);
+''')
+
+
+def test_report_scenarios_and_draft():
+    run(r'''
+assert.match(result(),/上限 0 股/);
+account('cash',3456); input('entry',15);
+const snapshot=JSON.stringify(data);
+click('start');
+assert.match(result(),/上限 100 股/);
+for(const pair of ['130.98 310.89','251.96 611.77','372.94 912.66','493.92 1,213.55'])assert.ok(result().includes(pair),result());
+input('cap',200,'demo'); assert.match(result(),/上限 0 股/);
+input('cap','','demo'); assert.match(result(),/上限 300 股/);
+input('risk',200,'demo'); assert.match(result(),/上限 100 股/);
+account('cash',2005.01); assert.match(result(),/上限 0 股/);
+account('cash',2005.02); assert.match(result(),/上限 100 股/);
+click('add'); assert.match(result(),/217.03/); assert.match(result(),/716.77/);
+assert.match(result(),/市值减少 300.00/);
+input('stress',18,'demo'); assert.match(result(),/516.88/);
+click('dip'); assert.match(result(),/810.63 → 1,316.26/);
+assert.match(result(),/20.00 18.50/); assert.match(result(),/上限 0 股/);
+assert.match(result(),/510.63/);
+click('top');
+assert.match(total(),/13,237.13 · 66.19%/);
+assert.match(total(),/1,008.40 · 5.04%/);
+assert.match(total(),/1,405.19 · 7.03%/);
+assert.match(total(),/404.72/);
+assert.equal(JSON.stringify(data),snapshot);
+click('restore'); assert.match(total(),/3,456.00/);
+boot(); assert.match(node.innerHTML,/data-key="entry"[^>]*value="15"/);
+select(b); assert.match(node.innerHTML,/data-key="entry"[^>]*value="5.92"/);
+data.plans=[{code:b,day,asof:'2026-12-13',method:'波段趋势',entry:11,exit:10,risk:123},
+ {code:b,day,asof:'2026-12-13',method:'短线接力',state:'已失效',entry:10,risk:50}];
+events['desk:view']({detail:'risk'});
+assert.match(node.innerHTML,/带入波段趋势计划/); assert.doesNotMatch(node.innerHTML,/带入短线接力计划/);
+click('plan:0');
+assert.equal(data.sizing.by[b].risk,123);
+''')
+
+
+def test_partial_fills_sell_freeze_and_fifo():
+    run(r'''
+account('cash',17994.98); input('mark',21); input('exit',19.5); input('stress',19);
+click('lot'); input('date','2026-12-10',0); input('price',20,0); input('qty',100,0);
+input('qty',200); click('buy'); input('done',100,1);
+assert.match(total(),/账面现金 15,889.96 待买冻结 2,100.02 当前可用 13,789.94/);
+assert.match(result(),/已持 200 股 · 当日锁定 100 · 待卖 0 · 可再卖 100 · 待买 100/);
+input('qty',100,1); click('sell'); input('qty',100,2); input('price',22,2);
+assert.match(result(),/待卖 100 · 可再卖 0/);
+assert.match(total(),/当前可用 15,889.96/);
+input('done',50,2); assert.match(result(),/已持 150 股 · 当日锁定 100 · 待卖 50 · 可再卖 0/);
+input('done',100,2); assert.match(result(),/已售批次净损益 188.86/);
+assert.match(result(),/压力整笔净损益 [^元]*−?\-22.13/);
+input('qty',200,2); assert.match(result(),/当天买的不能卖/);
+input('qty',100,2); input('side','sell'); input('qty',100); assert.match(result(),/可再卖 0 股/);
+assert.match(result(),/本次按未卖出算/); assert.match(result(),/210.99 → 210.99/);
+input('blocked',true); assert.match(result(),/无法交易，仍保留全部风险/);
+''')
+
+
+def test_account_copy_concentration_and_correlation():
+    run(r'''
+const acc={positions:[{code:b,qty:100,price:5.92,fee:5.01,date:day}],cash:9408,equity:10000,peak:11000};
+desk.account=()=>acc; click('account');
+account('fall',7); account('gap',10); input('risk',500); input('driver','能源'); input('driver','能源',b);
+account('sector',150); assert.match(result(),/上限 100 股/);
+account('theme',100); assert.match(result(),/上限 0 股/); assert.match(result(),/驱动超限/);
+account('theme',150); assert.match(total(),/驱动 · 能源 2/); assert.match(total(),/10 1.00 2/);
+stocks[b].series[3]=null; input('risk',501); assert.match(total(),/8 — 1/);
+account('stop',9); assert.match(result(),/回撤暂停/);
+account('resume',5); account('paused',true); account('peak',10700); assert.match(result(),/上限 0 股/);
+account('peak',10200); assert.match(result(),/上限 100 股/);
+account('keep',9400); assert.match(result(),/可用现金不足/);
+assert.equal(data.sizing,undefined); assert.equal(acc.peak,11000);
+click('restore'); assert.match(result(),/未填现金/);
+acc.positions[0].date='2026-12-10'; acc.pending={[b]:100}; select(b); click('account');
+assert.match(result(),/待卖 100 · 可再卖 0/);
+input('side','sell'); input('qty',100); assert.match(result(),/本次按未卖出算/);
+''')

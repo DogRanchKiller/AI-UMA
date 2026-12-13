@@ -1,4 +1,4 @@
-"""盘中页 9:25 先取一次竞价、线上版换版不跳回顶上、线上这一版几点更新、收盘点评后复盘又更新过：用 node 跑页面里的真函数。"""
+"""盘中页自动取数时段、盘口快照、竞价、线上换版和点评：用 node 跑页面里的真函数。"""
 import json
 import shutil
 import subprocess
@@ -21,9 +21,9 @@ const vm = require('node:vm'), fs = require('node:fs'), els = {};
 let now = Date.parse(process.argv[2] + '+08:00');
 class Clock extends Date { constructor(...a) { super(...(a.length ? a : [now])); } static now() { return now; } }
 const el = id => els[id] || (els[id] = {id, hidden: true, disabled: false, innerHTML: '', textContent: '', className: '',
-                                        classList: {toggle() {}}, addEventListener() {}});
+                                        classList: {toggle() {}}, addEventListener(k, f) { this[k] = f; }});
 const links = ['盘中', '复盘', '历史'].map(v => ({dataset: {v}, setAttribute() {}, removeAttribute() {}}));
-const doc = {hidden: false, title: '', getElementById: el, addEventListener() {},
+const doc = {hidden: false, title: '', getElementById: el, addEventListener(k, f) { this[k] = f; },
              querySelectorAll: s => s === '.site a[data-v]' ? links : []};
 const store = {};
 const c = vm.createContext({Date: Clock, document: doc, location: {hash: ''}, window: {}, els, addEventListener() {},
@@ -58,7 +58,7 @@ def _run(tmp_path, body, online=False, at='2026-12-07T09:20:00'):
 
 
 # 按来源数请求：东财资金 2 个、东财池子 3 个、腾讯 1 个。9:25 以前腾讯给的还是上一个交易日收盘
-COUNT = r'''
+COUNT_SETUP = r'''
 const REQ = [];
 get = async url => {
   const k = url.includes('fflow') ? 'flow' : url.includes('Pool') ? 'pools' : 'quotes';
@@ -71,19 +71,88 @@ get = async url => {
 };
 render = () => {};
 Object.assign(S, {ready: true, data: DATA});
-const take = () => REQ.splice(0).sort().join() || '-', out = {};
-refreshAll(); await flush();
-out.open = take();
-for (const t of TIMES) { setClock('2026-12-07T' + t); tick(); await flush(); out[t] = take(); }
+const calls = () => REQ.splice(0).sort().join() || '-', out = {};
+'''
+COUNT = COUNT_SETUP + r'''
+start(); await flush();
+out.open = calls();
+for (const t of TIMES) { setClock('2026-12-07T' + t); tick(); await flush(); out[t] = calls(); }
 return out;
 '''
 ALL6 = 'flow,flow,pools,pools,pools,quotes'
 
 
 @node
+def test_link_data_time_is_separate_from_refresh_and_lunch(tmp_path):
+    got = _run(tmp_path, '''
+      S.data = DATA;
+      Object.assign(S.pools, {day: today(), at: Date.now()});
+      Object.assign(S.flow, {day: today(), at: Date.now(), rows: [{day: today(), hm: '10:06'}]});
+      const late = linkState('flow');
+      Object.assign(S.quotes, {day: today(), at: Date.now(), data: new Map([['sh600001', {ts: Date.now() - 180000}]])});
+      const oldQuote = linkState('quotes');
+      S.flow.rows = [];
+      const empty = linkState('flow');
+      Object.assign(S.flow, {day: '2026-12-04', rows: [{day: '2026-12-04', hm: '15:00'}]});
+      const previous = linkState('flow');
+      setClock('2026-12-07T12:40:00');
+      Object.assign(S.flow, {day: today(), at: Date.now(), rows: [{day: today(), hm: '11:30'}]});
+      const noon = linkState('flow');
+      setClock('2026-12-07T13:01:00');
+      const resume = linkState('flow');
+      setClock('2026-12-07T13:05:00');
+      const stopped = linkState('flow');
+      return {late, oldQuote, empty, previous, noon, resume, stopped};''', at='2026-12-07T10:20:00')
+    assert all(got[k][0] == 'warn' for k in ('late', 'oldQuote', 'empty', 'previous', 'stopped'))
+    assert '10:06' in got['late'][1] and '10:20:00' in got['late'][1]
+    assert got['noon'][0] == got['resume'][0] == 'ok'
+
+
+@node
+def test_link_checks_each_requested_stock_and_its_quote_time(tmp_path):
+    got = _run(tmp_path, '''
+      S.data = {...DATA, lists: [...DATA.lists, {...DATA.lists[0], list: 'breakout'}]};
+      const a = qq('sh600001', 10.5, 10, '20261207101958', 1e7);
+      const b = qq('sh600002', 19.6, 20, '20261207101956', 1e6);
+      async function check(text) {
+        get = async () => text;
+        Object.assign(S.quotes, await loadQuotes(), {at: Date.now()});
+        return linkState('quotes');
+      }
+      const fresh = await check(a + b), mixed = await check(a + b.replace('101956', '100000'));
+      statusBox();
+      const banner = els['status-errs'].innerHTML;
+      const missing = await check(a), duplicate = await check(a + a + b);
+      const invalid = await check(a + qq('sh600002', 0, 20, '20261207102000', 1e6));
+      const future = await check(a + b.replace('101956', '102001'));
+      const stopped = b.split('~'); stopped[40] = 'S';
+      const excluded = a.replace('A1', 'ST甲');
+      const paused = await check(excluded + stopped.join('~'));
+      S.watch = {codes: ['sh600001', 'sh600003']};
+      const watch = await check(a + b);
+      const filtered = await check(a + stopped.join('~') + qq('sh600003', 5, 5, '20261207101959', 1e6).replace('A3', 'ST丙'));
+      S.watch = null;
+      setClock('2026-12-07T13:01:00');
+      const lunch = await check(a.replace('101958', '130059') + b.replace('101956', '112900'));
+      setClock('2026-12-07T13:01:01');
+      const behind = linkState('quotes');
+      return {fresh, mixed, banner, missing, duplicate, invalid, future, paused, watch, filtered, lunch, behind};
+    ''', at='2026-12-07T10:20:00')
+    assert got['fresh'][0] == got['lunch'][0] == got['filtered'][0] == 'ok'
+    assert '可用 2/2' in got['fresh'][1] and '可用 1/1' in got['filtered'][1]
+    assert '停牌 1' in got['filtered'][1] and '名称排除 1' in got['filtered'][1]
+    assert got['paused'][0] == 'idle' and '无适用股票' in got['paused'][1]
+    assert '10:00:00–10:19:58' in got['mixed'][1] and '10:20:00 取到' in got['mixed'][1]
+    assert '名单行情' in got['banner'] and '#links' in got['banner']
+    for key, reason in [('mixed', '滞后 1'), ('behind', '滞后 1'), ('missing', '缺报 1'), ('duplicate', '重复 1'),
+                        ('invalid', '无效 1'), ('future', '无效 1'), ('watch', '可用 2/3')]:
+        assert got[key][0] == 'warn' and reason in got[key][1]
+
+
+@node
 def test_quotes_alone_fetch_auction_at_0925(tmp_path):
     x = _run(tmp_path, 'const TIMES = ["09:24:50", "09:25:04", "09:25:05", "09:25:59", "09:29:59", "09:30:05"];' + COUNT)
-    assert x == {'open': ALL6, '09:24:50': '-', '09:25:04': '-', '09:25:05': 'quotes', '09:25:59': '-',
+    assert x == {'open': '-', '09:24:50': '-', '09:25:04': '-', '09:25:05': 'quotes', '09:25:59': '-',
                  '09:29:59': '-', '09:30:05': ALL6}
 
 
@@ -91,7 +160,39 @@ def test_quotes_alone_fetch_auction_at_0925(tmp_path):
 def test_opened_after_0925_waits_for_the_open(tmp_path):
     # 9:27 打开：打开时取过一次竞价，下一次就是 9:30:05，不在 50 秒后再取
     x = _run(tmp_path, 'const TIMES = ["09:27:50", "09:28:05", "09:30:04", "09:30:05"];' + COUNT, at='2026-12-07T09:27:00')
-    assert x == {'open': ALL6, '09:27:50': '-', '09:28:05': '-', '09:30:04': '-', '09:30:05': ALL6}
+    assert x == {'open': 'quotes', '09:27:50': '-', '09:28:05': '-', '09:30:04': '-', '09:30:05': ALL6}
+
+
+@node
+@pytest.mark.parametrize(('at', 'state'), [('2026-12-05T10:10:00', '休市'), ('2026-12-07T09:00:00', '还没开盘'),
+                                         ('2026-12-07T12:00:00', '午休'), ('2026-12-07T15:01:00', '已收盘')])
+def test_no_automatic_quotes_outside_market_but_manual_refresh_works(tmp_path, at, state):
+    x = _run(tmp_path, COUNT_SETUP + '''
+      start(); await flush(); statusBox();
+      out.state = els['status-text'].textContent;
+      out.open = calls();
+      take({}, {...DATA, lists: DATA.lists.slice(0, 1)});
+      await flush(); out.changed = calls();
+      els.refresh.click(); await flush(); out.manual = calls(); out.lock = els.refresh.disabled;
+      tick(); await flush(); out.after = calls();
+      return out;''', at=at)
+    assert x == {'state': state + ' · 行情暂停自动更新', 'open': '-', 'changed': '-',
+                 'manual': ALL6, 'lock': True, 'after': '-'}
+
+
+@node
+def test_missed_deadline_is_rechecked_on_wake_and_reopens_on_schedule(tmp_path):
+    x = _run(tmp_path, COUNT_SETUP + '''
+      start(); await flush(); out.open = calls();
+      for (const [stamp, hidden] of [['07T11:30:05',true], ['07T11:31:05',false], ['07T13:00:04',false],
+          ['07T13:00:05',false], ['07T15:00:05',true], ['07T15:30:00',false], ['12T10:00:00',false],
+          ['14T09:25:05',false], ['14T09:30:05',false]]) {
+        setClock('2026-12-' + stamp); document.hidden = hidden;
+        document.visibilitychange(); await flush(); out[stamp] = calls();
+      }
+      return out;''', at='2026-12-07T11:28:05')
+    assert x == {'open': ALL6, '07T11:30:05': '-', '07T11:31:05': '-', '07T13:00:04': '-', '07T13:00:05': ALL6,
+                 '07T15:00:05': '-', '07T15:30:00': '-', '12T10:00:00': '-', '14T09:25:05': 'quotes', '14T09:30:05': ALL6}
 
 
 @node
@@ -158,6 +259,97 @@ def test_auction_columns_only_between_0925_and_0930(tmp_path):
     assert '集合竞价' not in opened['note'] and '：涨 1、跌 1' in opened['lines'][0]
 
 
+# 两轮同一批名单，第二轮倒序。实页离线验收也可将 QQ + BOOK 放在模拟时钟、名单 DATA 的环境中执行。
+BOOK = r'''
+const quote = (code, t, price, fields) => {
+  const row = qq(code, price, code === 'sh600001' ? 10 : 20, t, 1050000).split('~');
+  Object.assign(row, fields);
+  return row.join('~');
+};
+const first = '20261207103004', second = '20261207103104';
+const batch1 = quote('sh600001', first, 10.5, {9:10.49, 10:1160, 19:10.51, 20:2000}) +
+               quote('sh600002', first, 22, {10:1100, 19:0, 20:0});
+const batch2 = quote('sh600002', second, 22, {10:1000, 19:0, 20:0}) +
+               quote('sh600001', second, 10.5, {6:1310, 9:10.49, 10:1280, 19:10.50, 20:800, 35:'10.5/1310/1375500'});
+const load = async (at, reply) => {
+  setClock('2026-12-07T' + at);
+  get = async () => reply;
+  await run('quotes');
+};
+S.data = DATA;
+'''
+
+
+@node
+def test_book_two_snapshots_observe_same_price_volume_and_seal(tmp_path):
+    out = _run(tmp_path, BOOK + '''
+      await load('10:30:06', batch1);
+      const initial = bookContent('sh600001');
+      const btn = {id:'book-first-sh600001', dataset:{book:'sh600001'}};
+      let opened = false, focused = false;
+      document.getElementById(btn.id).focus = () => { focused = true; };
+      els.book.showModal = () => { opened = true; };
+      els['list-body'].click({target:{closest: s => s === 'button[data-book]' ? btn : null}});
+      await load('10:31:06', batch2);
+      const current = els['book-body'].innerHTML, limit = bookContent('sh600002');
+      els.book.close();
+      return {first:initial, second:current, limit, opened, focused, body:els['list-body'].innerHTML};''')
+    assert out['opened'] and out['focused'] and '盘口快照' in out['body']
+    assert '等下一次连续报价再比较' in out['first'] and '区间成交' not in out['first']
+    assert all(word in out['second'] for word in ('腾讯报价 10:31:04', '10:31:06 取到（相差 2 秒）', '10.49 元', '1,280 手', '0.01 元',
+                                                 '与 10:30:04 比', '间隔 60 秒', '+120 手', '10.51 → 10.50 元', '310 手 · 325,500 元'))
+    assert '-1,200 手' not in out['second'] and '封单' not in out['second']
+    assert all(word in out['limit'] for word in ('无挂单', '0 手', '涨停封单', '2,200,000 元', '-220,000 元'))
+    assert '买卖价差</dt><dd>—' in out['limit']
+
+
+@node
+def test_book_rejects_stale_replayed_interrupted_and_reversed_quotes(tmp_path):
+    out = _run(tmp_path, BOOK + '''
+      const log = [], step = async (at, text) => {
+        await load(at, text); log.push(bookContent('sh600001'));
+      };
+      render = () => {};
+      await load('10:30:06', batch1);
+      await step('10:31:06', batch1);
+      await step('10:32:06', batch1);
+      await step('10:33:06', batch2.replaceAll(second, '20261207103304'));
+      await step('10:34:06', batch1.replaceAll(first, '20261207103404'));
+      await step('10:34:08', batch2.replaceAll(second, '20261207103359'));
+      await step('10:35:06', '');
+      await step('10:36:06', batch1.replaceAll(first, '20261207103604'));
+      await step('10:37:06', quote('sh600002', '20261207103704', 22, {}));
+      await step('10:38:06', batch2.replaceAll(second, '20261207103804'));
+      await step('10:39:06', batch2.replaceAll(second, '20261207103945'));
+      await step('12:00:06', batch2.replaceAll(second, '20261207113000'));
+      await step('13:00:06', batch1.replaceAll(first, '20261207130004'));
+      await step('14:57:06', batch2.replaceAll(second, '20261207145704'));
+      await step('15:00:06', batch2.replaceAll(second, '20261207150004'));
+      await step('15:01:06', batch2.replaceAll(second, '20261204150004'));
+      return log;''')
+    reasons = ['报价时间未更新', '报价已过时', '上次报价不连续', '累计成交数据回退', '报价时间回退', '取数失败',
+               '等下一次连续报价', '没有这只股票的报价', '等下一次连续报价', '晚于本机时间', '午休',
+               '上次报价不连续', '收盘集合竞价', '已收盘', '不是今天的报价']
+    for html, reason in zip(out, reasons, strict=True):
+        assert reason in html and '区间成交' not in html
+
+
+@node
+def test_book_missing_fields_do_not_become_zero_or_change_events(tmp_path):
+    out = _run(tmp_path, BOOK + '''
+      await load('10:30:06', batch1);
+      await load('10:31:06', quote('sh600001', second, 11, {19:0, 20:'  ', 10:'', 35:''}) +
+        quote('sh600002', second, 22, {19:0, 20:0, 10:'-1'}));
+      const ask = bookContent('sh600001'), bid = bookContent('sh600002');
+      await load('10:40:06', quote('sh600001', '20261207104004', 10.5, {6:'', 19:10.51, 20:500}) +
+        quote('sh600002', '20261207104004', 22, {19:0, 20:0, 10:''}));
+      return {ask, bid, missing:bookContent('sh600001'), events:listChanges()?.ev, rows:els['list-body'].innerHTML};''')
+    assert '封板不明' in out['ask'] and '无挂单' not in out['ask'] and '0 手 · —' in out['ask']
+    assert '涨停封单</dt><dd>—' in out['bid'] and '封单变化</dt><dd>—' in out['bid']
+    assert '缺成交量或现价' in out['missing'] and '没成交' not in out['missing']
+    assert out['events'] == [] and 'NaN' not in out['rows']
+
+
 @node
 def test_online_rereads_data_every_minute_around_auction(tmp_path):
     x = _run(tmp_path, '''
@@ -215,6 +407,14 @@ def test_push_keeps_reader_in_place(tmp_path):
       getPages = async () => ({'复盘': 'old', '历史': 'changed'});
       await route();
       const same = {sets, onload: !!onload};
+      location.hash = '#v=盘中';
+      await route();
+      const liveTitle = document.title;
+      location.hash = '#v=复盘';
+      S.pagesStale = false;
+      await route();
+      const restored = [liveTitle, document.title, els.view.hidden, sets];
+      S.pagesStale = true;
       next = win(0, [['auction', 0], ['mood', 600], ['lists', 1800], ['track', 2500]]);
       getPages = async () => ({'复盘': 'new'});
       await route();
@@ -223,8 +423,9 @@ def test_push_keeps_reader_in_place(tmp_path):
       onload = null; location.hash = '#v=历史';
       getPages = async () => ({'复盘': 'new', '历史': 'h'});
       await route();
-      return {same, changed, other: {sets, onload: !!onload}};''', online=True)
+      return {same, restored, changed, other: {sets, onload: !!onload}};''', online=True)
     assert x['same'] == {'sets': 0, 'onload': False}             # 正看的这一栏没变：不重载
+    assert x['restored'] == ['盘中', '复盘', False, 0]             # 从盘中返回，恢复标题并复用原页面
     assert x['changed'] == {'sets': 1, 'doc': 'new', 'to': 2100}  # 变了：重载后回到「名单」往下 300（1800 + 300）
     assert x['other'] == {'sets': 2, 'onload': False}            # 换到别的栏目：从顶上看
 

@@ -10,9 +10,37 @@
 from __future__ import annotations
 
 import json
+import math
+import statistics
 from html import escape
 
-from . import assets
+from . import assets, sources
+
+# 柱子图里特别高的那几天截断画：某天最高那根超过各天最高那根中位数的 CLIP 倍，纵轴就按其余天里最高的数取整，
+# 超出纵轴顶的柱子画断口、写实际数。至少 CLIP_DAYS 天有数才这样做。viz.js 的 clipAt、ticks 是同一个规则
+CLIP, CLIP_DAYS = 2.5, 4
+
+
+def nice_top(peak: float) -> float:
+    """纵轴顶：大约四格，步长取 1、2、2.5、5 乘 10 的幂（10 以下不用 2.5），和 viz.js 的 ticks 一样。"""
+    raw = max(peak, 1) / 4
+    p = 10 ** math.floor(math.log10(raw))
+    m = raw / p
+    step = (1 if m <= 1 else 2 if m <= 2 else 2.5 if m <= 2.5 and p >= 10 else 5 if m <= 5 else 10) * max(1, p)
+    return max(step, math.ceil(peak / step) * step)
+
+
+def clip_top(days) -> float | None:
+    """days 是每天几根柱子的数（None = 没取到）。要截断时返回纵轴顶，高过它的柱子截断画；不用截断时 None。"""
+    tops = [max(v for v in vs if v is not None) for vs in days if any(v is not None for v in vs)]
+    if len(tops) < CLIP_DAYS:
+        return None
+    limit = statistics.median(tops) * CLIP
+    rest = [v for v in tops if v <= limit]
+    if len(rest) == len(tops) or not rest or max(rest) <= 0:
+        return None
+    top = nice_top(max(rest))
+    return top if max(tops) > top else None
 
 WORD = {'ok': '正常', 'warn': '注意', 'err': '断了', 'idle': '没用上'}
 RANK = {'ok': 0, 'idle': 1, 'warn': 2, 'err': 3}
@@ -22,7 +50,8 @@ TASK_WORD = {'ok': '完成', 'skip': '跳过', 'error': '出错'}
 # 电脑端这条链：数据源 → 计划任务 → 结果。due 是交易日该跑完的北京时间，过了还没记录，页面上标「注意」
 TASKS = (('auction', '竞价对照', '09:26', 15, (0, .35, -1.6)), ('midday', '午间资金', '11:35', 15, (0, .35, -.55)),
          ('close', '盘后复盘', '15:40', 30, (0, .35, .55)), ('note', '点评', '', 0, (0, .35, 1.6)))
-EDGES = (('em', 'auction'), ('em', 'midday'), ('em', 'close'), ('qq', 'auction'), ('qq', 'midday'), ('qq', 'close'),
+# 收盘快照的来源不能证明竞价、午间走了哪一路。
+EDGES = (('em', 'close'), ('qq', 'close'),
          ('pool', 'close'), ('ths', 'close'), ('auction', 'page'), ('midday', 'page'), ('close', 'page'),
          ('close', 'backup'), ('page', 'online'), ('note', 'online'))
 
@@ -34,24 +63,45 @@ def _task(key: str, st: dict | None) -> tuple[str, str, str]:
     at = str(st.get('at') or '')
     msg = str(st.get('msg') or '')
     word = TASK_WORD.get(st.get('result'), '结果不明')
-    return state, f'{at[5:]} {word}' + (f'：{msg}' if msg and msg != '完成' else ''), at
+    if key == 'online' and state == 'ok' and msg.startswith('线上页已推送：'):
+        msg = '线上页已推送'
+    if st.get('note'):
+        msg += f'（{st["note"]}）'
+    if state == 'ok':
+        result = msg.removeprefix('完成：') if msg != word else ''
+    else:
+        result = msg if msg.startswith(word) else word + (f'：{msg}' if msg else '')
+    return state, f'{at[5:]} {result}'.strip(), at
 
 
 def _sources(row: dict | None, themes_ok: bool | None) -> list[dict]:
     row = row or {}
     day = row.get('day') or ''
     snap = row.get('snap') or ''
+    source = sources.source_kind(snap)
+    fallback = '腾讯行情'
+    qq = ('idle', '备用：东财取不到时才用')
     if not snap:
         em = ('idle', '还没有收盘快照')
-    elif snap.startswith('东财'):
-        em = (('warn', f'{day} 东财快照缺票，{snap}') if '腾讯补' in snap else ('ok', f'{day} 收盘快照取自东财'))
-    else:
+    elif source == '东财':
+        if '腾讯补' in snap:
+            em = ('warn', f'{day} 东财快照缺票，{snap}')
+            qq = ('ok', f'{day} 补了东财缺的票')
+        else:
+            em = ('ok', f'{day} 收盘快照取自东财')
+    elif snap in (sources.EM_SINA_SOURCE, sources.MIXED_SINA_SOURCE):
+        mixed = snap == sources.MIXED_SINA_SOURCE
+        fallback = '腾讯行情＋新浪资金' if mixed else '新浪资金'
+        em = ('warn', f'{day} {snap}')
+        qq = ('ok', f'{day} ' + ('腾讯补行情，' if mixed else '') + '新浪提供个股资金净额，不算主板合计')
+    elif source in (sources.QQ_SOURCE, sources.SINA_SOURCE) or snap == '腾讯':
         em = ('err', f'{day} 东财快照没取到，改用{snap}')
-    qq = (('ok', f'{day} 收盘快照用的腾讯（东财没取到）') if snap.startswith('腾讯')
-          else ('ok', f'{day} 补了东财缺的票') if '腾讯补' in snap
-          else ('idle', '备用：东财取不到时才用'))
-    if '新浪' in snap:
-        qq = ('ok', f'{day} 腾讯提供行情，新浪提供个股资金净额，不算主板合计')
+        qq = ('ok', f'{day} 收盘快照用的腾讯（东财没取到）')
+        if source == sources.SINA_SOURCE:
+            fallback = '腾讯行情＋新浪资金'
+            qq = ('ok', f'{day} 腾讯提供行情，新浪提供个股资金净额，不算主板合计')
+    else:
+        em = ('warn', f'{day} 快照来源待确认')
     kind = row.get('source_kind')
     if not day:
         pool = ('idle', '还没有复盘')
@@ -61,32 +111,57 @@ def _sources(row: dict | None, themes_ok: bool | None) -> list[dict]:
         pool = ('warn', f'{day} 涨停池不完整，按下一个交易日的昨日涨停池重建')
     elif kind in ('ths', 'incomplete'):
         pool = ('warn', f'{day} {row.get("source") or "池子没取全"}')
+    elif missing := [label for k, label in (('zt', '涨停'), ('zb', '炸板'), ('dt', '跌停'))
+                     if k in row and row[k] is None]:
+        pool = ('warn', f'{day} 没取到：{"、".join(missing)}家数')
     else:
         # source 里别的提示（资金没取到、日线缺天）不是池子的问题
         pool = ('ok', f'{day} 涨停、炸板、跌停池都取到了')
     ths = {True: ('ok', f'{day} 涨停原因和最强概念已存'), False: ('warn', f'{day} 题材没取到（不影响复盘）'),
            None: ('idle', '还没有记录')}[themes_ok]
     out = []
-    fallback = '腾讯行情＋新浪资金' if '新浪' in snap else '腾讯行情'
     for nid, label, (state, detail), z in (('em', '东财行情', em, -1.6), ('qq', fallback, qq, -.55),
                                            ('pool', '东财涨停池', pool, .55), ('ths', '同花顺题材', ths, 1.6)):
         out.append({'id': nid, 'label': label, 'state': state, 'detail': detail, 'pos': [-2.5, 0, z], 'kind': 'src'})
-    if em[0] == 'err' and '快照只取到' not in (row.get('source') or ''):
+    if row.get('partial_snapshot') or '快照只取到' in (row.get('source') or ''):
+        detail = f'{day} ' + (row.get('source') or '快照未取全，主板成交额和涨跌家数缺数')
+        if em[0] == 'err':
+            out[1].update(detail=detail, word='未取全')
+        else:
+            out[0].update(state='warn', detail=detail, word='未取全')
+    elif em[0] == 'err':
         out[0]['backup'] = fallback
+    elif source == '东财' and row.get('flow_total') and row.get('net_main') is None:
+        out[0].update(state='warn', word='资金不全', detail=em[1] + '，主板资金合计没取到')
     return out
 
 
-def pipeline(status: dict, row: dict | None, themes_ok: bool | None) -> dict:
+def pipeline(status: dict, row: dict | None, themes_ok: bool | None, slots: dict | None = None) -> dict:
     """历史页的「数据链路」。status 是 data/status.json，row 是最近一次复盘那天（daily.history_rows 的最后一行）。"""
     nodes = _sources(row, themes_ok)
+    row = row or {}
+    day = row.get('day')
+    latest = row.get('latest_day', day)
+    saved = next((r for r in (slots or {}).get('rows', []) if r['day'] == day), {})
     for key, label, due, grace, pos in TASKS:
-        state, detail, at = _task(key, status.get(key))
+        st = status.get(key) or {}
+        state, detail, at = _task(key, st)
+        # 18:00 补跑会覆盖 15:40 的成功记录。只在同日复盘和网页都已落地时认作完成。
+        if (key == 'close' and day and at[:10] == day and st.get('result') == 'skip'
+                and st.get('msg') == f'{day} 已经整理过' and row.get('page') and row.get('published') and latest == day):
+            start = saved.get('close', {}).get('note', '')
+            state, detail = 'ok', f'{day[5:]} {start} 已整理，{at[11:]} 跳过重复整理'.replace('  ', ' ')
+        elif (key in ('auction', 'midday') and st.get('result') == 'skip' and st.get('msg') != '今天不是交易日'
+              and not (day and at[:10] == day and saved.get(key, {}).get('state') == 'ok')):
+            state = 'warn'
+        word = '已完成' if state == 'ok' else '已跳过' if state == 'idle' and at else WORD[state]
         nodes.append({'id': key, 'label': label, 'state': state, 'detail': detail, 'pos': list(pos), 'kind': 'task',
-                      'at': at, 'due': due, 'grace': grace})
+                      'at': at, 'due': due, 'grace': grace, 'word': word})
     close = next(n for n in nodes if n['id'] == 'close')
-    day = (row or {}).get('day')
-    page = (('err', f'盘后出错，最新复盘还是 {day} 的') if close['state'] == 'err' and day else
+    page = (('err', f'盘后出错，最近的复盘摘要是 {day} 的') if close['state'] == 'err' and day else
             ('warn', f'{day} 已整理，网页还没写出来（发布中断，下次盘后会补）') if day and (row.get('page') is False or row.get('published') is False) else
+            ('warn', f'摘要是 {day} 的，最新.html 的复盘日期未核实') if day and not latest else
+            ('warn', f'摘要是 {day} 的，最新.html 的复盘日期为 {latest}') if day and latest != day else
             ('ok', f'复盘/最新.html 是 {day} 的') if day else ('idle', '还没有复盘'))
     on_state, on_detail, _ = _task('online', status.get('online'))
     bk_state, bk_detail, _ = _task('backup', status.get('backup'))
@@ -134,7 +209,7 @@ def _json(model) -> str:
 
 
 def _items(model: dict) -> str:
-    return ''.join(f'<li class="s-{n["state"]}"><span class="d"></span><span><strong>{escape(n["label"])}</strong> {WORD[n["state"]]}'
+    return ''.join(f'<li class="s-{n["state"]}"><span class="d"></span><span><strong>{escape(n["label"])}</strong> {escape(n.get("word") or WORD[n["state"]])}'
                    f'{" · " + escape(n["detail"]) if n.get("detail") else ""}</span></li>'
                    for n in model.get('nodes', []) if n.get('kind') != 'hub')
 
@@ -150,6 +225,9 @@ def alarm(model: dict) -> tuple[str, str]:
         return 'err', f'链路报警：{len(bad)} 处断了（{"、".join(bad)}）' + (f'，另有 {more} 处要注意' if more else '')
     if spare or warn:
         return 'warn', '；'.join(spare + ([f'{len(warn)} 处要注意（{"、".join(warn)}）'] if warn else []))
+    hub = next((n for n in model.get('nodes', []) if n.get('kind') == 'hub'), None)
+    if hub and all(n['id'] == 'list' or n['state'] == 'idle' for n in nodes):
+        return 'idle', hub.get('pause') or '等待取数'
     if nodes and all(n['state'] == 'idle' for n in nodes):
         return 'idle', '等待取数'
     return 'ok', '链路正常'
@@ -165,10 +243,12 @@ def block(vid: str, model: dict | None, label: str, hint: str = '', live: bool =
     if links:
         state, text = alarm(model)
         top = f'<p class="v3-alarm s-{state}" role="status">{escape(text)}</p>'
+        if model.get('context'):
+            top += f'<p class="v3-context">{escape(model["context"])}</p>'
     tip = hint or ('拖动可以转 · 点一个圆看详情' if links else '拖动可以转 · 点一根柱子看数')
-    if not links:    # 柱子图的图例写成网页文字，不画在立体图里
-        top = '<p class="v3-legend">' + ''.join(f'<span class="{escape(r["color"])}">{escape(r["label"])}</span>'
-                                                 for r in model['rows']) + '</p>'
+    if not links:    # 柱子图的图例写成网页文字，不画在立体图里；有柱子截断时页面脚本填 .v3-cut 那一项
+        top = ('<p class="v3-legend">' + ''.join(f'<span class="{escape(r["color"])}">{escape(r["label"])}</span>'
+                                                 for r in model['rows']) + '<span class="v3-cut" hidden></span></p>')
     return (f'<div class="panel v3{"" if links else " v3-bars"}" id="{vid}"{" data-live=\"1\"" if live else ""}>{top}<div class="v3-stage">'
             f'<canvas tabindex="0" role="img" aria-label="{escape(label)}"></canvas>'
             f'<p class="v3-cap" aria-live="polite">{escape(tip)}</p></div>'

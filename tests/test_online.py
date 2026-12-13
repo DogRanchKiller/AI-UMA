@@ -12,7 +12,7 @@ from datetime import datetime
 import pytest
 
 from ashare import __main__ as cli
-from ashare import backup, daily, live, online, paths, run_status
+from ashare import backup, daily, live, online, paper, paths, run_status
 
 PW = 'long-enough-1'
 needs_git = pytest.mark.skipif(not shutil.which('git'), reason='要用 git')
@@ -24,6 +24,7 @@ def site(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, 'SITE', tmp_path / 'site')
     monkeypatch.setattr(paths, 'SITE_KEY', tmp_path / 'site_key.json')
     monkeypatch.setattr(paths, 'PAPER', tmp_path / 'paper')
+    monkeypatch.setattr(paths, 'REPORTS', tmp_path / 'reports')
     monkeypatch.setattr(online, 'ITER', 1000)
     for who in ('AUTHOR', 'COMMITTER'):
         monkeypatch.setenv(f'GIT_{who}_NAME', 'test')
@@ -245,7 +246,8 @@ def remotes(site, monkeypatch):
         _git_at(site, 'init', '-q', '--bare', '-b', 'main', str(remote))
     monkeypatch.setenv('ASHARE_SITE_REPO', str(public))
     monkeypatch.setattr(backup, 'REMOTE', str(private))
-    for attr, name in [('DAILY', 'daily'), ('REPORTS', 'reports'), ('NOTES', 'notes.json'), ('LOG', 'run.log')]:
+    monkeypatch.setattr(paper.net, 'get_json', lambda *_: {'data': {'sh000300': {'day': [['2026-12-04', '', '4000']]}}})
+    for attr, name in [('DAILY', 'daily'), ('NOTES', 'notes.json'), ('LOG', 'run.log')]:
         monkeypatch.setattr(paths, attr, site / name)
     monkeypatch.delenv('ASHARE_REPORT_COPY_DIR', raising=False)
     return public, private
@@ -268,6 +270,38 @@ def test_pages_seal_round_trip_and_stable_ciphertext(site, remotes):
     assert 'z' not in data_box and _open(data_box, key) == {**data, 'shell': shell}
     assert online.publish(data, print, pages)
     assert _git_at(public, 'rev-parse', 'main') == head
+
+
+@needs_git
+def test_close_publishes_fresh_research_in_encrypted_pages(site, remotes, monkeypatch):
+    from ashare import duel, factors, user_picks
+
+    online.set_password(_ask(PW, PW))
+    daily._write_text('上一版研究', paths.REPORTS / '因子研究.html')
+    daily._write_text('本机候选', paths.REPORTS / '明日.html')
+    for name in ('bars.csv.gz', 'track.csv'):
+        (site / name).touch()
+
+    def close(force):
+        daily._request_refresh()
+        return '2026-12-11'
+
+    monkeypatch.setattr(daily, 'close', close)
+    monkeypatch.setattr(user_picks, 'collect', lambda log: None)
+    monkeypatch.setattr(duel, 'reveal', lambda log: None)
+    monkeypatch.setattr(paper, 'settle', lambda log, **kw: None)
+    monkeypatch.setattr(factors, 'build', lambda: dict(version='本晚研究标记', errors=[], at='2026-12-11',
+                                                      through='2026-12-11', minDays=10))
+    assert cli.main(['close']) == 0
+    index = _git_at(remotes[0], 'show', 'main:index.html')
+    assert 'href="#v=因子"' in index and '本晚研究标记' not in index and 'id="factor-data"' not in index
+    key = base64.b64decode(_key()['key'])
+    packed = _open(json.loads(_git_at(remotes[0], 'show', 'main:pages.json')), key)
+    data = _open(json.loads(_git_at(remotes[0], 'show', 'main:data.json')), key)
+    assert packed['v'] == data['pages_v'] and '明日' not in packed['pages']
+    page = packed['pages']['因子']
+    assert '本晚研究标记' in page and 'data-v="因子" aria-current=page' in page
+    assert 'data-v="历史">返回历史' in page and 'id="duel"' not in packed['pages']['历史']
 
 
 def test_close_skip_repacks_after_add_failure(site, remotes, monkeypatch):

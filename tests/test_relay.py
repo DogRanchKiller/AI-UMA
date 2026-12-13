@@ -74,6 +74,21 @@ def test_previous_day_conflict_is_not_paired(days):
     assert relay.day_counts(E) is None                            # 没有日历时按摘要配 12-07，那天没有池子
 
 
+def test_corrupt_quotes_do_not_prove_a_touch_or_override_a_missing_pool(days):
+    row = dict(code='sh600001', name='甲', trade_date=E, preclose=10, open=10, low=9, high=11, close=10)
+    days(D, 'zt', _zt(('sh600001', '甲', 1)))
+    today = _zt(('sh600002', '乙', 1))
+    days(E, 'zt', today)
+    days(E, 'zb', [])
+    for rows in ([dict(row, trade_date=D)], [row, dict(row, high=10)], [dict(row, close=12)]):
+        days(E, 'market', rows)
+        assert relay.day_counts(E, CAL, {E: {'sh600001'}})[0]['touched'] is None
+    days(E, 'market', [row])
+    assert relay.day_counts(E, CAL)[0]['touched'] == 1
+    days(E, 'zt', today + today)
+    assert relay.day_counts(E, CAL) is None
+
+
 def test_window_uses_last_five_calendar_days_not_older_summaries(days):
     cal = ['2026-12-01', '2026-12-02', '2026-12-03', B, P, D, E]
     for day in cal:

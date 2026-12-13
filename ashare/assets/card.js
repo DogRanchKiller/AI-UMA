@@ -50,7 +50,7 @@ function descs(k) {
   const order = {多头: '均线多头排列（5 日 > 10 日 > 20 日）', 空头: '均线空头排列（5 日 < 10 日 < 20 日）', 缠绕: '均线缠绕'};
   if (d.order) out.push([order[d.order] || d.order, d.order === '多头' ? 'up' : d.order === '空头' ? 'down' : '']);
   if (d.r20 != null) out.push([`近 20 个交易日 ${pc(d.r20)}`, cls(d.r20)]);
-  if (d.hi60 != null) out.push([d.hi60 >= 0 ? `收在近 ${k.c.length} 日最高` : `离近 ${k.c.length} 日最高 ${pc(d.hi60)}`, '']);
+  if (d.hi60 != null) out.push([`距近 ${k.c.length} 根日线盘中最高（含当日）约 ${pc(d.hi60)}`, '']);
   if (d.vol != null) out.push([`近 5 天的量是之前 20 天的 ${d.vol.toFixed(2)} 倍`, '']);
   if (d.last_zt === 0) out.push(['今天涨停', 'up']);
   else if (d.last_zt != null) out.push([`${d.last_zt} 个交易日前涨停过`, '']);
@@ -63,6 +63,9 @@ function show(code) {
   const m = CARDS[code];
   if (!m) return;
   const k = m.k;
+  const detail = document.getElementById('card-decision');
+  if (detail && document.querySelector('.views a[data-v="决策"]')) detail.href = `决策.html#overview/${code}`;
+  else if (detail) detail.hidden = true;
   document.getElementById('card-name').innerHTML = esc(m.name) + ` <small>${esc(code.slice(2))}${m.ind ? ' · ' + esc(m.ind) : ''}</small>`;
   document.getElementById('card-tags').innerHTML = m.tags.map(t => `<span class="pill">${esc(t)}</span>`).join('');
   const box = document.getElementById('card-chart'), tipEl = document.getElementById('card-tip');

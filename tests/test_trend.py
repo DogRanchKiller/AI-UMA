@@ -6,6 +6,43 @@ from ashare import patterns, rules, trend
 from helpers import make_bars, trading_days
 
 
+def test_daily_changes_crosses_before_rounding_and_ignores_future():
+    days = trading_days(62)
+    code = 'sh600001'
+    b = make_bars(code, [10.] * 58 + [10.01, 10., 11., 20.], days=days,
+                  volumes=[100.] * 59 + [220., 90., 9999.])
+    b.loc[59, 'low'] = 9.98
+    quotes = {days[i]: {code: b.at[i, 'close']} for i in (58, 59, 60)}
+    result = trend.daily_changes(b.sample(frac=1, random_state=5), quotes, days)
+    # 5 日线和收盘价显示均为 10.00，但当天收盘已低于未舍入的均线。
+    assert result[days[59]][code] == [10., 10., 10., 10., 9.98, 10., 2.2, 0., 10.01, 10.,
+                                      '多头', -1, '多头', 1, 1]
+    assert result[days[58]][code][3] is None
+    assert result[days[58]][code][10:] == ['多头', 1, '缠绕', 0, 0]
+    assert result[days[60]][code][11:] == [1, '多头', -1, 0]
+    d = days[59]
+    assert trend.daily_changes(b.iloc[:60], {d: quotes[d]}, days[:60])[d] == result[d]
+    json.dumps(result, allow_nan=False)
+
+
+def test_daily_changes_adjustment_missing_days_and_bad_closes():
+    days = trading_days(22)
+    d, code = days[-1], 'sh600001'
+    b = make_bars(code, [10.] * 21 + [5.1], days=days)
+    b.loc[21, ['open', 'preclose', 'high', 'low', 'adj']] = [5., 5., 5.2, 4.96, 2.]
+    quotes = {d: {code: 5.1}}
+    values = trend.daily_changes(b, quotes, days)[d][code]
+    assert values[:10] == [5.02, 5.01, 5., None, 4.96, 5., None, 2., 5., 5.]
+    assert values[11:] == [1, '缠绕', 0, 1]
+    for missing in (b.drop(20), pd.concat([b, b.iloc[[20]]]), b.assign(volume=b.volume.mask(b.index == 20, 0))):
+        gap = trend.daily_changes(missing, quotes, days)[d][code]
+        assert gap[:10] == [None] * 4 + [4.96] + [None] * 5
+        assert gap[10:] == ['', None, '', None, None]
+    assert trend.daily_changes(b, {d: {code: 5.2}}, days) == {d: {}}
+    assert trend.daily_changes(b, {d: {}}, days) == {d: {}}
+    assert trend.daily_changes(b.iloc[-1:], quotes, [d])[d][code][5] is None
+
+
 def test_cards_trends_windows_and_cutoff():
     days = trading_days(62)
     # 第 1 天的高价和涨停不在最后 60 根；第 62 天是未来数据。

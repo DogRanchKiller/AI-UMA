@@ -169,8 +169,14 @@ def test_close_end_to_end_then_skip_on_holiday(env, monkeypatch):
     page = (env / '复盘' / '最新.html').read_text(encoding='utf-8')
     assert '主板复盘' in page and '甲' in page and page == (env / '复盘' / f'{TODAY}.html').read_text(encoding='utf-8')
     assert (env / '手机' / '最新.md').read_text(encoding='utf-8') == text
-    assert (env / '手机' / '最新.html').read_text(encoding='utf-8') == page
-    assert (env / '手机' / '盘中.html').read_text(encoding='utf-8') == (env / '复盘' / '盘中.html').read_text(encoding='utf-8')
+    for name in ('最新.html', '盘中.html', '历史.html', f'{TODAY}.html'):
+        copied = (env / '手机' / name).read_text(encoding='utf-8')
+        local = (env / '复盘' / name).read_text(encoding='utf-8')
+        nav = copied.split('<div class="views">')[1].split('</div>')[0]
+        assert nav.count('href=') == 3 and all(f'href="{p}.html"' in nav for p in ('最新', '盘中', '历史'))
+        assert 'href="明日.html"' in local and 'href="明日.html"' not in copied
+        if name != '历史.html':
+            assert copied.split('</nav>', 1)[1] == local.split('</nav>', 1)[1]
     picks = pd.read_csv(env / 'data' / 'picks.csv', dtype={'code': str}, encoding='utf-8-sig')
     assert picks[picks['list'] == 'first']['code'].tolist() == ['sz000001']
     b = bars.load()
@@ -426,6 +432,15 @@ def test_auction_ratio_uses_picks_fallback(env, monkeypatch):
     daily._write_csv(pd.DataFrame({'code': [CODES[0]], 'amount': [1.5e7]}), market)
     daily.auction(clock=lambda: _at(TODAY, 9, 26))
     assert pd.read_csv(out).set_index('code')['ratio'].to_dict() == {CODES[0]: 0.1, CODES[1]: 0.05}
+    for bad in (_snap(TODAY), pd.concat([_snap(prev), _snap(prev)])):
+        daily._write_csv(bad.assign(amount=1.5e7), market)
+        daily.auction(clock=lambda: _at(TODAY, 9, 26))
+        assert pd.read_csv(out).set_index('code')['ratio'].to_dict() == {CODES[0]: 0.05, CODES[1]: 0.05}
+    picks = market.with_name('picks.csv')
+    daily._write_csv(daily._read_csv(picks).iloc[:1], picks)
+    with pytest.raises(daily.Skip, match='不属同一批'):
+        daily.auction(clock=lambda: _at(TODAY, 9, 26))
+    assert len(pd.read_csv(out)) == 2
 
 
 @pytest.mark.parametrize('missing', ['md', 'html'])
@@ -573,6 +588,7 @@ def test_auction_rows_mark_limit_price_by_cent(env, monkeypatch):
     assert rows['at_limit'].astype(str).tolist()[:2] == ['True', 'False']
     page = (paths.REPORTS / '最新.html').read_text(encoding='utf-8')
     assert page.count('class="auc-limit"') == 1 and '大幅高开 · 涨停价' in (paths.REPORTS / '最新.md').read_text(encoding='utf-8')
+    assert 'data-p="8.50"' in page and 'data-limit="1"' in page      # 竞价价只在网页里给预案标记，不写进 CSV
 
 
 def test_tencent_fallback_when_eastmoney_down(env, monkeypatch):
@@ -584,6 +600,22 @@ def test_tencent_fallback_when_eastmoney_down(env, monkeypatch):
     assert src.startswith('腾讯') and len(snap) == 3
     with pytest.raises(daily.Skip):
         daily.midday(now=datetime.combine(TODAY, datetime.min.time()).replace(hour=11, minute=40))
+
+
+def test_snapshot_partial_keeps_only_same_day_eastmoney_flow(env, monkeypatch):
+    qq = _snap()
+    em = qq.iloc[:1].copy()
+    em.attrs['partial'] = True
+    monkeypatch.setattr(daily, 'load_info', lambda: qq[['code']])
+    monkeypatch.setattr(sources, 'snapshot', lambda: em)
+    monkeypatch.setattr(sources, 'snapshot_qq', lambda codes: qq)
+    snap, src = daily.take_snapshot(TODAY, with_flow=False)
+    assert src == '东财' and snap.attrs['qq_extra'] == 2
+    assert snap.loc[snap.code != em.code.iloc[0], 'net_main'].isna().all()
+    assert snap.set_index('code').at[em.code.iloc[0], 'net_main'] == em.net_main.iloc[0]
+    em = qq.assign(trade_date=TODAY - timedelta(days=1))
+    snap, src = daily.take_snapshot(TODAY, with_flow=False)
+    assert src == sources.QQ_SOURCE and daily._data_day(snap) == TODAY
 
 
 def test_snapshot_ignores_future_rows(env, monkeypatch):

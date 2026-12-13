@@ -5,6 +5,7 @@
 # 本地杂项
 /docs/handoff/
 /.StanAgent/agents/paper-trader.md
+/.StanAgent/agents/paper-trader-a2.md
 .agent-teams/
 .uma/
 .uma-probe-*/

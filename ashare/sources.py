@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import math
+import re
 import time
+from contextvars import ContextVar
 from datetime import date, datetime
 
 import pandas as pd
@@ -35,7 +37,14 @@ BATCH = 500
 
 def _ulist(secids: list[str]) -> list[dict]:
     j = get_json(ULIST, {'fltt': 2, 'invt': 2, 'secids': ','.join(secids), 'fields': ','.join(SNAP_FIELDS)})
-    return (j.get('data') or {}).get('diff') or []
+    if not isinstance(j, dict) or j.get('rc') != 0 or not isinstance(j.get('data'), dict):
+        raise ValueError('东财快照接口报错或缺 data')
+    rows = j['data'].get('diff')
+    if not isinstance(rows, list) or any(not isinstance(r, dict) or not r.get('f12') or
+                                         r.get('f13') not in (0, 1, '0', '1') or
+                                         not {'f2', 'f5', 'f297'} <= r.keys() for r in rows):
+        raise ValueError('东财快照 diff 格式不对')
+    return rows
 
 
 def _name(name) -> str:
@@ -45,29 +54,97 @@ def _name(name) -> str:
 
 def snapshot(secids: list[str] | None = None) -> pd.DataFrame:
     """主板个股快照。停牌、退市（无报价）的行去掉。trade_date 是行情所属交易日。
-    一批一批顺序取，批与批之间由 net.get_json 隔开（东财两个请求至少隔 1 秒）。"""
+    一批一批顺序取，批与批之间由 net.get_json 隔开（东财两个请求至少隔 1 秒）。
+
+    单批出错保留其他批；接口熔断后 get_json 会直接拒绝，不再发请求。"""
     secids = secids or board.all_secids()
-    rows = []
+    rows, first_exc = [], None
     for i in range(0, len(secids), BATCH):
-        rows += _ulist(secids[i:i + BATCH])
-    df = pd.DataFrame(rows).rename(columns=SNAP_FIELDS)
+        try:
+            rows.extend(_ulist(secids[i:i + BATCH]))
+        except TimeoutError as exc:
+            first_exc = first_exc or exc
+            break
+        except (requests.RequestException, ValueError) as exc:
+            first_exc = first_exc or exc
+    if not rows and first_exc is not None:
+        raise first_exc
+    df = pd.DataFrame(rows, columns=list(SNAP_FIELDS)).rename(columns=SNAP_FIELDS)
     if df.empty:
         return pd.DataFrame(columns=['code', *SNAP_FIELDS.values()])
     for col in NUMERIC:
         df[col] = pd.to_numeric(df[col], errors='coerce')
+    df['net_main'] = df['net_main'].replace([float('inf'), -float('inf')], float('nan'))
     df['code'] = [board.to_code(n, m) for n, m in zip(df['num'], df['market'])]
     df['name'] = df['name'].map(_name)
     df['industry'] = df['industry'].replace('-', '')
     df['trade_date'] = pd.to_datetime(df['trade_date'].astype(str), format='%Y%m%d', errors='coerce').dt.date
     df = df[df['code'].map(board.is_main) & (df['close'] > 0) & (df['volume'] > 0)]
-    return df.drop(columns=['num', 'market']).drop_duplicates('code').reset_index(drop=True)
+    out = df.drop(columns=['num', 'market']).drop_duplicates().drop_duplicates(['code', 'trade_date'], keep=False).reset_index(drop=True)
+    if first_exc is not None:
+        out.attrs['partial'] = True
+    return out
 
 
 QQ = 'https://qt.gtimg.cn/q='
+snapshot_request = ContextVar('snapshot_request', default=(None, None))  # 定时快照的报价区间和最晚可用时刻
 QQ_SOURCE = '腾讯（无主力资金、无行业）'
 SINA_SOURCE = '腾讯行情 + 新浪资金（口径和东财不同）'
+EM_SINA_SOURCE = '东财行情 + 新浪资金（口径和东财不同）'
+MIXED_SINA_SOURCE = '东财及腾讯行情 + 新浪资金（口径和东财不同）'
+SOURCE_PENDING = '资金来源待确认'
+FLOW_NAMES = {'东财': '东财', SINA_SOURCE: '新浪'}
 SINA_FLOW = ('https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/'
              'MoneyFlow.ssl_bkzj_ssggzj')
+
+
+def source_kind(label):
+    """将存档标签还原为资金口径；腾讯纯行情单列，不能当成资金。"""
+    base, sep, note = label.partition('（腾讯补 ')
+    if sep and not re.fullmatch(r'[1-9]\d* 只(?:，这些没有资金和行业)?）', note):
+        return ''
+    if base in (SINA_SOURCE, EM_SINA_SOURCE, MIXED_SINA_SOURCE):
+        return SINA_SOURCE
+    return base if base in ('东财', QQ_SOURCE) else ''
+
+
+def saved_table(path, *, require_date=False, log=None):
+    """按整批使用的交易日存档：旧摘录可无日期，有日期则每行都要对上。空池凭据由调用方核实。"""
+    if not path.is_file():
+        return None
+    try:
+        frame = pd.read_csv(path, dtype={'code': str}, encoding='utf-8-sig')
+        if 'code' not in frame or not frame.code.is_unique or not frame.code.fillna('').map(board.is_main).all():
+            raise ValueError('代码无效或重复')
+        if require_date or 'trade_date' in frame:
+            if 'trade_date' not in frame or not frame.trade_date.fillna('').eq(path.parent.name).all():
+                raise ValueError('快照日期不符')
+    except (OSError, ValueError) as exc:
+        if log:
+            log(f'{path.parent.name} {path.name} 无法使用：{exc}')
+        return None
+    return frame
+
+
+def saved_source(directory, snap, *, midday=False):
+    path = directory / ('midday_source.txt' if midday else 'source.txt')
+    has_flow = snap is not None and 'net_main' in snap and snap.net_main.notna().any()
+    if path.is_file():
+        label = path.read_text(encoding='utf-8').strip()
+        kind = source_kind(label)
+        if not kind or (kind == QQ_SOURCE and has_flow):
+            return SOURCE_PENDING
+        return label
+    # 12-07 起午间、收盘都可能用新浪，不能从净额非空倒推口径。
+    if directory.name < '2026-12-07' and (midday or has_flow):
+        return '东财'
+    return SOURCE_PENDING
+
+
+def flow_values(frame, source):
+    if source not in FLOW_NAMES or 'net_main' not in frame:
+        return pd.Series(float('nan'), index=frame.index)
+    return pd.to_numeric(frame['net_main'], errors='coerce').replace([math.inf, -math.inf], float('nan'))
 
 
 def parse_sina_flow(rows: list[dict]) -> pd.DataFrame:
@@ -78,7 +155,14 @@ def parse_sina_flow(rows: list[dict]) -> pd.DataFrame:
     frame = pd.DataFrame(rows, columns=list(fields)).rename(columns=fields)
     for col in ('flow_close', 'flow_amount', 'net_main'):
         frame[col] = pd.to_numeric(frame[col], errors='coerce')
-    return frame.drop_duplicates('code', keep='last').reset_index(drop=True)
+    return _unique_flow(frame)
+
+
+def _unique_flow(frame):
+    # 分页边界也可能重复。保留冲突代码的空记录，下一页再出现也不能恢复成任一方向。
+    frame = frame.drop_duplicates().copy()
+    frame.loc[frame.code.duplicated(keep=False), ['flow_close', 'flow_amount', 'net_main']] = math.nan
+    return frame.drop_duplicates('code').reset_index(drop=True)
 
 
 def sina_flow() -> pd.DataFrame:
@@ -105,7 +189,7 @@ def sina_flow() -> pd.DataFrame:
                     time.sleep(1)
             pages.append(frame)
             if len(rows) < params['num']:
-                return pd.concat(pages, ignore_index=True).drop_duplicates('code', keep='last').reset_index(drop=True)
+                return _unique_flow(pd.concat(pages, ignore_index=True))
     raise ValueError('新浪资金取满 12 页仍未结束')
 
 
@@ -141,32 +225,41 @@ def index_quotes(day: date) -> list[dict] | None:
     return [quotes[code] for code in names]
 
 
-def _qq(codes: list[str], window: tuple[str, str] | None = None) -> list[dict]:
-    """window：('092500', '093000') 这样的时分秒区间，只要报价时刻落在里面的行（竞价用：9:25 前是虚拟价，9:30 后混进连续竞价）。"""
+def qq_lines(codes: list[str]) -> list[tuple[str, list[str]]]:
+    """一次腾讯合批，保留原始秒数、重复行和截断行，交给各用途按自己的时窗核验。"""
     from .net import _session
 
     response = _session(False).get(QQ + ','.join(codes), timeout=10)
     if response.status_code != 200:
         raise HTTPError(f'腾讯行情 HTTP {response.status_code}', response=response)
-    lines = [line.strip() for line in response.text.split(';') if line.lstrip().startswith('v_') and '="' in line]
+    lines = []
+    for line in response.text.split(';'):
+        key, sep, payload = line.strip().partition('="')
+        if sep and key.startswith('v_'):
+            lines.append((key.strip()[2:], payload.split('~')))
     if not lines:
         raise ValueError('腾讯回包没有行情行')
-    rows, wanted, seen = [], set(codes), set()
-    for line in lines:
-        key, payload = line.split('="', 1)
-        code, v = key.strip()[2:], payload.split('~')
+    return lines
+
+
+def _qq(codes: list[str], window: tuple[str, str] | None = None) -> list[dict]:
+    """window：('092500', '093000') 这样的时分秒区间，只要报价时刻落在里面的行（竞价用：9:25 前是虚拟价，9:30 后混进连续竞价）。"""
+    lines = qq_lines(codes)
+    _, as_of = snapshot_request.get()
+    latest = (as_of or datetime.now()).strftime('%Y%m%d%H%M%S')
+    rows, wanted = [], set(codes)
+    for code, v in lines:
         if len(v) < 50 or not v[2]:
             # 有代码却不到 50 个字段是回包截断，整批重取；没报价（停牌、退市）的照旧跳过
             if len(v) >= 3 and v[2]:
                 raise ValueError(f'腾讯回包 {code} 一行不完整')
             continue
-        # 没请求的、重复的、代码对不上的行不要；请求了没回的（退市等）不在这里报错，整体覆盖率由 take_snapshot 判断
+        # 同码行留到数值和日期解析后再比，不能先拿第一条掩盖冲突。
         stamp = v[30]
-        if code not in wanted or code in seen or v[2] != code[2:] or len(stamp) != 14 or not stamp.isdigit():
+        if code not in wanted or v[2] != code[2:] or len(stamp) != 14 or not stamp.isdigit():
             continue
-        if window and not window[0] <= stamp[8:] < window[1]:
+        if not _hhmm(stamp[8:]) or (window and (stamp > latest or not window[0] <= stamp[8:] < window[1])):
             continue
-        seen.add(code)
         amount = v[35].split('/')
         rows.append({'code': code, 'name': v[1], 'close': v[3], 'preclose': v[4],
                      'open': v[5], 'volume': v[6], 'high': v[33], 'low': v[34], 'pct': v[32],
@@ -177,19 +270,24 @@ def _qq(codes: list[str], window: tuple[str, str] | None = None) -> list[dict]:
 
 def snapshot_qq(codes: list[str], window: tuple[str, str] | None = None) -> pd.DataFrame:
     """备用快照：腾讯行情。没有主力净额和行业，只在东财不可用时用。window 见 _qq。"""
+    window = window or snapshot_request.get()[0]
     batches = [codes[i:i + 60] for i in range(0, len(codes), 60)]
-    rows = []
+    rows, first_exc = [], None
     for part in batches:
         for attempt in range(3):
             try:
                 rows += _qq(part, window)
                 break
-            except Exception:
+            except (requests.RequestException, ValueError) as exc:
                 if attempt < 2:
                     time.sleep(1)
-                elif not (window and rows):
+                elif not window:
                     raise
-                # 竞价只对照昨晚名单：已经取到的批次留着，没取到的这批算没有报价（名单覆盖里会写出来）
+                else:
+                    # 定时快照留住前后成功的批次，行情覆盖门槛由 take_snapshot 按用途检查。
+                    first_exc = first_exc or exc
+    if not rows and first_exc is not None:
+        raise first_exc
     if not rows:
         return pd.DataFrame(columns=['code', 'name', *NUMERIC, 'industry', 'trade_date'])
     df = pd.DataFrame(rows)
@@ -201,7 +299,10 @@ def snapshot_qq(codes: list[str], window: tuple[str, str] | None = None) -> pd.D
     df['name'] = df['name'].map(board.clean_name)
     df['trade_date'] = pd.to_datetime(df['trade_date'], format='%Y%m%d', errors='coerce').dt.date
     df = df[df['code'].map(board.is_main) & (df['close'] > 0) & (df['volume'] > 0)]
-    return df.drop_duplicates('code').reset_index(drop=True)
+    out = df.drop_duplicates().drop_duplicates(['code', 'trade_date'], keep=False).reset_index(drop=True)
+    if first_exc is not None:
+        out.attrs['partial'] = True
+    return out
 
 
 def _hhmm(v) -> str:

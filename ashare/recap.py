@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from . import board
-from .sources import SINA_SOURCE
+from .sources import SINA_SOURCE, flow_values
 
 LIST_COLS = ['code', 'name', 'industry', 'boards', 'first_seal', 'breaks', 'seal_fund', 'pct', 'close',
              'amount', 'turnover', 'net_main', 'net_am', 'net_pm', 'since_zt', 'drawdown', 'vol_x', 'ma10_gap', 'trigger_price', 'trigger_cut']
@@ -39,7 +39,7 @@ def mood(s: dict) -> str:
     return '一般'
 
 
-def _attach(df: pd.DataFrame, snap, mid, info) -> pd.DataFrame:
+def _attach(df: pd.DataFrame, snap, morning, info) -> pd.DataFrame:
     df = df.copy()
     if info is not None and len(info):
         meta = info.drop_duplicates('code', keep='last').set_index('code')
@@ -58,8 +58,8 @@ def _attach(df: pd.DataFrame, snap, mid, info) -> pd.DataFrame:
         for col in ('turnover', 'amount'):
             if col not in df or df[col].isna().all():
                 df[col] = df['code'].map(s[col])
-    if mid is not None and len(mid):
-        am = df['code'].map(mid.set_index('code')['net_main'])
+    if morning is not None:
+        am = df['code'].map(morning)
         df['net_am'], df['net_pm'] = am, df.get('net_main', np.nan) - am
     for col in LIST_COLS:
         if col not in df:
@@ -117,12 +117,14 @@ def build(day: str, f: pd.DataFrame, pools: dict, snap=None, mid=None, info=None
           typical=0, close_source='东财', midday_source='东财') -> dict:
     """f：patterns.signals 之后的全量表；pools：kind → DataFrame 或 None，
     涨停池不是东财原样时另带 note（写进摘要的 source）。"""
-    # 日线不带名称；同一代码优先认当天快照，查不到名称时不因此剔除。
-    if snap is not None and ('net_main' not in snap or not close_source):
-        snap = snap.assign(net_main=np.nan)
+    if snap is not None:
+        snap = snap.assign(net_main=flow_values(snap, close_source))
     sina = close_source == SINA_SOURCE
-    if midday_source not in ('东财', SINA_SOURCE) or sina != (midday_source == SINA_SOURCE):
-        mid = None  # 两套资金定义不能相减；旧版纯腾讯收盘仍可单列东财上午值。
+    morning = None
+    # 两套资金定义不能相减；旧版纯腾讯收盘仍可单列东财上午值。
+    if mid is not None and len(mid) and sina == (midday_source == SINA_SOURCE):
+        morning = flow_values(mid.set_index('code'), midday_source)
+    # 日线不带名称；同一代码优先认当天快照，查不到名称时不因此剔除。
     zt, zb, dt, yzt = (pools.get(k) for k in ('zt', 'zb', 'dt', 'yzt'))
     names = pd.Series(dtype=str)
     # 当天池名优先于最近一次的资料表，最终以当天快照为准（包括戴帽和摘帽）。
@@ -185,6 +187,7 @@ def build(day: str, f: pd.DataFrame, pools: dict, snap=None, mid=None, info=None
     ladder_counts = zt['boards'].value_counts().sort_index(ascending=False)
     s['ladder'] = {int(k): int(v) for k, v in ladder_counts.items()}
     s['top_boards'] = max(s['ladder'], default=0)
+    net_total = None
     if snap is not None and len(snap):
         live = snap[~snap['code'].isin(excluded)]
         s['up'], s['down'] = int((live['pct'] > 0).sum()), int((live['pct'] < 0).sum())
@@ -198,29 +201,34 @@ def build(day: str, f: pd.DataFrame, pools: dict, snap=None, mid=None, info=None
             warnings.append(f'有 {live.pct.isna().sum()} 只涨幅未知，涨跌家数缺数')
         expected = max(len(live), len(today), typical - len(snap) + len(live))
         covered = int(live.net_main.notna().sum())
-        s['net_main'] = _yi(live.net_main.sum()) if not sina and covered and covered >= .95 * expected else None
+        s['flow_count'], s['flow_total'] = covered, len(live)
+        if not sina and covered and covered >= .95 * expected:
+            net_total = live.net_main.sum()
+        s['net_main'] = _yi(net_total)
         if not sina and s['net_main'] is None:
             warnings.append(f'主力资金覆盖 {covered}/{expected} 只，市场和行业合计没取到')
     else:
+        live, expected = today, len(today)
         s['up'], s['down'] = int((today['pct'] > 0).sum()), int((today['pct'] < 0).sum())
         if today['pct'].isna().any():
             s['up'] = s['down'] = None
         s['amount'] = _yi(today['amount'].sum(min_count=max(1, len(today))))
-    if not sina and mid is not None and len(mid):
-        universe = live if snap is not None and len(snap) else today
-        am = universe['code'].map(mid.set_index('code')['net_main'])
-        # 有数的票不到 MID_COVER 就不报合计（午间走了没有主力净额的腾讯备用、或回包不全）；
-        # 够了的话，午间快照里没有的多半是上午停牌，上午净额按 0 算。个股有数的时段仍逐只保留。
-        if len(am) and am.notna().sum() >= MID_COVER * (expected if snap is not None and len(snap) else len(am)):
-            s['net_am'] = _yi(am.sum())
-            if 'net_main' in universe and universe['net_main'].notna().mean() >= MID_COVER:
-                s['net_pm'] = _yi((universe['net_main'] - am.fillna(0)).sum())
+    if not sina and morning is not None:
+        # 有全天合计时，两段都只算进入合计的票；缺全天合计仍可单列上午。
+        codes = live['code'] if net_total is None else live.loc[live.net_main.notna(), 'code']
+        am = morning[morning.index.isin(codes)]
+        # 覆盖达标时，仅午间整行缺席的票按上午停牌处理；有行情却缺净额不能算零。
+        if len(am) and len(am) >= MID_COVER * expected and am.notna().all():
+            am_total = am.sum()
+            s['net_am'] = _yi(am_total)
+            if net_total is not None:
+                s['net_pm'] = _yi(net_total - am_total)
     if warnings:
         s['source'] = '；'.join(warnings)
     s['mood'] = mood(s)
 
     lists = {}
-    zt = _attach(zt, snap, mid, info).assign(reason='', top_concept='')
+    zt = _attach(zt, snap, morning, info).assign(reason='', top_concept='')
     lists['ladder'] = zt[zt['boards'] >= 2].sort_values(['boards', 'first_seal'], ascending=[False, True])
     heat = zt['industry'].fillna('').value_counts()
     first = zt[zt['boards'] == 1].assign(_heat=lambda d: d['industry'].map(heat.drop('', errors='ignore')).fillna(0))
@@ -234,9 +242,9 @@ def build(day: str, f: pd.DataFrame, pools: dict, snap=None, mid=None, info=None
 
     t = today.assign(drawdown=(today['c'] / today['cmax6'] - 1) * 100, vol_x=today['volume'] / today['v5'],
                      ma10_gap=(today['c'] / today['ma10'] - 1) * 100, pct=today['pct'] * 100)
-    pb = _attach(t[t['pullback']], snap, mid, info)
+    pb = _attach(t[t['pullback']], snap, morning, info)
     lists['pullback'] = pb.sort_values(['since_zt', 'drawdown']).reset_index(drop=True)
-    bo = _attach(t[t['breakout']], snap, mid, info)
+    bo = _attach(t[t['breakout']], snap, morning, info)
     lists['breakout'] = bo.sort_values('amount', ascending=False).reset_index(drop=True)
     if snap is not None and len(snap) and 'industry' in snap and s.get('net_main') is not None:
         grouped = live.groupby('industry')['net_main']

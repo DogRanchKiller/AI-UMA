@@ -116,11 +116,22 @@ def test_run_end_to_end_and_judge():
     first = text.split('\n')[4]                                       # 标题、空行、数据日期、空行之后第一行就是结论
     assert first.startswith(f'结论：一共算了 {len(tested)} 个组合') and '0 个达到「待验证」' in first
     assert '只作对照' in first and '不是买入理由' in first
+    assert '假设触板能成交' in text and '没有对多次筛选做统计校正' in text
+    assert '上影线长度至少为昨收的 3%' in text and '| 没有待验证的做法 |' not in text
     ledger = checkup.run(f)
     text2 = checkup.render(ledger, pd.Timestamp('2026-03-02'))
     assert '各按成交笔数平均' in text2 and '均值差不能归因于买点' in text2
     for report in (text, text2):
         assert all(term in report for term in ['次日停牌', '收盘集合竞价', '开盘高于跌停价', '尾盘排', '只作'])
+
+
+def test_checkup_pairs_only_settled_signal_days_with_equal_daily_weights():
+    t = pd.DataFrame([('01', 'first', .02), ('01', 'first', .04), ('01', 'all', .01),
+                      ('02', 'first', -.01), ('02', 'all', .00), ('03', 'first', .90),
+                      ('03', 'all', None), ('04', 'all', .50)], columns=['date', 'list', 'rule'])
+    t = t.assign(year='2026', gap_label='平开', exit='收盘', buy=1, day1=0., d2=0., d3=0.)
+    text = checkup.render(t, pd.Timestamp('2026-03-02'))
+    assert '| 首板次日 | 2 | +1.00% | +0.50% | +0.50 |' in text
 
 
 def test_hit_entry_buys_at_limit_even_if_board_breaks():

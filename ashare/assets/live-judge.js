@@ -22,6 +22,8 @@ const pc = (v, d = 2) => Number.isFinite(v) ? '<span class="' + (v > 0 ? 'up' : 
 const share = v => v === null || v === undefined || !Number.isFinite(v) ? '—' : Math.round(v * 100) + '%';
 const wan = v => v >= 1e8 ? (v / 1e8).toFixed(2) + '亿' : Math.round(v / 1e4) + '万';
 const MOOD_CLASS = {'偏强': 'up', '一般': 'mid', '偏弱': 'down'};
+const PAUSE = {closed: '休市', pre: '还没开盘', lunch: '午休', post: '已收盘'};
+const waiting = k => !S[k].busy && PAUSE[phase(bj(Date.now()))] ? '等待交易时段' : '正在取数…';
 const pill = m => '<span class="pill ' + (MOOD_CLASS[m] || '') + '">' + m + '</span>';
 // 只平均有数的（腾讯偶尔给空涨幅）
 function mean(xs) {
@@ -32,17 +34,50 @@ const LISTS = [['ladder', '连板'], ['first', '首板'], ['pullback', '涨停�
 
 const EPS = 1e-6;
 // 名单股现在的状态：zt 封住涨停（涨停价上没有卖单）、zb 炸开（今天碰过涨停价、现在没封住）、dt 跌停、none 还没成交；
-// unk 在涨停价上但腾讯没给卖一量，看不出封没封住
+// unk 在涨停价上但卖一量缺失或价量矛盾，看不出封没封住；missing 缺成交量或价格
 function state(q) {
-  if (!traded(q)) return 'none';
-  if (q.up > 0 && q.price >= q.up - EPS && Number.isNaN(q.askVol)) return 'unk';
-  if (q.up > 0 && q.price >= q.up - EPS && !(q.askVol > 0)) return 'zt';
+  if (!traded(q)) return q && q.vol !== 0 ? 'missing' : 'none';
+  if (q.up > 0 && q.price >= q.up - EPS) {
+    if (q.askVol === 0) return q.ask > 0 ? 'unk' : 'zt';
+    if (!(q.askVol > 0)) return 'unk';
+  }
   if (q.down > 0 && q.price <= q.down + EPS) return 'dt';
   if (q.up > 0 && q.high >= q.up - EPS) return 'zb';
   return '';
 }
-const seal = q => state(q) === 'zt' ? q.bidVol * 100 * q.bid : 0;   // 元
+// 只有涨停价上的买一才能算封单（元）。封住但买一缺数时不算成零、也不报封单减半。
+function seal(q) {
+  if (state(q) !== 'zt') return 0;
+  return q.bidVol > 0 && Math.abs(q.bid - q.up) < EPS ? q.bidVol * 100 * q.bid : NaN;
+}
 function traded(q) { return !!q && q.vol > 0 && q.price > 0; }
+
+// 盘口只对比本次和紧邻一次的同股报价。取数、报价都不能断档；午休、集合竞价和盘后只列截面。
+const BOOK_GAP = 90e3;
+function bookSession(ms) {
+  const {min, wd} = bj(ms);
+  if (wd === 0 || wd === 6) return '休市';
+  return min < 565 ? '开盘前' : min < 570 ? '开盘集合竞价' : min <= 690 ? '上午' :
+         min < 780 ? '午休' : min < 897 ? '下午' : min < 900 ? '收盘集合竞价' : '已收盘';
+}
+
+function bookSnapshot(code) {
+  const q = S.quotes, x = q.data?.get(code), now = Date.now(), session = bookSession(now);
+  if (!x) return {why: q.error ? '这次没取到名单行情' : q.at ? '这次没有这只股票的报价' : '还没取到这只股票的报价'};
+  if (q.error) return {x, why: '这次取数失败，显示上次快照'};
+  if (x.ts > now || x.ts > q.at) return {x, why: '报价晚于本机时间'};
+  if (bj(x.ts).day !== bj(now).day) return {x, why: '不是今天的报价'};
+  if (session !== '上午' && session !== '下午') return {x, why: session + '，只看快照'};
+  if (now - x.ts > BOOK_GAP || bookSession(x.ts) !== session) return {x, why: '报价已过时'};
+  if (!traded(x)) return {x, why: x.vol === 0 ? '尚无成交' : '缺成交量或现价'};
+  const p = q.previous, prev = p?.data.get(code);
+  if (!prev) return {x, why: '等下一次连续报价再比较'};
+  if (x.ts <= prev.ts) return {x, why: x.ts === prev.ts ? '报价时间未更新' : '报价时间回退'};
+  if (!traded(prev) || bookSession(prev.ts) !== session || prev.ts > p.at || p.at - prev.ts > BOOK_GAP ||
+      q.at <= p.at || q.at - p.at > BOOK_GAP || x.ts - prev.ts > BOOK_GAP) return {x, why: '上次报价不连续'};
+  if (x.vol < prev.vol || x.amount < prev.amount) return {x, why: '累计成交数据回退'};
+  return {x, prev};
+}
 
 // 今天盘中的池子和名单状态记一份（只在内存里），留 45 分钟，「变化」拿来比
 function remember(k) {
@@ -50,7 +85,7 @@ function remember(k) {
   if (k === 'flow' || !s.data || s.day !== bj(s.at).day) return;
   const set = rows => new Set(rows.map(r => r.code));
   const snap = k === 'pools' ? {zt: set(s.data.zt), zb: set(s.data.zb), dt: set(s.data.dt)}
-                             : new Map([...s.data].map(([c, q]) => [c, {st: state(q), seal: seal(q)}]));
+                             : new Map([...s.data].map(([c, q]) => [c, {st: state(q), seal: seal(q), ts: q.ts}]));
   s.hist.push({at: s.at, snap});
   while (s.at - s.hist[0].at > 45 * MIN) s.hist.shift();
 }
@@ -58,7 +93,7 @@ function remember(k) {
 // 拿来比的那一次：比最新这次早 BACK 分钟以上的最近一次；页面开着还不到 BACK 分钟时用最早的一次（至少早 3 分钟）
 function base(k) {
   const s = S[k], h = s.hist, cur = h[h.length - 1];
-  if (!cur || cur.at !== s.at) return null;        // 最新这次不是今天盘中的，不比
+  if (!cur || cur.at !== s.at || (k === 'quotes' && s.error)) return null;
   let pick = null;
   for (const x of h) if (cur.at - x.at >= CFG.back * MIN - 30e3) pick = x;
   return pick || (cur.at - h[0].at >= 3 * MIN ? h[0] : null);
@@ -175,7 +210,7 @@ function lastLeg(rows) {
 function flowLines() {
   const f = S.flow, rows = f.rows;
   // 取不到的原因状态条里已经写了，这里不再重复
-  if (!rows.length) return [f.error ? '没取到（原因见上）' : f.at ? '东财还没有今天的分时资金。' : '正在取数…'];
+  if (!rows.length) return [f.error ? '没取到（原因见上）' : f.at ? '东财还没有今天的分时资金。' : waiting('flow')];
   const n = rows.length, last = rows[n - 1], old = last.day !== today(), lines = [];
   const head = (old ? md(last.day) + (last.hm === '15:00' ? ' 全天' : ' 到 ' + last.hm) : '到 ' + last.hm) +
                ' 主力累计 ' + val(last.main) + '：';
@@ -217,7 +252,7 @@ function flowLines() {
 
 function moodLines() {
   const p = S.pools;
-  if (!p.data) return [p.error ? '没取到（原因见上）' : '正在取数…'];
+  if (!p.data) return [p.error ? '没取到（原因见上）' : waiting('pools')];
   const d = p.data, zt = d.zt.length, zb = d.zb.length, dt = d.dt.length, rate = zt + zb ? zb / (zt + zb) : null;
   const done = own(p.day), r = ref(p.day), lines = [];
   if (done) {
@@ -241,7 +276,7 @@ function listLines() {
   const head = rows.length + ' 只（' + LISTS.map(([k, t]) => [t, listRows().filter(r => r.list === k).length])
     .filter(x => x[1]).map(x => x[0] + ' ' + x[1]).join('、') + '）' +
     (q.gone && q.gone.size ? '（另有 ' + q.gone.size + ' 只今天改名成了 ST，不算）' : '');
-  if (!q.data) return [head + '：' + (q.error ? '行情没取到（原因见上）' : '正在取行情…')];
+  if (!q.data) return [head + '：' + (q.error ? '行情没取到（原因见上）' : waiting('quotes'))];
   if (!(q.day > d.day)) return [head + '是 ' + md(d.day) + ' 收盘选的，下一个交易日开盘后在这里看它们的表现。'];
   const xs = rows.map(r => q.data.get(r.code)).filter(traded), n = st => xs.filter(x => state(x) === st).length;
   const c = cover(null), auc = auction(q);
@@ -276,11 +311,13 @@ function listChanges() {
   const b = base('quotes'), q = S.quotes.data;
   if (!b) return null;
   const ev = [];
+  let compared = 0;
   for (const r of uniqueRows()) {
     const was = b.snap.get(r.code), x = q.get(r.code);
-    if (!was || !x) continue;
+    if (!was || !traded(x) || !(x.ts > was.ts)) continue;
     const st = state(x);
-    if (st === 'none' || was.st === 'none' || st === 'unk' || was.st === 'unk') continue;     // 没成交或这次缺数，看不出变化
+    if (['none', 'missing', 'unk'].includes(was.st) || st === 'unk') continue;
+    compared++;
     if (st === was.st) {
       const k = st === 'zt' && was.seal > 0 ? seal(x) / was.seal : 1;
       if (k <= 0.5 || k >= 2) ev.push([r.name, '封单 ' + wan(was.seal) + ' → ' + wan(seal(x)), k < 1 ? 'down' : 'up']);
@@ -290,7 +327,7 @@ function listChanges() {
     else if (was.st === 'dt') ev.push([r.name, '打开跌停', 'up']);
     else if (st === 'zb' && was.st === '') ev.push([r.name, '冲到涨停没封住', 'mid']);
   }
-  return {at: b.at, ev};
+  return compared ? {at: b.at, ev} : null;
 }
 
 function changeLines() {
@@ -301,7 +338,7 @@ function changeLines() {
                     '，新炸板 ' + p.broke + ' 只，新跌停 ' + p.fell + ' 只' + (p.opened ? '，打开跌停 ' + p.opened + ' 只' : '') + '。');
   if (l) lines.push(l.ev.length ? '名单里：' + l.ev.slice(0, 8).map(([name, t, c]) => esc(name) + ' <span class="' + c + '">' +
                     t + '</span>').join('；') + (l.ev.length > 8 ? '；另有 ' + (l.ev.length - 8) + ' 只有变化' : '') + '。'
-                                  : '名单里没有封住、炸开、跌停的变化，封单也没有翻倍或减半的。');
+                                  : '名单里可比的报价中，没看到封板、跌停状态变化或封单翻倍、减半。');
   const at = [p, l].filter(Boolean).map(x => hm(x.at));
   lines[0] = '和 ' + at[0] + ' 比：' + lines[0];
   // 池子和名单行情各自拿更早的一次来比，两次不是同一分钟时名单那句另写

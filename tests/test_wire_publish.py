@@ -1,9 +1,37 @@
 import json
 
+import pandas as pd
 import pytest
 
 from ashare import daily, paths
 from test_daily import _at, _pool_has, _snap, env, TODAY
+
+
+def test_live_pack_requires_consistent_files_and_recovers(env, monkeypatch):
+    snap = _snap(pct=(10., 10., -1.))
+    _pool_has(monkeypatch, TODAY, snap)
+    monkeypatch.setattr(daily, '_catch_up', lambda *a, **kw: None)
+    monkeypatch.setattr(daily, 'take_snapshot', lambda *a: (snap, '东财'))
+    published = []
+    monkeypatch.setattr(daily.online, 'publish', lambda data, log, pages: published.append(data) or True)
+    daily.close(now=_at(TODAY, 15, 40))
+    d = paths.day_dir(TODAY)
+    old = (paths.REPORTS/'盘中.html').read_bytes()
+    picks, summary = d/'picks.csv', d/'summary.json'
+    frame, saved = daily._read_csv(picks), summary.read_bytes()
+    published.clear()
+    for bad in (frame.iloc[:1], frame.iloc[::-1], pd.concat([frame, frame]), frame.assign(close=float('inf')),
+                frame.assign(boards=float('inf')), frame.assign(name=None)):
+        daily._write_csv(bad, picks)
+        assert not daily.refresh_live()
+    daily._write_csv(frame, picks)
+    for text in ('{', '[]', '{"day":"2000-01-01"}'):
+        daily._write_text(text, summary)
+        assert not daily.refresh_live()
+    assert not published and (paths.REPORTS/'盘中.html').read_bytes() == old
+    summary.write_bytes(saved)
+    assert daily.refresh_live() and len(published) == 1
+    assert [r['code'] for r in published[0]['lists']] == frame.code.tolist()
 
 
 def test_interrupted_recap_holds_note_until_same_batch(env, monkeypatch):

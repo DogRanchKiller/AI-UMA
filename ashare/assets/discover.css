@@ -1,0 +1,146 @@
+.discover .top{align-items:center}
+.discover .top p{color:var(--text2)}
+.discover .modes{margin-top:24px}
+.discover .modes span{padding:7px 17px;text-align:center}
+.discover section{margin-top:22px;border:0;padding:0}
+.discover .fields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 16px}
+.discover #review .fields{grid-template-columns:repeat(4,minmax(0,1fr))}
+.discover label,.discover .actions,.discover figcaption{color:var(--text2);font-size:13px}
+.discover select,.discover input:not([type=radio],[type=checkbox],[type=range]){min-width:0;max-width:100%;min-height:36px;border:1px solid var(--line2);background:var(--panel);color:var(--text);border-radius:var(--r2);font:inherit;font-size:14px;padding:6px 9px}
+.discover select{cursor:pointer}
+.discover .fields select,.discover .fields input{width:100%;display:block;margin-top:4px}
+.discover .actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin:14px 0}
+.discover .actions input[type=search]{width:18em}
+.discover #search{width:min(100%,26em)}
+.discover .check{display:inline-flex;align-items:center;gap:6px;min-height:36px;cursor:pointer}
+.discover .check input{margin:0;width:18px;height:18px;accent-color:var(--accent)}
+.discover .actions .more,.discover .actions h2{margin:0}
+.discover .more:disabled{opacity:.5;cursor:default}
+.discover .link,.discover .sort{font:inherit;background:none;border:0;text-align:inherit;color:var(--accent);cursor:pointer;min-height:32px;padding:0}
+.discover .link:hover{text-decoration:underline}
+.discover .sort{color:var(--text2)}
+.discover [aria-sort] .sort{color:var(--accent)}
+.discover :focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.discover .tbl button:focus-visible{outline-offset:-1px}
+.discover .company{text-align:left;font-weight:600;font-size:14px;line-height:1.5}
+.discover .metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px 8px;font-size:13px;color:var(--text2);border-block:1px solid var(--line2);padding:15px 0;margin:20px 0 12px}
+.discover .metrics strong{display:block;color:var(--text);font-size:23px;line-height:1.45;font-weight:600;white-space:nowrap}
+.discover .note{font-size:13px;margin:10px 0;color:var(--text2)}
+.discover .tbl{margin-top:12px;box-shadow:none;container-type:inline-size;scroll-snap-type:x mandatory;scroll-margin-top:64px}
+.discover td,.discover th{padding:8px 10px}
+.discover :is(td,th):first-child{text-align:left;padding-left:2px}
+.discover :is(td,th):last-child{padding-right:2px}
+.discover .company small,.discover td small{display:block;font-weight:400;color:var(--text3);font-size:12px}
+.discover .breadth{display:inline-block;color:var(--text2);min-width:48px;font-size:12px}
+.discover .breadth svg{display:block;margin-top:4px;width:100%;fill:var(--fill)}
+.discover .breadth rect+rect{fill:var(--accent)}
+.discover #sectors :is(th,td){padding-inline:5px}
+.discover .price-line{display:block;width:100%;max-width:760px;margin:8px auto;fill:var(--accent)}
+.discover .price-line line{stroke:var(--accent);stroke-width:2.5}
+.discover .price-line path{fill:none;stroke:var(--line2)}
+.discover .price-line rect{fill:var(--text3)}
+.discover .price-line text{font-size:16px;fill:var(--text2)}
+.discover figure{margin:22px 0}
+.discover #width{font-size:14px;margin-top:20px;border-bottom:1px solid var(--line2);padding-bottom:12px}
+.discover #width h2,.discover .trend-summary h3{margin:0 0 8px}
+.discover #width details{margin:4px 0 0;padding:0;border:0}
+.discover #width details[open]{padding-bottom:10px}
+.discover #width .link{font-weight:500;min-width:32px}
+.discover .width-bars{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:6px}
+.discover .width-bars div{display:flex;align-items:baseline;flex-wrap:wrap;column-gap:8px;color:var(--text2);font-size:13px}
+.discover .width-bars strong{font-size:20px;line-height:1.5;font-weight:600;color:var(--text)}
+.discover .width-bars small{margin-left:auto;font-size:13px}
+.discover .width-bars svg{display:block;width:100%;height:4px;margin-top:3px;fill:var(--fill)}
+.discover .width-bars rect+rect{fill:var(--accent)}
+.discover .trend-summary{font-size:14px;font-variant-numeric:tabular-nums}
+.discover .trend-summary h3{font-size:17px;display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 12px}
+.discover .trend-summary h3 small{margin:0;font-weight:400;font-size:13px;color:var(--text2)}
+.discover .trend-periods{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;padding-block:3px 12px;border-bottom:1px solid var(--line2)}
+.discover .trend-periods div>span:first-child,.discover .trend-summary dt{color:var(--text2);font-size:13px}
+.discover .trend-periods strong{display:block;font-size:16px;margin-top:2px}
+.discover .trend-summary dl{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:baseline;gap:5px 14px;margin:12px 0 4px}
+.discover .trend-summary dd{margin:0;line-height:1.6}
+.discover details.levels{margin:0;border:0;padding:0}
+.discover .levels summary{color:var(--accent);line-height:30px}
+.discover .levels+figure{margin-top:10px}
+.discover #candle-period{margin-top:10px}
+.discover #candlesticks .price-line{cursor:crosshair}
+.discover #candlesticks .price-line :is(.up,.down,.flat) line{stroke:currentColor;stroke-width:1.5}
+.discover #candlesticks .price-line :is(.up,.down,.flat) rect{fill:currentColor}
+.discover .price-line .flat{color:var(--text2)}
+.discover .price-line .cursor{stroke:var(--accent);stroke-width:1.5;stroke-dasharray:4 4}
+.discover .price-line .gap{stroke:var(--text3);stroke-dasharray:2 7}
+.discover #candlesticks :is(output,input){display:block;width:100%;max-width:760px;margin:auto;font-size:14px}
+.discover #candlesticks input{min-height:32px;accent-color:var(--accent);cursor:pointer}
+.discover #finder{scroll-margin-top:64px}
+.discover #conditions{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
+.discover #conditions>label{display:flex;align-items:center;gap:8px;max-width:100%}
+.discover #preset{min-width:0;max-width:100%}
+.discover #refine,.discover #width-panel{margin:0;padding:0;border:0}
+.discover #width-panel{margin-top:6px}
+.discover #width-panel>summary,.discover #refine>summary{font-size:14px;line-height:1.5;min-height:44px;padding:11px 0;color:var(--accent)}
+.discover #width-panel #width{margin:0}
+.discover #refine[open]{width:100%}
+.discover #finder{margin-top:6px}
+.discover #found .metrics{margin-top:12px}
+.discover #storage:not(:empty){color:var(--mid);font-size:13px;margin-top:14px}
+.discover h2,.discover h3,.discover article,.discover details{margin-top:22px}
+.discover details,.discover article{border-top:1px solid var(--line2);padding-top:14px}
+.discover summary{cursor:pointer;color:var(--text2);font-size:14px;padding:6px 0}
+.discover details p{overflow-wrap:anywhere;color:var(--text2);font-size:13px;margin-top:10px;line-height:1.7}
+.discover article h3{margin:0}
+.discover #contrast tr:first-child td{box-shadow:inset 0 0 0 4em var(--accent-bg)}
+.discover #contrast{scroll-margin-top:72px}
+.discover #profile{scroll-margin-top:64px}
+.discover #profile .records :is(th,td):nth-child(3){text-align:left;white-space:normal;min-width:12em}
+.discover #outcome :is(th,td){min-width:0;white-space:nowrap}
+.discover #outcome :is(th,td):first-child{max-width:none;position:static}
+/* 首列留在原位，横滑按整列停靠，避免只露出涨幅的后几位。 */
+@container (max-width:710px){
+.discover table{--lead:112px;--fit:3}
+.discover #sectors table,.discover #tracking table{--lead:90px}
+.discover #profile table{--lead:56px}
+.discover .tbl :is(td,th){min-width:calc((100cqi - var(--lead)) / var(--fit));white-space:normal;padding-inline:4px}
+.discover .tbl :is(td,th):first-child{min-width:var(--lead);max-width:var(--lead);position:sticky;left:0;z-index:1;background:var(--bg);overflow-wrap:anywhere}
+.discover .tbl th:not(:first-child){scroll-snap-align:end}
+.discover .company small,.discover #cases td:last-child{word-break:keep-all}
+.discover td span{white-space:nowrap}}
+@container (max-width:339px){.discover table{--fit:2}}
+@container (min-width:432px){.discover table{--fit:4}}
+@container (min-width:512px){.discover table{--fit:5}}
+@container (min-width:600px){.discover #sectors table{--fit:6}}
+@media(max-width:960px){
+.discover #review .fields{grid-template-columns:repeat(2,minmax(0,1fr))}
+.discover .metrics strong{font-size:20px}
+.discover .fields{gap:10px}
+.discover td,.discover th{padding-inline:8px}}
+@media(max-width:640px){
+.discover .top{gap:8px}
+.discover .top p{font-size:12px}
+.discover #asof{display:flex;align-items:center;gap:12px}
+.discover .modes{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));margin-top:16px}
+.discover .modes span{font-size:13.5px;line-height:22px;padding:10px 0}
+.discover .fields{grid-template-columns:repeat(2,minmax(0,1fr))}
+.discover .fields label{min-width:0}
+.discover select,.discover input:not([type=radio],[type=checkbox],[type=range]){font-size:16px;min-height:42px;padding:6px}
+.discover .width-bars span{flex-basis:100%}
+.discover #width h2 small{flex-basis:100%}
+.discover #width .link{min-height:32px}
+.discover #width summary,.discover #candle-period span,.discover #candlesticks input{min-height:42px}
+.discover #candle-period span{padding:10px 0}
+.discover #candle-period{display:flex}
+.discover #candle-period label{flex:1;text-align:center}
+.discover #asof select{min-width:9em}
+.discover .actions a.local{padding-block:10px;font-size:15px}
+.discover .actions{gap:8px 11px}
+.discover .link,.discover .more,.discover .sort,.discover .check{min-height:42px}
+.discover .metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding:10px 0;margin-top:10px}
+.discover #found .metrics{grid-template-columns:4fr 7fr 4fr 6fr;gap:6px;font-size:12px;line-height:1.4}
+.discover #found .metrics>div{display:flex;flex-direction:column;justify-content:space-between}
+.discover #found .metrics strong{font-size:19px;margin-top:3px}
+.discover .metrics strong{font-size:21px}
+.discover td,.discover th{padding:7px 9px}
+.discover #results th{padding-block:2px}
+.discover .company{font-size:15px}
+.discover .actions input[type=search]{width:100%}
+.discover .price-line text{font-size:19px}}

@@ -8,15 +8,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from statistics import median
 
 import pandas as pd
 
-from . import paths
+from . import board, paths, sources
 
 ORDER = ('ladder', 'first', 'pullback', 'breakout')     # 一只票在几张名单里时归到靠前的那张（和 web.TAGS 同序）
 TITLES = {'ladder': '连板', 'first': '首板', 'pullback': '回调', 'breakout': '突破'}
@@ -24,12 +26,65 @@ TITLES = {'ladder': '连板', 'first': '首板', 'pullback': '回调', 'breakout
 MARKET = {'zt': ('涨停家数', 'zt', 5, '家'), 'top': ('最高板', 'top_boards', .5, '板'),
           'zb_rate': ('炸板率', 'zb_rate', .05, '%'), 'promote': ('1 进 2', 'y_first_promote', .05, '%')}
 CALLS = {'up': '升', 'flat': '平', 'down': '降'}
+# 建仓预案（12-12 用户要）：每只勾选的票，写「明天什么前提、什么价、什么情况放弃」三行。
+# schema 2 的 plans 和 market 始终是人工版；可选 comparison 封存同一组股票的独立自动版。
+SCHEMA = 2
+MOOD_FLOOR = {'up': '偏强', 'flat': '至少一般', 'down': '允许偏弱'}
+PLAN_TRIGGERS = {'dip': '回落 3% 低吸', 'board': '涨停价打板', 'ma5': '站上 5 日线', 'open': '开盘价买入'}
+PLAN_GIVEUP = {'one_word': '一字板就放弃', 'gap': '低开超 3% 就放弃', 'prevlow': '跌破前低就放弃'}
+PLAN_KEYS = ('mood', 'trigger', 'price', 'giveup')
 FILE = re.compile(r'ashare-picks-\d{4}-\d\d-\d\d-\d{6}(?: ?\(\d+\))?\.json')   # 浏览器重名时会加「 (1)」
 CODE = re.compile(r'(?:sh|sz)\d{6}')
 BJ = timezone(timedelta(hours=8))
 MIN_NIGHTS, MIN_PICKS = 20, 50     # 能比的晚和已结算的票满这么多，才显示「挑的比同类没挑的」平均差
 BASE_DAYS, BASE_MIN = 60, 12        # 「明天市场」的常见程度：近 60 个交易日里至少 12 对相邻日才给
 MAX_BYTES = 256 * 1024
+
+
+def auto_version(summary: dict, recent: list[dict], advice: dict | None) -> dict:
+    """只用当晚资料，给锁定面板提供一份不读人工草稿的对照。"""
+    day = summary['day']
+    rows = {r['day']: r for r in recent if r.get('day') and r['day'] < day}
+    window = [summary]
+    while len(window) < 5 and window[-1].get('previous_day') in rows:
+        window.append(rows.pop(window[-1]['previous_day']))
+    market, basis = {}, []
+    for key, (title, field, eps, _) in MARKET.items():
+        values = [r.get(field) for r in window]
+        if len(values) == 5 and all(pd.notna(v) and math.isfinite(v) for v in values):
+            ref = median(values)
+            market[key] = _direction(values[0], ref, eps)
+            basis.append(f'{title} {_show(key, ref)}')
+    note = '近 5 个交易日中位数：' + '、'.join(basis) if basis else '连续 5 日数据不足，市场项留空'
+    plans, reasons = {}, {}
+    stocks = advice['stocks'] if advice and advice.get('day') == day else {}
+    for code, a in stocks.items():
+        if not a.get('t') or a.get('d') or not a.get('c'):
+            continue
+        group = next((k for k in ORDER if k in a['t']), None)
+        if not group:
+            continue
+        weak = (a.get('nm', 0) < 0 or a.get('pm', 0) < 0 or bool(a.get('s')))
+        if group in ('ladder', 'first') and not weak:
+            trigger, ref, giveup = 'board', 'lu', 'one_word'
+            why = f'{a["b"]} 连板' if a.get('b') else '首板'
+            why += '，核对次日涨停价和是否开板'
+        elif group == 'breakout':
+            trigger, ref, giveup = 'ma5', 'm5n', 'prevlow'
+            why = '放量突破，核对 5 日线和当日低点'
+        else:
+            trigger, ref, giveup = 'dip', 'dp', 'gap' if group == 'pullback' else 'one_word'
+            why = TITLES[group] + '，按收盘回落 3% 设观察价'
+        price = a.get(ref)
+        if not price or not math.isfinite(price) or price <= 0 or (giveup == 'prevlow' and not a.get('l')):
+            continue
+        if weak:
+            why += '；' + ('下午净流出' if a.get('pm', 0) < 0 else '全天净流出' if a.get('nm', 0) < 0 else '出现走弱形态')
+        if 'nm' not in a:
+            why += '；缺全天资金'
+        plans[code] = dict(mood='up' if weak else 'flat', trigger=trigger, price=price, giveup=giveup)
+        reasons[code] = why
+    return dict(plans=plans, reasons=reasons, market=market, note=note)
 
 
 def universe(lists: dict) -> dict:
@@ -55,8 +110,10 @@ def _day_universe(day: str) -> dict | None:
 
 
 def _downloads() -> Path | None:
-    if paths.DATA != paths.ROOT / 'data':
+    if paths.DATA != paths.HOME / 'data':
         return None
+    if paths.INBOX is not None:
+        return paths.INBOX
     try:
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
@@ -64,6 +121,33 @@ def _downloads() -> Path | None:
             return Path(os.path.expandvars(winreg.QueryValueEx(key, '{374DE290-123F-4565-9164-39C4925E467B}')[0]))
     except (ImportError, OSError):
         return Path.home() / 'Downloads'
+
+
+def _version(rec: dict, picks: list[str]) -> dict:
+    market = rec.get('market')
+    if (not isinstance(market, dict) or not set(market) <= set(MARKET)
+            or not all(isinstance(v, str) and v in CALLS for v in market.values())):
+        raise ValueError('「明天市场」格式不对')
+    note = rec.get('note', '')
+    if not isinstance(note, str) or len(note) > 1000:
+        raise ValueError('备注格式不对或太长')
+    plans = rec.get('plans', {})
+    if not isinstance(plans, dict) or not set(plans) <= set(picks):
+        raise ValueError('预案和挑的票对不上')
+    clean = {}
+    for code, plan in plans.items():
+        if not isinstance(plan, dict) or set(plan) - set(PLAN_KEYS):
+            raise ValueError('预案字段不对')
+        for key, table, label in (('mood', MOOD_FLOOR, '前提'), ('trigger', PLAN_TRIGGERS, '触发方式'),
+                                  ('giveup', PLAN_GIVEUP, '放弃条件')):
+            v = plan.get(key)
+            if v is not None and (not isinstance(v, str) or v not in table):
+                raise ValueError(f'预案的{label}不对')
+        price = plan.get('price')
+        if price is not None and (type(price) not in (int, float) or not 0 < price < 100000):
+            raise ValueError('预案的价格不对')
+        clean[code] = {k: plan[k] for k in PLAN_KEYS if plan.get(k) is not None}
+    return dict(market=market, plans=clean, note=note)
 
 
 def _parse(raw: bytes, received: datetime) -> dict:
@@ -74,7 +158,8 @@ def _parse(raw: bytes, received: datetime) -> dict:
         rec = json.loads(raw.decode('utf-8-sig'))
     except ValueError:
         raise ValueError('不是有效的 JSON') from None
-    if not isinstance(rec, dict) or rec.get('kind') != 'ashare-picks' or rec.get('schema') != 1:
+    if (not isinstance(rec, dict) or rec.get('kind') != 'ashare-picks'
+            or type(rec.get('schema')) is not int or rec['schema'] not in (1, SCHEMA)):
         raise ValueError('不是「锁定今晚所选」的文件')
     day = rec.get('day')
     try:
@@ -98,12 +183,26 @@ def _parse(raw: bytes, received: datetime) -> dict:
         raise ValueError('挑的票不在这晚的名单里')
     if rec.get('none') is not (not picks):
         raise ValueError('「今晚不挑」和挑的票对不上')
-    market = rec.get('market')
-    if not isinstance(market, dict) or not set(market) <= set(MARKET) or not all(v in CALLS for v in market.values()):
-        raise ValueError('「明天市场」格式不对')
-    note = rec.get('note', '')
-    if not isinstance(note, str) or len(note) > 1000:
-        raise ValueError('备注格式不对或太长')
+    version = _version(rec, picks)
+    if 'duel' in rec:
+        seal = rec['duel']
+        if (rec['schema'] != SCHEMA or not isinstance(seal, dict) or set(seal) != {'packet', 'commit', 'at'}
+                or not all(isinstance(seal[k], str) and re.fullmatch('[0-9a-f]{64}', seal[k])
+                           for k in ('packet', 'commit'))
+                or not isinstance(seal['at'], str) or len(seal['at']) != 25):
+            raise ValueError('人机选股封存标记不对')
+        version['duel'] = seal
+    if 'comparison' in rec:
+        other = rec['comparison']
+        if (rec['schema'] != SCHEMA or not isinstance(other, dict) or other.get('primary') not in ('mine', 'auto')
+                or not {'plans', 'market'} <= other.keys()):
+            raise ValueError('对照版本格式不对')
+        auto = _version(other, picks)
+        reasons = other.get('reasons', {})
+        if (not isinstance(reasons, dict) or not reasons.keys() <= auto['plans'].keys()
+                or not all(isinstance(v, str) and len(v) <= 200 for v in reasons.values())):
+            raise ValueError('自动版依据不对')
+        version['comparison'] = dict(**auto, primary=other['primary'], reasons=reasons)
     try:
         locked = datetime.fromisoformat(rec.get('locked_at'))
     except (TypeError, ValueError):
@@ -115,8 +214,8 @@ def _parse(raw: bytes, received: datetime) -> dict:
         raise ValueError('锁定时间早于这天收盘，电脑时间可能不对')
     if locked > received.astimezone(BJ) + timedelta(minutes=10):
         raise ValueError('锁定时间比收到的时间还晚，电脑时间可能不对')
-    return dict(day=day, universe=dict(id=uni['id'], lists=lists), picks=picks, none=not picks, market=market,
-                note=note, locked_at=locked.isoformat(timespec='seconds'))
+    return dict(day=day, universe=dict(id=uni['id'], lists=lists), picks=picks, none=not picks,
+                **version, locked_at=locked.isoformat(timespec='seconds'))
 
 
 def receipts() -> list[dict]:
@@ -244,21 +343,22 @@ def _night(lock: dict, on_time: bool, relocks: int, track: pd.DataFrame, current
             group.setdefault(c, k)
     res = {c: _result(rows.get(c), settled) for c in group}
     names = {c: getattr(rows.get(c), 'name', None) for c in picks}
+    plans = lock.get('plans') or {}
     night = dict(day=day, locked_at=lock['locked_at'], on_time=on_time, relocks=relocks, none=lock['none'], diff=None,
                  picks=[dict(code=c, name=names[c] if isinstance(names[c], str) and names[c] else c, ret=res[c][0],
-                             text=res[c][1], group=group[c]) for c in picks], groups=[])
+                             text=res[c][1], group=group[c], plan=plans.get(c)) for c in picks], groups=[])
     chosen = [k for k in ORDER if any(group[c] == k for c in picks)]
     for k in chosen:
         others = [res[c][0] for c in group if group[c] == k and c not in picks]
         known = [v for v in others if v is not None]
         night['groups'].append(dict(key=k, title=TITLES[k], n=len(others), known=len(known),
                                     mean=sum(known) / len(known) if known else None))
-    if lock['none']:
-        night['status'] = 'none'
-    elif not on_time:
+    if not on_time:
         night['status'] = 'late'
     elif current != lock['universe']['id']:
         night['status'] = 'mismatch'
+    elif lock['none']:
+        night['status'] = 'none'
     elif any(p['ret'] is None for p in night['picks']):
         night['status'] = 'pending' if any(p['text'] == '待结算' for p in night['picks']) else 'missing'
     elif any(g['mean'] is None for g in night['groups']):
@@ -280,6 +380,73 @@ def _cutoff(day: str, calendar: list[str]) -> datetime:
     return datetime.combine(nxt, time(9, 15), BJ)
 
 
+def _quotes(day, codes):
+    source = paths.day_dir(day) / 'market.csv'
+    if not source.is_file():
+        return {}
+    try:
+        frame = pd.read_csv(source, dtype=str, usecols=lambda c: c in {
+            'code', 'trade_date', 'open', 'high', 'low', 'close', 'volume', 'preclose', 'name'})
+    except (OSError, ValueError):
+        return {}
+    quotes = {}
+    if 'code' not in frame:
+        return quotes
+    for row in frame[frame.code.isin(codes) & ~frame.code.duplicated(keep=False)].to_dict('records'):
+        if row.get('trade_date') != day or not isinstance(row.get('name'), str) or not board.tradable_name(row['name']):
+            continue
+        try:
+            q = {key: float(row[key]) for key in ('open', 'high', 'low', 'close', 'volume', 'preclose')}
+            sources.check_prices(q['open'], q['high'], q['low'], q['close'], q['preclose'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if math.isfinite(q['volume']) and q['volume'] > 0:
+            quotes[row['code']] = q
+    return quotes
+
+
+def _check_plan(plan, prior, quote, mood):
+    """只核对日线可见条件；不推断成交，也不拿收盘情绪冒充盘中已知条件。"""
+    if not quote or not prior:
+        return '缺行情'
+    if quote['preclose'] != prior['close']:
+        return '昨收变动，价位待核'
+    op, lo, hi = quote['open'], quote['low'], quote['high']
+    limit = board.limit_up(quote['preclose'])
+    giveup, trigger, price = (plan.get(k) for k in ('giveup', 'trigger', 'price'))
+    if giveup == 'one_word' and lo == hi == limit:
+        return '一字涨停，触及放弃条件'
+    if giveup == 'gap' and round(op * 100) * 100 < round(quote['preclose'] * 100) * 97:
+        return '低开超 3%，触及放弃条件'
+    if giveup == 'prevlow' and op < prior['low']:
+        return '开盘低于前低，触及放弃条件'
+    if not trigger or (trigger in ('dip', 'ma5') and not price):
+        return '触发条件未填全'
+    if trigger == 'board' and price and price != limit:
+        return '与实际涨停价不同，待核'
+    if trigger == 'open':
+        state = f'开盘 {op:.2f}'
+    elif trigger == 'dip':
+        state = '回落到价' if lo <= price else '未到价'
+    elif trigger == 'ma5':
+        state = '触及或高于参考线' if hi >= price else '未到价'
+    else:
+        state = '触及涨停' if hi == limit else '未到价'
+    if giveup == 'prevlow' and lo < prior['low']:
+        if state == '未到价':
+            return '跌破前低，触及放弃条件'
+        if trigger == 'open' or (trigger == 'ma5' and op >= price) or (trigger == 'board' and op == limit) or (
+                trigger == 'dip' and op <= price):
+            state += '，随后破前低'
+        else:
+            state += '且破前低，先后不明'
+    if plan.get('mood'):
+        levels = {'偏弱': 0, '一般': 1, '偏强': 2}
+        need = {'down': 0, 'flat': 1, 'up': 2}[plan['mood']]
+        state += '；收盘情绪' + ('不明' if mood not in levels else '达标' if levels[mood] >= need else '未达标')
+    return state
+
+
 def review(track: pd.DataFrame | None = None) -> dict | None:
     """历史页「我的挑选」用：每晚一行，加上满门槛才给的平均差、「明天市场」对了几项。没有任何记录时 None。"""
     recs, rejects = receipts(), _rejects()
@@ -296,7 +463,7 @@ def review(track: pd.DataFrame | None = None) -> dict | None:
     by_day = {}
     for r in recs:
         by_day.setdefault(r['day'], []).append(r)
-    nights, calls = [], []
+    nights, calls, paired_calls = [], [], []
     for day in sorted(by_day, reverse=True):
         locks = sorted(by_day[day], key=lambda r: r['locked_at'])
         cut = _cutoff(day, calendar)
@@ -306,16 +473,40 @@ def review(track: pd.DataFrame | None = None) -> dict | None:
         current = universe_id(universe_now) if universe_now is not None else None
         settled = sum(d > day for d in days) >= 2
         night = _night(lock, bool(timely), len(locks) - 1, track, current, settled)
-        if timely and lock['market']:
+        eligible = night['status'] not in ('late', 'mismatch')
+        if eligible and lock['market']:
             night['market'] = _calls(day, lock['market'], sums, days)
             calls.extend(night['market'])
+        auto = lock.get('comparison')
+        if auto:
+            night['primary'] = auto['primary']
+            if eligible:
+                night['auto_market'] = _calls(day, auto['market'], sums, days)
+                mine = {c['key']: c['hit'] for c in night.get('market', [])}
+                paired_calls.extend((mine[c['key']], c['hit']) for c in night['auto_market']
+                                    if c['hit'] is not None and mine.get(c['key']) is not None)
+        if lock.get('plans') or (auto and auto['plans']):
+            nxt = cut.date().isoformat()
+            known = nxt in sums and sums[nxt].get('previous_day') in (day, None)
+            if known and eligible:
+                prior, quotes = _quotes(day, lock['picks']), _quotes(nxt, lock['picks'])
+            for p in night['picks']:
+                c = p['code']
+                if auto:
+                    p['auto'] = auto['plans'].get(c)
+                for key in ('plan', 'auto'):
+                    if p.get(key) and eligible:
+                        p[key + '_check'] = (_check_plan(p[key], prior.get(c), quotes.get(c), sums[nxt].get('mood'))
+                                             if known else '待核对')
         nights.append(night)
     paired = [n for n in nights if n['status'] == 'paired']
     picks = sum(len(n['picks']) for n in paired)
     judged = [c for c in calls if c['hit'] is not None]
     based = [c['base'] for c in judged if c['base'] is not None]
     enough = len(paired) >= MIN_NIGHTS and picks >= MIN_PICKS
-    return dict(nights=nights, rejects=rejects, counted=sum(n['on_time'] for n in nights),
+    return dict(nights=nights, rejects=rejects, counted=sum(n['status'] not in ('late', 'mismatch') for n in nights),
+                paired_calls=len(paired_calls), mine_hits=sum(a for a, _ in paired_calls),
+                auto_hits=sum(b for _, b in paired_calls),
                 none=sum(n['status'] == 'none' for n in nights), late=sum(not n['on_time'] for n in nights),
                 paired=len(paired), picks=picks,
                 diff=sum(n['diff'] for n in paired) / len(paired) if enough else None,

@@ -1,0 +1,395 @@
+"""本机决策补数。独立于复盘和发布；离线出页只读已落盘的同日截面。"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import sys
+import time
+from datetime import date, datetime, timedelta
+
+import requests
+
+from . import allocation, net, paths, sources
+
+
+CN = 'https://www.cninfo.com.cn'
+ERRORS = (requests.RequestException, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError)
+
+
+def read(day, *, previous_funds=True):
+    try:
+        data = json.loads((paths.DATA / 'decision' / f'{day}.json').read_text(encoding='utf-8'))
+        if data.get('day') == day and all(isinstance(data.get(k), dict) for k in ('reports', 'quotes', 'news', 'funds')):
+            return data
+    except (OSError, ValueError, AttributeError):
+        pass
+    funds = {}
+    if previous_funds:
+        folder = paths.DATA / 'decision'
+        previous = max((f.stem for f in folder.glob('????-??-??.json') if f.stem < day), default=None)
+        if previous:
+            funds = read(previous, previous_funds=False)['funds']
+    return dict(day=day, reports={}, quotes={}, news={}, funds=funds)
+
+
+def trial_feed(day, added):
+    """只读原档匹配、恰好覆盖新增名单的独立补查包。"""
+    folder = paths.DATA / 'decision'
+    try:
+        data = json.loads((folder / 'trials' / f'{day}.json').read_text(encoding='utf-8'))
+        if (data['day'] == day and data['srcHash'] == hashlib.sha256((folder / f'{day}.json').read_bytes()).hexdigest()
+                and all(set(data[k]) == added for k in ('quotes', 'news', 'reports'))):
+            return data
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _number(v):
+    if v in ('', None, '--', '-'):
+        return None
+    value = float(v)
+    return value if math.isfinite(value) else None
+
+
+def _sina_report(code, day):
+    payload = net.get_json('https://quotes.sina.cn/cn/api/openapi.php/CompanyFinanceService.getFinanceReport2022',
+                           dict(paperCode=code, source='gjzb', type=0, page=1, num=5), retries=1)['result']
+    if payload['status']['code'] != 0:
+        raise ValueError('新浪财报状态异常')
+    reports = {}
+    for key, row in payload['data']['report_list'].items():
+        period = date.fromisoformat(key).isoformat()
+        published = date.fromisoformat(row['publish_date']).isoformat()
+        if not period <= published <= day or row['rCurrency'] != 'CNY':
+            continue
+        fields = {x['item_field']: x for x in row['data']}
+        values = {k: _number(fields.get(f, {}).get('item_value')) for k, f in (
+            ('profit', 'PARENETP'), ('revenue', 'BIZTOTINCO'), ('core', 'NPCUT'), ('ocf', 'MANANETR'),
+            ('debt', 'ASSLIABRT'), ('roe', 'ROEWEIGHTED'), ('eps', 'EPSBASIC'), ('bv', 'NAPS'))}
+        if values['profit'] is None:
+            continue
+        yoy = _number(fields['PARENETP'].get('item_tongbi'))
+        reports[period] = dict(values, period=period, published=published, source='新浪',
+                               yoy=None if yoy is None else round(yoy * 100, 3))
+    period = max(reports)
+    latest = reports[period]
+    year = int(period[:4]) - 1
+    annual = reports.get(f'{year}-12-31', {}).get('eps')
+    prior = reports.get(str(year) + period[4:], {}).get('eps')
+    if period.endswith('12-31'):
+        latest['ttm'] = latest['eps']
+    elif None not in (annual, prior, latest['eps']):
+        latest['ttm'] = annual + latest['eps'] - prior
+    return latest
+
+
+def _em_reports(codes, day):
+    # 缺项合批一次。榜单里可能横跨两个披露期，保留每股已披露的最新一期。
+    wanted = {c[2:]: c for c in codes}
+    symbols = ','.join(f'"{n}"' for n in wanted)
+    query = dict(reportName='RPT_LICO_FN_CPD', columns='ALL', pageNumber=1, pageSize=500,
+                 filter=f'(SECURITY_CODE in ({symbols}))(NOTICE_DATE<=\'{day}\')',
+                 sortColumns='REPORTDATE', sortTypes='-1', source='WEB', client='WEB')
+    response = net.get_json('https://datacenter-web.eastmoney.com/api/data/v1/get', query, retries=1)
+    result = {}
+    for row in response['result']['data']:
+        c = wanted[row['SECURITY_CODE']]
+        period, published, changed = (date.fromisoformat(row[k][:10]).isoformat()
+                                      for k in ('REPORTDATE', 'NOTICE_DATE', 'UPDATE_DATE'))
+        if not period <= published <= day or changed > day or period <= result.get(c, {}).get('period', ''):
+            continue
+        if _number(row['PARENT_NETPROFIT']) is not None:
+            result[c] = dict(period=period, published=published, source='东财', profit=_number(row['PARENT_NETPROFIT']),
+                             revenue=_number(row['TOTAL_OPERATE_INCOME']), roe=_number(row['WEIGHTAVG_ROE']),
+                             bv=_number(row['BPS']), yoy=_number(row['SJLTZ']), eps=_number(row['BASIC_EPS']),
+                             ocfps=_number(row['MGJYXJJE']))
+    return result
+
+
+def _quotes(codes, stocks, day):
+    result = {}
+    seen = set()
+    for c, fields in sources.qq_lines(codes):
+        if c in seen:
+            result.pop(c, None)
+            continue
+        seen.add(c)
+        if (c not in codes or len(fields) < 47 or fields[2] != c[2:] or not fields[30].isdigit()
+                or len(fields[30]) != 14 or fields[30][:8] != day.replace('-', '') or fields[30][8:] < '150000'
+                or _number(fields[3]) != stocks[c]['close']):
+            continue
+        result[c] = {'pe': _number(fields[39]) or None, 'pb': _number(fields[46]) or None}
+    return result
+
+
+def multiples(close, quote, report):
+    result = {}
+    for key, basis in [('pe', 'ttm'), ('pb', 'bv')]:
+        value = quote.get(key)
+        if value:
+            result[key] = value
+            result[key + 'Source'] = '腾讯'
+        elif report.get(basis):
+            result[key] = round(close / report[basis], 2)
+            result[key + 'Source'] = report['source'] + '财报估算'
+    return result
+
+
+def _announcements(codes, start, day, ids=None):
+    wanted = {c[2:]: c for c in codes}
+    source = '巨潮' if ids is not None else '东财'
+    if ids is not None:
+        query = dict(pageNum=1, pageSize=30, column='sse', tabName='fulltext', isHLtitle='false',
+                     stock=';'.join(f'{n},{ids[n]}' for n in wanted), seDate=f'{start}~{day}')
+        # 共用行情会话带东财 Referer，巨潮对此返回 HTTP 200 空正文。
+        with requests.Session() as session:
+            session.trust_env = False
+            rows = []
+            total = None
+            while True:
+                response = session.post(CN + '/new/hisAnnouncement/query', data=query, timeout=8)
+                response.raise_for_status()
+                data = response.json()
+                if total is None:
+                    total = data['totalAnnouncement']
+                if total != data['totalAnnouncement'] or not 0 <= total <= 300:
+                    raise ValueError('巨潮公告总数异常')
+                rows.extend(data['announcements'])
+                if not data.get('hasMore'):
+                    break
+                if not data['announcements'] or len(rows) >= total:
+                    raise ValueError('巨潮公告分页异常')
+                query['pageNum'] += 1
+                time.sleep(.6)
+            if total != len(rows):
+                raise ValueError('巨潮公告未取全')
+    else:
+        query = dict(sr=-1, page_size=100, page_index=1, ann_type='A', stock_list=','.join(wanted),
+                     begin_time=start, end_time=day)
+        reply = net.get_json('https://np-anotice-stock.eastmoney.com/api/security/ann', query, retries=1)
+        rows = reply['data']['list']
+        if reply['success'] != 1 or reply['data']['total_hits'] != len(rows):
+            raise ValueError('东财公告未取全')
+    result = {c: dict(source=source, rows=[]) for c in codes}
+    seen = set()
+    for row in rows:
+        if ids is not None:
+            path = row['adjunctUrl']
+            if not re.fullmatch(r'finalpage/\d{4}-\d{2}-\d{2}/\d+\.pdf', path, re.I):
+                raise ValueError('非公告原文')
+            published, title = path.split('/')[1], row['announcementTitle']
+            matches = [wanted[row['secCode']]]
+            url = 'https://static.cninfo.com.cn/' + path
+        else:
+            published, title = row['notice_date'][:10], row['title']
+            matches = [wanted[x['stock_code']] for x in row['codes'] if x['stock_code'] in wanted]
+            if not matches or not re.fullmatch(r'AN\d+', row['art_code']):
+                raise ValueError('公告代码不符')
+            url = f"https://data.eastmoney.com/notices/detail/{matches[0][2:]}/{row['art_code']}.html"
+        if not start <= date.fromisoformat(published).isoformat() <= day or not title:
+            raise ValueError('公告日期或标题异常')
+        for c in matches:
+            if (c, url) in seen:
+                raise ValueError('公告重复')
+            seen.add((c, url))
+            result[c]['rows'].append(dict(day=published, title=title, url=url))
+    return result
+
+
+def _fund(fund, start, day, attempt):
+    c = fund['code']
+    index = fund['benchmark'].split()[0]
+
+    def series(rows):
+        values = {}
+        for d, raw in rows:
+            d = date.fromisoformat(d).isoformat()
+            if start <= d <= day:
+                v = _number(raw)
+                if d in values or not v or v <= 0:
+                    raise ValueError('ETF 日期重复或数据错误')
+                values[d] = v
+        if day not in values:
+            raise ValueError('ETF 尚缺当日数据')
+        return values
+
+    def qq():
+        r = net.get_json('https://web.ifzq.gtimg.cn/appstock/app/fqkline/get',
+                         {'param': f'{c},day,{start},{day},60,'}, retries=1)
+        return series((x[0], x[2]) for x in r['data'][c]['day'])
+
+    def sina():
+        rows = net.get_json('https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData',
+                            dict(symbol=c, scale=240, ma='no', datalen=60), retries=1)
+        return series((x['day'], x['close']) for x in rows)
+
+    def nav():
+        r = net.get_json('https://stock.finance.sina.com.cn/fundInfo/api/openapi.php/CaihuiFundInfoService.getNav',
+                         dict(symbol=c[2:], datefrom=start, dateto=day, page=1, num=60), retries=1)
+        return series((x['fbrq'][:10], x['jjjz']) for x in r['result']['data']['data'])
+
+    def ths_nav():
+        r = net.get_json('https://fund.10jqka.com.cn/data/client/myfund/' + c[2:], retries=1)
+        return series((x['enddate'], x['net']) for x in r['data'] if x['code'] == c[2:])
+
+    def tri():
+        r = net.get_json('https://www.csindex.com.cn/csindex-home/perf/index-perf',
+                         dict(indexCode=index, startDate=start.replace('-', ''), endDate=day.replace('-', '')), retries=1)
+        return series((x['tradeDate'], x['close']) for x in r['data'] if x['indexCode'] == index)
+
+    close = attempt(c + ' 腾讯', qq)
+    source = '腾讯' if close else '新浪'
+    close = close or attempt(c + ' 新浪', sina)
+    if not close:
+        return {}
+    unit = attempt(c + ' 新浪净值', nav)
+    nav_source = '新浪' if unit else '同花顺'
+    unit = unit or attempt(c + ' 同花顺净值', ths_nav) or {}
+    level = attempt(c + ' 全收益', tri) or {}
+    return {d: [p, unit.get(d), level.get(d), source, nav_source if d in unit else None] for d, p in close.items()}
+
+
+def extend_funds(funds, snapshots):
+    for fund in funds['funds']:
+        end = fund['rows'][-1][0]
+        rows = snapshots.get(fund['code'], {})
+        extra = [[d, *rows[d][:3]] for d in sorted(rows) if end < d <= funds['day']]
+        if extra:
+            fund['dividendEnd'] = end
+            fund['rows'].extend(extra)
+        latest = rows.get(fund['rows'][-1][0], [])
+        if latest and latest[:3] == fund['rows'][-1][1:4]:
+            fund['latestSource'] = latest[3]
+            fund['navSource'] = latest[4] if len(latest) > 4 else '新浪'
+
+
+def refresh(data, log):
+    from . import decision_auto, decision_sim, evidence
+
+    desk = data['desk']
+    day, stocks = desk['day'], desk['stocks']
+    listed = [c for c in data['market'][day]['lists'] if c in stocks]
+    extra = sorted(decision_sim.exposure(day)) + decision_auto.shortlist(data, evidence.flows(day))
+    codes = list(dict.fromkeys(c for c in listed + extra if c in stocks))
+    cache = read(day)
+    folder = paths.DATA / 'decision'
+    folder.mkdir(parents=True, exist_ok=True)
+    failures = []
+
+    def attempt(label, fn, *args):
+        try:
+            return fn(*args)
+        except ERRORS as exc:
+            failures.append(f'{label} {type(exc).__name__}')
+            return None
+
+    for i in range(0, len(codes), 60):
+        batch = codes[i:i+60]
+        cache['quotes'].update(attempt('腾讯估值', _quotes, batch, stocks, day) or {})
+    start = str(date.fromisoformat(day) - timedelta(days=6))
+
+    def directory():
+        rows = net.get_json(CN + '/new/data/szse_stock.json', retries=1)['stockList']
+        return {x['code']: x['orgId'] for x in rows if x.get('orgId') and x.get('code')}
+
+    ids = attempt('巨潮代码', directory) or {}
+    missing = []
+    for i in range(0, len(codes), 10):
+        batch = codes[i:i+10]
+        news = attempt('巨潮公告', _announcements, batch, start, day, ids)
+        if news:
+            cache['news'].update(news)
+        else:
+            missing.extend(batch)
+        time.sleep(.6)
+    if missing:
+        cache['news'].update(attempt('东财公告', _announcements, missing, start, day) or {})
+    for fund in allocation.build(day)['funds']:
+        rows = _fund(fund, str(date.fromisoformat(day) - timedelta(days=45)), day, attempt)
+        stored = cache['funds'].setdefault(fund['code'], {})
+        for d, values in rows.items():
+            prior = stored.get(d)
+            if prior and prior[0] == values[0]:
+                if values[1] is None and prior[1] is not None:
+                    values[4] = '存档'
+                values[1:3] = [v if v is not None else prior[k] for k, v in enumerate(values[1:3], 1)]
+            stored[d] = values
+
+    missing = []
+    consecutive = 0
+    for i, c in enumerate(codes):
+        report = attempt(c + ' 新浪财报', _sina_report, c, day)
+        if report:
+            cache['reports'][c] = report
+            consecutive = 0
+        else:
+            missing.append(c)
+            consecutive += 1
+        time.sleep(.7)
+        if consecutive == 3:
+            missing.extend(codes[i+1:])
+            break
+    if missing:
+        for code, report in (attempt('东财财报', _em_reports, missing, day) or {}).items():
+            if report['period'] > cache['reports'].get(code, {}).get('period', ''):
+                cache['reports'][code] = report
+    cache.update(updated=datetime.now().isoformat(timespec='minutes'), start=start, failures=failures)
+    target = folder / f'{day}.json'
+    tmp = target.with_suffix('.tmp')
+    tmp.write_text(json.dumps(cache, ensure_ascii=False, allow_nan=False), encoding='utf-8')
+    tmp.replace(target)
+    log(f"决策 {day} 四榜 {len(listed)}，另核 {len(codes)-len(listed)}，财报 {len(cache['reports'])}，行情估值 {len(cache['quotes'])}，"
+        f"公告核对 {len(cache['news'])}，ETF 当日 {sum(day in rows for rows in cache['funds'].values())}，"
+        f"异常 {len(failures)}：{'、'.join(failures[:5])}")
+    return cache
+
+
+def main():
+    from . import daily, discover, method_study, web_decision
+
+    if paths.HOME != paths.ROOT:
+        raise RuntimeError('决策补数只在本机执行')
+    try:
+        if sys.argv[1:] == ['weekly']:
+            method_study.main()
+            daily.log('决策周检：历史方法对照已重算')
+        elif sys.argv[1:] not in ([], ['offline'], ['settle']):
+            raise ValueError('用法：python -m ashare.decision_feed [weekly|offline|settle]')
+        data = discover.build(daily.load_info())
+        if sys.argv[1:] == []:
+            if data['desk']['day'] != data['dates'][-1]:
+                raise ValueError('本次行情已回退，不补旧截面')
+            refresh(data, daily.log)
+        study = web_decision.build(data, update=sys.argv[1:] in ([], ['settle']))
+        sim = study['simulation']
+        plan = sim['plan']
+        daily.log(f"D1 {plan['day']} → {plan['target']} {sim['issue'] or plan.get('sealed', '预览')}，"
+                  f"预案 {sum(bool(r['qty']) for r in plan['rows'])} 笔，已结算 {sim['sessions']} 日")
+        daily._write_text(web_decision.page(study), paths.REPORTS / '决策.html')
+        daily._write_text(web_decision.markdown(study), paths.REPORTS / '决策.md')
+        if sys.argv[1:] in ([], ['settle']):
+            from . import strategy_review
+            strategy_review.save(study)
+    except Exception as exc:
+        daily.log(f'决策更新失败：{type(exc).__name__} {str(exc)[:120]}')
+        raise
+
+    # 本机日常补数已完成，研究只读存档；失败不能把已完成的 D1 结算报成失败。
+    if not sys.argv[1:]:
+        try:
+            from .lab.__main__ import refresh as refresh_lab
+            result = refresh_lab(expected_day=plan['day'])
+        except Exception as exc:
+            daily.log(f'模型研究未更新：{type(exc).__name__} {str(exc)[:120]}')
+        else:
+            daily.log(result)
+            try:
+                daily._write_text(web_decision.page(study), paths.REPORTS / '决策.html')
+            except Exception as exc:
+                daily.log(f'模型研究已生成，决策页未刷新：{type(exc).__name__} {str(exc)[:120]}')
+
+
+if __name__ == '__main__':
+    main()

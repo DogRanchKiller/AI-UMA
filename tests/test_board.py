@@ -146,7 +146,9 @@ def test_checkup_regenerates_docs_and_live_packages_existing_pages(store, monkey
     assert daily.refresh_live()
     assert set(captured) == {'历史', '规则', '体检'}
     for kind in captured:
-        assert captured[kind] == (copy_dir / f'{kind}.html').read_text(encoding='utf-8')
+        copied = (copy_dir / f'{kind}.html').read_text(encoding='utf-8')
+        assert copied.split('</nav>', 1)[1] == captured[kind].split('</nav>', 1)[1]
+        assert set(re.findall(r'<a href="([^"#]+\.html)" data-v=', copied)) == {'历史.html', '体检.html', '规则.html', '盘中.html'}
     assert '本地正文' in captured['规则'] and '本地正文' in captured['体检']
 
 

@@ -1,0 +1,58 @@
+.fac{letter-spacing:0}
+.fac h1,.fac h2,.fac th{letter-spacing:0}
+.fac #compare{margin-top:26px}
+.fac .note{font-size:13px;margin:9px 0;color:var(--text2)}
+.fac .fac-modes{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:10px}
+.fac .seg label{flex:1;text-align:center}
+.fac .seg span{padding:7px 13px}
+.fac .fac-filters{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:12px;margin:20px 0}
+.fac-filters label{font-size:13px;color:var(--text2);min-width:0}
+.fac-filters select{display:block;width:100%;font:inherit;font-size:15px;border:1px solid var(--line2);background:var(--panel);color:var(--text);border-radius:var(--r2);margin-top:5px;padding:7px 10px;min-height:38px}
+.fac-filters option,.fac-filters optgroup{background:var(--panel);color:var(--text)}
+.fac .fac-scores{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;border-block:1px solid var(--line2);padding:19px 0;margin:17px 0 12px}
+.fac-scores div{display:flex;flex-direction:column;gap:3px;font-size:13px;color:var(--text2)}
+.fac-scores strong{font-size:25px;line-height:1.3;font-weight:600;color:var(--text);white-space:nowrap}
+.fac-scores div:first-child strong{font-weight:700}
+.fac-scores small{font-size:12.5px;color:var(--text3)}
+.fac .fac-alert{display:block;font-size:14px;font-weight:600;margin:14px 0 5px}
+.fac .fac-empty{padding:18px 0;margin:16px 0 8px;border-block:1px solid var(--line2);font-size:15px}
+.fac .tbl{margin:12px 0 4px}
+.fac th,.fac td{padding:9px 8px;font-size:13px}
+.fac thead th{font-size:12px}
+.fac th:first-child{text-align:left;padding-left:0;font-weight:500}
+.fac tr>:last-child{padding-right:0}
+.fac tbody th{white-space:normal}
+.fac .fac-chart{margin:10px 0 18px}
+.fac-chart svg{display:block;width:100%;height:145px;overflow:visible}
+.fac-chart .up{fill:var(--up)}.fac-chart .down{fill:var(--down)}
+.fac-chart .axis{stroke:var(--line2);stroke-width:1;vector-effect:non-scaling-stroke}
+.fac-chart .tick{fill:var(--text3)}
+.fac-chart figcaption{display:flex;justify-content:space-between;gap:6px;align-items:baseline;font-size:12px;color:var(--text3)}
+.fac .fac-link{background:none;color:var(--accent);padding:5px 0;min-height:32px;cursor:pointer;border:0;font:inherit;text-align:left}
+.fac .fac-link:hover{text-decoration:underline}
+.fac .fac-link:focus-visible{outline-offset:-1px}
+.fac .fac-active>*{background:var(--accent-bg)}
+.fac .fac-catalog th:first-child{width:46%;padding-left:6px}
+.fac .fac-catalog tr>:last-child{padding-right:6px}
+.fac .fac-catalog td small{display:block;font-size:12px;color:var(--text3)}
+.fac .fac-catalog summary{font-size:12px;color:var(--text2);padding:5px 0;min-height:26px}
+.fac .fac-catalog details p{font-size:13px;margin:5px 0;font-weight:400}
+.fac summary{cursor:pointer}
+.fac #method details{padding:12px 0;border-top:1px solid var(--line)}
+.fac #method p{font-size:14px;color:var(--text2)}
+.fac #match a{display:inline-flex;align-items:center;min-height:30px}
+@media(max-width:610px),(min-width:800px) and (max-width:950px){
+.fac .seg{display:flex;width:100%}
+.fac .seg span{padding:8px 4px}
+.fac .fac-filters{gap:9px;grid-template-columns:minmax(0,2fr) minmax(96px,1fr);margin:15px 0}
+.fac-filters select{padding:6px 3px;font-size:14px;min-height:42px}
+.fac .fac-scores{gap:4px;padding:14px 0}
+.fac-scores div{font-size:12.5px}
+.fac-scores strong{font-size:20px}
+.fac-scores small{font-size:12px}
+.fac th,.fac td{font-size:12.5px;padding:10px 4px}
+.fac .fac-catalog th:first-child{width:40%}
+.fac .fac-catalog td small{font-size:11.5px}
+.fac .fac-chart svg{height:120px}
+}
+@media(max-width:359px){.fac .fac-filters{grid-template-columns:1fr}.fac-scores strong{font-size:18px}}

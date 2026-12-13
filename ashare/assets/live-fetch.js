@@ -141,41 +141,60 @@ function uniqueRows() {
   return listRows().filter(r => !seen.has(r.code) && seen.add(r.code));
 }
 
-// 腾讯一个请求取全部名单股，GBK 编码。字段：3 现价 4 昨收 5 开盘 6 量（手）9/10 买一价/量 19/20 卖一价/量
+// 腾讯的时间是北京时间，和浏览器取到这一批的时刻分开记。拒绝会被日期函数自动进位的无效日期。
+function quoteTime(t) {
+  if (!/^\d{14}$/.test(t || '')) return NaN;
+  const ms = Date.parse(isoDay(t.slice(0, 8)) + 'T' + t.slice(8, 10) + ':' + t.slice(10, 12) + ':' + t.slice(12) + '+08:00');
+  return Number.isFinite(ms) && bj(ms).day === isoDay(t.slice(0, 8)) ? ms : NaN;
+}
+
+// 腾讯一个请求取全部名单股，GBK 编码。字段：3 现价 4 昨收 5 开盘 6 量（手）9/10 买一价/量 19/20 卖一价/量（手）
 // 30 时间 32 涨幅% 33/34 最高/最低 47/48 涨停价/跌停价 49 量比
 async function loadQuotes() {
-  const codes = new Set(allRows().map(r => r.code));
+  const listed = new Set(allRows().map(r => r.code));
+  const codes = new Set([...listed, ...(S.watch?.codes || [])]);
   if (!codes.size) return {data: null, day: '', gone: new Set(), idx: new Map()};
+  const requestedAt = Date.now(), seen = new Set(), duplicate = new Set();
   const text = await get(QQ + [...codes, ...INDEX.map(x => x[0])].join(','), true), q = new Map(), idx = new Map();
   for (const line of text.split(';')) {
     const i = line.indexOf('="');
     if (i < 0) continue;
     // 空字段留成缺值，不当成 0
-    const v = line.slice(i + 2).split('~'), n = k => v[k] === '' ? NaN : Number(v[k]);
+    const v = line.slice(i + 2).split('~'), n = k => v[k]?.trim() && Number.isFinite(+v[k]) ? +v[k] : NaN;
+    const size = k => { const x = n(k); return x >= 0 ? x : NaN; };
     const key = line.slice(0, i).trim().replace(/^v_/, '');
-    if (v[2] !== key.slice(2) || !/^\d{14}$/.test(v[30] || '')) continue;
+    if (seen.has(key)) duplicate.add(key);
+    seen.add(key);
+    const ts = quoteTime(v[30]);
+    if (v[2] !== key.slice(2) || !Number.isFinite(ts)) continue;
     // 35 是「价格（点数）/量/成交额（元）」；37 是约整的万元，不用
-    const a = String(v[35] || '').split('/')[2], amount = a && a.trim() ? Number(a) : NaN;
+    const a = String(v[35] || '').split('/')[2], amount = a?.trim() && Number.isFinite(+a) && +a >= 0 ? +a : NaN;
     if (INDEX.some(x => x[0] === key)) {
       const price = n(3);
       if (Number.isFinite(price) && price > 0) idx.set(key, {price, pct: n(32), time: v[30], amount});
       continue;
     }
     if (v.length < 50 || !codes.has(key)) continue;
-    q.set(key, {name: clean(v[1]), price: n(3), pre: n(4), open: n(5), vol: n(6),
-      bid: n(9), bidVol: n(10), askVol: n(20), time: v[30], pct: n(32), high: n(33), low: n(34), up: n(47), down: n(48),
-      vr: n(49), amount});
+    q.set(key, {name: clean(v[1]), price: n(3), pre: n(4), open: n(5), vol: size(6),
+      bid: size(9), bidVol: size(10), ask: size(19), askVol: size(20), time: v[30], ts,
+      pct: n(32), high: n(33), low: n(34), up: n(47), down: n(48),
+      vr: n(49), amount, suspended: v[40] === 'S'});
   }
   if (!q.size) throw new Error('empty');
-  let day = '';
-  for (const r of q.values()) if (r.time.slice(0, 8) > day) day = r.time.slice(0, 8);
+  let day = '', watchDay = '';
+  for (const [c, r] of q) {
+    const d = r.time.slice(0, 8);
+    if (listed.has(c) && d > day) day = d;
+    if (d > watchDay) watchDay = d;
+  }
+  day ||= watchDay;
   // 只留最新那天的报价，日期更早的（比如停牌前的）当作没给；今天改名成 ST 的记下来，名单里不再算它
-  const gone = new Set();
+  const gone = new Set(), excluded = new Set();
   for (const [c, r] of q) {
     if (!String(r.time).startsWith(day)) q.delete(c);
-    else if (!tradable(r.name)) { q.delete(c); gone.add(c); }
+    else if (!tradable(r.name)) { q.delete(c); excluded.add(c); if (listed.has(c)) gone.add(c); }
   }
-  return {data: q, day: isoDay(day), gone, idx};
+  return {data: q, day: isoDay(day), gone, idx, duplicate, excluded, requestedAt};
 }
 
 // 上一交易日每分钟的累计成交额（元）。day 是报价的日期（YYYYMMDD）。腾讯给最近五个交易日，
@@ -238,19 +257,21 @@ function why(e, k) {
 // 取数中、或者手动刷新后 2 分钟内，按钮不能点：连点会超出东财每 2 分钟 5 个请求，东财会拦
 const lockButton = () => { $('refresh').disabled = Object.keys(LOADERS).some(k => S[k].busy) || Date.now() < S.lock; };
 
-async function run(k) {
+async function run(k, manual = false) {
   const s = S[k];
   if (s.busy) return;
   s.busy = true;
   lockButton();
   try {
     const got = await LOADERS[k]();
+    // 盘口只和紧邻的上一次成功回包比。失败、换日、上次没这只股，都不能往前找一条顶替。
+    if (k === 'quotes') s.previous = !s.error && s.data && got.day === s.day ? {at: s.at, data: s.data} : null;
     if (got.day !== s.day) s.hist = [];
     Object.assign(s, got, {fails: 0, error: '', at: Date.now()});
     // 切回前台补取过一次的，下一次至少隔一轮少 10 秒（不然紧接着又到整点，一轮里发两次）；之后回到整点的第 5 秒
     s.next = Math.max(nextAt(s.at, s.day, k), s.at + EVERY[k] - 10e3);
     remember(k);
-    if (k === 'quotes') wantBase();
+    if (k === 'quotes' && (manual || (!document.hidden && ['am', 'pm'].includes(phase(bj(s.at)))))) wantBase();
   } catch (e) {
     s.fails += 1;
     s.error = why(e, k);
@@ -259,10 +280,27 @@ async function run(k) {
   }
   s.busy = false;
   lockButton();
+  if (k === 'quotes') S.watch?.observe(s);
   render();
 }
 
-const refreshAll = () => { for (const k in LOADERS) run(k); };
+// 只有用户点「现在刷新」才跳过时段限制。
+const refreshAll = () => { for (const k in LOADERS) run(k, true); };
+
+// 启动、切回前台、线上换名单都走这里。休眠前排的时间可能已过，须按此刻的北京时间重新核对。
+function autoRun(k, now = Date.now()) {
+  const s = S[k];
+  if (s.busy || s.next > now) return;
+  const p = phase(bj(now)), t = (now + H8) % DAY;
+  if (p === 'closed' || p === 'post' || p === 'lunch') {
+    s.next = nextAt(now, '', k);
+    return;
+  }
+  const first = (p === 'pm' ? 780 : p === 'pre' && k === 'quotes' ? 565 : 570) * MIN + 5e3;
+  if (t < first) s.next = now - t + first;
+  else if (document.hidden) s.next = now;
+  else run(k);
+}
 
 // 每 5 秒看一眼到没到点：电脑睡眠、标签页切到后台再回来都能接上；后台时不取
 function tick() {
@@ -270,8 +308,9 @@ function tick() {
   if (document.hidden || !S.ready) return;
   if (upgrade()) return;          // 线上页正在换新版（live-boot.js）：这一轮不再取数
   const now = Date.now(), clock = bj(now), marketOpen = Object.keys(LOADERS).some(k => S[k].day === clock.day);
+  if (S.book) bookBox();
   const minute = Math.floor(now / MIN);
-  if (minute !== S.statusMinute) { S.statusMinute = minute; statusBox(); }
+  if (minute !== S.statusMinute) { S.statusMinute = minute; statusBox(); S.watch?.render(); }
   if (marketOpen && ['am','pm'].includes(phase(clock))) {
     for (const k in LOADERS) {
       const s = S[k];
@@ -279,7 +318,7 @@ function tick() {
         s.next = Math.max(now, s.at + 10 * MIN);
     }
   }
-  for (const k in LOADERS) if (!S[k].busy && S[k].next && Date.now() >= S[k].next) run(k);
+  for (const k in LOADERS) if (S[k].next) autoRun(k, now);
   if (CFG.online && S.key && Date.now() - S.dataAt > dataEvery(Date.now())) reloadData();
 }
 

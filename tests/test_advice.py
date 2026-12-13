@@ -8,7 +8,7 @@ from datetime import datetime
 import pandas as pd
 import pytest
 
-from ashare import advice, patterns, recap, track, web
+from ashare import advice, daily, paths, patterns, recap, track, user_picks, web
 from helpers import make_bars, trading_days
 
 DAYS = trading_days(40)
@@ -54,6 +54,83 @@ def test_build_signals_prices_and_previous_lists():
     assert s['sz000004'] == dict(n='丁', i='', p=[[DAYS[-3][5:], 'breakout'], [DAYS[-4][5:], 'first']])
 
 
+def test_flow_precision_and_unverified_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, 'DAILY', tmp_path)
+    monkeypatch.setattr(paths, 'LOG', tmp_path / 'run.log')
+    monkeypatch.setattr(daily, 'INFO', tmp_path / 'info.csv')
+    b, lists, picks = _inputs()
+    f = patterns.signals(patterns.features(b))
+    lists['first'] = lists['first'].assign(net_am=88494, net_pm=-352101.52)
+    folder = paths.day_dir(DAY)
+    daily._write_text('东财', folder / 'source.txt')
+    snap = pd.DataFrame({'trade_date': DAY, 'code': ['sz000001', 'sz000002'], 'net_main': [-263607.52, .01]})
+    def build(frame):
+        daily._write_csv(frame, folder / 'market.csv')
+        return daily._advice(DAY, lists, f, picks, DAYS, b, {}, {'day': DAY})
+    data = build(snap)
+    a = data['stocks']['sz000001']
+    assert (a['nm'], a['am'], a['pm']) == (-.0026360752, .00088494, -.0035210152)
+    assert data['stocks']['sz000002']['nm'] == 1e-10
+    assert '下午净流出' in user_picks.auto_version({'day': DAY}, [], data)['reasons']['sz000001']
+    for frame in (snap.assign(trade_date=DAYS[-2]), pd.concat([snap, snap.iloc[:1]])):
+        assert not {'nm', 'am', 'pm'} & build(frame)['stocks']['sz000001'].keys()
+    daily._write_text('来源待核实', folder / 'source.txt')
+    assert not {'nm', 'am', 'pm'} & build(snap)['stocks']['sz000001'].keys()
+
+
+def test_market_holdings_keep_lists_and_plans(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, 'DAILY', tmp_path)
+    monkeypatch.setattr(paths, 'LOG', tmp_path / 'run.log')
+    monkeypatch.setattr(daily, 'INFO', tmp_path / 'info.csv')
+    b, lists, picks = _inputs()
+    retired = b[b.code.eq('sz000002')].assign(code='sz000005')
+    never = b[b.code.eq('sz000001')].assign(code='sh600008')
+    b = pd.concat([b, retired, never], ignore_index=True)
+    f = patterns.signals(patterns.features(b))
+    folder = paths.day_dir(DAY)
+    daily._write_text('东财', folder / 'source.txt')
+    daily._write_csv(pd.DataFrame([dict(code='sz000005', industry='银行')]), daily.INFO)
+    snap = b[b.date.eq(DAY)].assign(trade_date=DAY, name=['新甲', '新乙', '戊', '沪股'],
+                                   industry=['其他', '其他', '', '能源'], pct=[10, -4, -4, 10],
+                                   net_main=[3e8, -5e7, -5e7, None])
+    daily._write_csv(snap, folder / 'market.csv')
+    summary = {'day': DAY}
+    base = advice.build(DAY, f, lists, picks, DAYS, b, {}, {'sz000001': 3e8, 'sz000002': -5e7}, '东财')
+    data = daily._advice(DAY, lists, f, picks, DAYS, b, {}, summary)
+    stocks = data['stocks']
+    assert {k: stocks[k] for k in base['stocks']} == base['stocks']
+    assert user_picks.auto_version(summary, [], data) == user_picks.auto_version(summary, [], base)
+    assert stocks['sz000005'] == dict(n='戊', i='银行', c=9.6, l=9.5, pct=-4.0, vx=3.0, pl=10.0,
+                                    m5=9.92, m10=9.96, m5n=9.9, sh=5.0, nm=-.5,
+                                    s=['shadow', 'stall', 'prevlow', 'below5', 'below10'])
+    assert stocks['sh600008']['zt'] == 1 and stocks['sh600008']['i'] == '能源'
+    assert not {'t', 'p', 'dp', 'lu', 'nm'} & stocks['sh600008'].keys()
+    json.dumps(data, allow_nan=False)
+
+
+def test_market_holdings_reject_bad_rows_and_never_use_old_prices(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, 'DAILY', tmp_path)
+    monkeypatch.setattr(paths, 'LOG', tmp_path / 'run.log')
+    monkeypatch.setattr(daily, 'INFO', tmp_path / 'info.csv')
+    b, lists, picks = _inputs()
+    old = make_bars('sz000005', [10.] * 39, days=DAYS[:-1])
+    today = make_bars('sz000006', [10.] * 40, days=DAYS)
+    duplicate = today.assign(code='sz000007')
+    b = pd.concat([b, old, today, duplicate, duplicate.tail(1)], ignore_index=True)
+    f = patterns.signals(patterns.features(b))
+    def row(code, **kw):
+        return dict(code=code, name='正常', trade_date=DAY, close=10., pct=0., volume=1000., net_main=-1e8) | kw
+    snap = pd.DataFrame([row('sz000005'), row('sz000006', close=9., pct=-10.), row('sz000007'),
+                         row('sz000008', trade_date=DAYS[-2]), row('sz000009'), row('sz000009'),
+                         row('sh600010', name='*ST甲'), row('sh600011', name='退市乙'), row('sz000012', name='N丙'),
+                         row('sz000013', name=None), row('sz000014', volume=0), row('sz000015', close=float('inf')),
+                         row('sz300001'), row('sh688001')])
+    daily._write_csv(snap, paths.day_dir(DAY) / 'market.csv')
+    data = daily._advice(DAY, lists, f, picks, DAYS, b, {}, {'day': DAY})
+    added = {k: v for k, v in data['stocks'].items() if not (v.get('t') or v.get('p'))}
+    assert added == {k: {'n': '正常', 'i': ''} for k in ('sz000005', 'sz000006', 'sz000007')}
+
+
 def test_page_has_panel_only_with_data_and_checkup_note():
     b = make_bars('sz000001', [10.] * 39 + [11.])
     r = recap.build(b.date.iloc[-1], patterns.signals(patterns.features(b)), {})
@@ -64,8 +141,8 @@ def test_page_has_panel_only_with_data_and_checkup_note():
     data = {'day': day, 'flow': '新浪', 'stocks': {'sz000001': {'n': '甲</script>', 'c': 11.0}}}
     h = pd.DataFrame({'list': ['top', 'first', 'pullback', 'all'], 'n': [9] * 4, 'done': [9] * 4,
                       'rule': [0.8, -0.54, -0.13, -0.13], 'win': [40] * 4})
-    notes = {None: '体检还没算，说不了这几种买点以前赚不赚钱。', 'top': '明显好过随便买一只的只有最高板。',
-             'none': '体检里四种买点次日开盘买、按规则卖，都没有明显好过随便买一只。'}
+    notes = {None: '体检还没算，说不了这几种买点以前赚不赚钱。', 'top': '高至少 0.5 个百分点的只有最高板。',
+             'none': '没有名单的按笔均值比随机对照高出 0.5 个百分点。'}
     for key, hist in {None: None, 'top': h, 'none': h[h['list'] != 'top']}.items():
         page = web.page(*args, history=hist, advice=data)
         box = page[page.index('<dialog id="adv"'):]
@@ -79,6 +156,7 @@ ADVICE_HARNESS = r'''const vm = require('node:vm');
 const {src, data, hold, check} = JSON.parse(require('node:fs').readFileSync(process.argv[2], 'utf8'));
 const store = {'ashare-holdings': hold};
 const ctx = {
+  PICKED: new Set(['sz000005']),
   document: {getElementById: id => id === 'advice' ? {textContent: data} : null,
              addEventListener: () => {}, querySelectorAll: () => []},
   localStorage: {getItem: k => k in store ? store[k] : null, setItem: (k, v) => { store[k] = v; }},
@@ -101,6 +179,20 @@ ADVICE_CHECK = r'''() => {
   hold('没填成本有信号', S.sz000007, {cost: null});
   out.find = ['600396', 'SZ000530', 'sh000530', '300750', '688981', '602000', '回调', '没有这个名字'].map(advFind);
   out.body = {held: advBody('sz000004'), dip: advBody('sz000005'), gone: advBody('sz000009'), nobar: advBody('sz000008')};
+  ADV_ST.watch = ['sh600001'];
+  out.view = advBody('sh600001');
+  PICKED.add('sh600001');
+  out.picked = advBody('sh600001');
+  ADV.changes.sz000004 = [null, null, null, null, 9.4, null, null, null, null, null, '', null, '', null, null];
+  out.gap = advBody('sz000004');
+  S.sz000004.nm = .1;
+  out.gapInflow = advBody('sz000004');
+  S.sz000004.l = 9.3;
+  out.gapStop = advBody('sz000004');
+  out.amounts = [-.00356102, .00088494, -1e-10].map(advYi);
+  S.sz000004.d = '2026-12-10';
+  S.sz000004.l = 8.5;
+  out.stale = advBody('sz000004');
   ADV.flow = '';
   out.verdicts['买 没主力，这天没资金'] = say(advBuy(S.sh600003));
   localStorage.setItem(ADV_KEY, '{坏了');
@@ -128,7 +220,10 @@ def test_panel_verdicts_follow_user_rules(tmp_path):
     """12-04 用户说的买卖规则逐条核对；回调放宽、收盘涨停、止损先看、资金没数不当成没流出。"""
     hold = {'sz000004': {'cost': 10, 'size': 3}, 'sh600002': {'cost': '10.5', 'size': 11},
             'sh600003': {'cost': -1, 'size': 2.5}, 'bad': {'cost': 1}, 'sz000001': None}
-    data = {'day': '2026-12-11', 'flow': '东财', 'stocks': STOCKS}
+    data = {'day': '2026-12-11', 'flow': '东财', 'stocks': STOCKS,
+            'changes': {'sh600001': [10.5, 10.2, 10, None, 10.2, 9.9, 2, 10, 10.6, 9.7, '多头', 1, '缠绕', -1, 0],
+                        'sz000004': [9.8, 9.9, 10, 10, 9.4, 9.6, 1, -5, 11, 9.6, '空头', -1, '空头', -1, 1],
+                        'sz000005': [10, 10, 10, 10, 9.7, 9.7, 1, 0, 11, 9, '缠绕', 0, '缠绕', 0, 0]}}
     (tmp_path / 'in.json').write_text(json.dumps({
         'src': web.CARD_SCRIPT + web.ADVICE_SCRIPT, 'data': json.dumps(data, ensure_ascii=False),
         'hold': json.dumps(hold), 'check': ADVICE_CHECK}, ensure_ascii=False), encoding='utf-8')
@@ -142,7 +237,7 @@ def test_panel_verdicts_follow_user_rules(tmp_path):
     assert out['verdicts'] == {
         '买 涨停': '可以考虑建仓：收盘涨停，主力净流入',
         '买 流出': '先等等：出现主力净流出',
-        '买 没主力': '可以考虑建仓：收盘涨停；主力净额没取到，没核对',
+        '买 没主力': '资金待核对：已知条件未触发提醒；主力净额没取到，没核对',
         '买 回调': '可以考虑建仓：回调没出现长上影、放量滞涨（主力净流出、破 5 日线回调不算）',
         '买 回调上影': '先等等：出现长上影',
         '买 昨天的': '不在你今天的四种买点里：前几天在名单里，今天没进',
@@ -151,13 +246,15 @@ def test_panel_verdicts_follow_user_rules(tmp_path):
         '买 平平': '可以考虑建仓：没出现长上影、放量滞涨、破 5 日线',
         '持 流出': '考虑减仓：出现主力净流出',
         '持 碰到止损价': '到止损了：盘中最低 9.30，碰到了成本 -7%（9.30）',
-        '持 差一分': '可以继续拿：没出现你的卖出信号；主力净额没取到，没核对',
+        '持 差一分': '资金待核对：已知条件未触发提醒；主力净额没取到，没核对',
         '持 收盘破止损': '到止损了：收盘比成本 -8.0%',
         '持 涨停': '可以继续拿：收盘涨停',
         '持 涨停但盘中碰到止损': '到止损了：盘中最低 10.20，碰到了成本 -7%（10.23）',
-        '持 没填成本': '可以继续拿：没出现你的卖出信号；主力净额没取到，没核对；没填成本，止损没核对',
+        '持 没填成本': '资金待核对：已知条件未触发提醒；主力净额没取到，没核对；没填成本，止损没核对',
         '持 没填成本有信号': '考虑减仓：出现放量滞涨；没填成本，止损没核对',
-        '买 没主力，这天没资金': '可以考虑建仓：收盘涨停；这天没有资金数据，主力没核对'}
+        '买 没主力，这天没资金': '资金待核对：已知条件未触发提醒；这天没有资金数据，主力没核对'}
+    assert '2026-12-10' in out['stale'] and '缺当日行情' in out['stale'] and '到止损了' not in out['stale']
+    assert [re.sub('<[^>]+>', '', x) for x in out['amounts']] == ['-35.61 万', '+8.85 万', '-0.01 元']
     assert out['find'] == ['sh600396', 'sz000530', None, None, None, None, 'sz000004', None]
     held, dip = out['body']['held'], out['body']['dip']
     for text in ('<p class="adv-v adv-warn"><b>考虑减仓</b>：出现破前低、破 5 日线、主力净流出</p>',
@@ -171,4 +268,10 @@ def test_panel_verdicts_follow_user_rules(tmp_path):
                  '按今天收盘算，-7% 是 9.30、-10% 是 9.00', '跌破 9.70（今天最低，比收盘低 3.0%）就是破前低'):
         assert text in dip
     assert all('没有这只票的数' in out['body'][k] for k in ('gone', 'nobar'))
+    assert '均线由缠绕转为多头' in out['view'] and '收盘站上 5 日线' in out['view'] and 'MA60 —' in out['view']
+    assert '建仓' not in out['view'] and '明天要买的话' not in out['view']
+    assert '可以考虑建仓' in out['picked'] and '明天要买的话' in out['picked']
+    assert '出现主力净流出' in out['gap'] and '出现破前低' not in out['gap'] and '收盘低于 9.70' not in out['gap']
+    assert '日线待核对' in out['gapInflow'] and '可以继续拿' not in out['gapInflow']
+    assert '到止损了' in out['gapStop']
     assert out['corrupt'] == [{}, False]

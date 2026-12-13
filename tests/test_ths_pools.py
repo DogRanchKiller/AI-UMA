@@ -142,7 +142,7 @@ def test_failed_eastmoney_keeps_archives_without_ths(env, monkeypatch):
     saved = {}
     for kind in sources.THS_POOLS:
         path = directory / f'{kind}.csv'
-        daily._write_csv(_snap().iloc[:1].assign(first_seal='09:35'), path)
+        daily._write_csv(_snap(DAY).iloc[:1].assign(first_seal='09:35'), path)
         saved[path] = path.read_bytes()
     def unavailable(kind, day):
         raise sources.PoolError('东财取不到')
@@ -177,7 +177,7 @@ def test_ladder_must_belong_to_same_pool(monkeypatch):
 def test_ths_empty_requires_nonempty_zt(env, monkeypatch, zt_source):
     directory = paths.day_dir(DAY)
     if zt_source == '存档':
-        daily._write_csv(_snap().iloc[:1].assign(first_seal='09:35'), directory/'zt.csv')
+        daily._write_csv(_snap(DAY).iloc[:1].assign(first_seal='09:35'), directory/'zt.csv')
     def fetch(url, params):
         if zt_source == '同花顺' and url.rsplit('/', 1)[-1] in ('limit_up_pool', 'continuous_limit_up'):
             return _archived(url, params)

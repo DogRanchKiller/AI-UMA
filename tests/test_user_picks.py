@@ -249,3 +249,109 @@ def test_paper_orders_show_pack_and_missing_nights(store):
     assert '还没交' in rows[0][2] and '没交单' in rows[1][2] and '下单' in rows[2][2] and '被拒 2 次。' in html
     late = web_paper._paper_orders(L, datetime(2026, 12, 10, 19, 0, tzinfo=BJ))
     assert '没交单' in late.split('<tbody>')[1].split('</tr>')[0]
+
+
+def _plan_rec(day, lists, picks, **change):
+    rec = dict(schema=2, kind='ashare-picks', day=day, universe=dict(id=user_picks.universe_id(lists), lists=lists),
+               picks=picks, none=not picks, market={}, note='', plans={}, locked_at=f'{day}T21:00:00+08:00')
+    rec.update(change)
+    return rec
+
+
+def test_plan_fields_go_through_lock_receipt_and_review(inbox):
+    lists = {'first': [A, B]}
+    _day(DAYS[0], lists, dict(day=DAYS[0]))
+    plan = dict(mood='flat', trigger='dip', price=10.0, giveup='one_word')
+    _lock(inbox, DAYS[0], lists, [A], f'{DAYS[0]}T21:00:00+08:00', schema=2, plans={A: plan})
+    now = datetime.fromisoformat(f'{DAYS[1]}T16:00:00+08:00')
+    assert user_picks.collect(lambda m: None, inbox, now) == 1
+    [rec] = user_picks.receipts()
+    assert rec['plans'] == {A: plan}
+    track = pd.DataFrame([dict(date=DAYS[0], list='first', code=A, name='甲', buy=1, d2=.01, exit='收盘卖')])
+    night = user_picks.review(track)['nights'][0]
+    assert night['picks'][0]['plan'] == plan
+    assert '10.00 元' in web_history._mine(user_picks.review(track))
+
+
+def test_auto_only_uses_signal_data_and_leaves_gaps_empty():
+    rows = [dict(day=d, zt=50 if i < 4 else 40, previous_day=DAYS[i - 1]) for i, d in enumerate(DAYS[:5])]
+    info = dict(day=DAYS[4], stocks={A: dict(c=10, b=2, t=['ladder', 'breakout'], lu=11, nm=3),
+                                    B: dict(c=10, t=['pullback'], dp=9.7, d=DAYS[2]),
+                                    C: dict(c=10, t=['breakout'], l=9, m5n=9.85, pm=-1)})
+    auto = user_picks.auto_version(rows[-1], rows + [dict(day=DAYS[5], zt=0)], info)
+    assert auto['market'] == {'zt': 'up'} and B not in auto['plans']
+    assert auto['plans'][A] == dict(mood='flat', trigger='board', price=11, giveup='one_word')
+    assert auto['plans'][C] == dict(mood='up', trigger='ma5', price=9.85, giveup='prevlow')
+    assert '缺全天资金' in auto['reasons'][C]
+    del info['stocks'][C]['l']
+    assert C not in user_picks.auto_version(rows[-1], rows, info)['plans']
+    assert not user_picks.auto_version(rows[-1], rows[1:], None)['market']
+
+
+def test_plan_ignores_conflicting_or_impossible_bars_without_losing_other_codes(store):
+    day = DAYS[0]
+    paths.day_dir(day).mkdir(parents=True)
+    q = dict(code=A, name='甲', trade_date=day, preclose=10, open=10, low=9.8, high=11, close=10.6, volume=500)
+    for bad in ([q, dict(q, high=10.6)], [dict(q, high=10.6), q], [dict(q, close=18)], [dict(q, trade_date=DAYS[1])]):
+        pd.DataFrame([*bad, dict(q, code=B, name='乙')]).to_csv(paths.day_dir(day) / 'market.csv', index=False)
+        quotes = user_picks._quotes(day, {A, B})
+        assert set(quotes) == {B}
+        assert user_picks._check_plan(dict(trigger='board'), dict(close=10), quotes.get(A), '一般') == '缺行情'
+        assert user_picks._check_plan(dict(trigger='board'), dict(close=10), quotes[B], '一般') == '触及涨停'
+
+
+def test_both_versions_use_same_timely_receipt_and_verify_prices(inbox):
+    lists = {'first': [A, B]}
+    for i, d in enumerate(DAYS[:2]):
+        _day(d, lists, dict(day=d, zt=45 + i * 10, mood='一般', previous_day=DAYS[i-1]))
+        q = dict(code=A, name='甲', trade_date=d, preclose=10, volume=1000, open=10, high=10.8, low=9.8, close=10)
+        if i:
+            q.update(open=9.7, low=9.6, high=11, close=10.6)
+        pd.DataFrame([q]).to_csv(paths.day_dir(d) / 'market.csv', index=False)
+    auto = dict(primary='auto', market={'zt': 'up'}, reasons={A: '首板'},
+                plans={A: dict(mood='up', trigger='board', price=11, giveup='one_word')})
+    _lock(inbox, DAYS[0], lists, [A], f'{DAYS[0]}T22:00:00+08:00', schema=2, comparison=auto,
+          plans={A: dict(trigger='dip', price=9.7, giveup='gap')}, market={'zt': 'down'}, note='仅本机')
+    _lock(inbox, DAYS[0], lists, [B], f'{DAYS[1]}T09:15:00+08:00')
+    assert user_picks.collect(lambda m: None, inbox, datetime.fromisoformat(f'{DAYS[1]}T16:00:00+08:00')) == 2
+    review = user_picks.review(pd.DataFrame())
+    night, = review['nights']
+    pick, = night['picks']
+    assert night['primary'] == 'auto' and pick['code'] == A
+    assert pick['plan_check'] == '回落到价' and pick['auto_check'] == '触及涨停；收盘情绪未达标'
+    assert (review['paired_calls'], review['mine_hits'], review['auto_hits']) == (1, 0, 1)
+    page = web_history._mine(review)
+    assert '自动（主）' in page and '9.70 元' in page and '自动命中 1' in page and '仅本机' not in page
+    assert '先后不明' in user_picks._check_plan(dict(trigger='ma5', price=10.5, giveup='prevlow'),
+        dict(close=10, low=9.65), q, '一般')
+
+    # 仍然有甲，但重出的完整名单已变，不能借新资料给旧稿记命中。
+    _day(DAYS[0], {'first': [A, X]})
+    changed = user_picks.review(pd.DataFrame())
+    revised, = changed['nights']
+    assert revised['status'] == 'mismatch' and revised['on_time']
+    assert (changed['counted'], changed['calls'], changed['paired_calls'], changed['auto_hits']) == (0, 0, 0, 0)
+    page = web_history._mine(changed)
+    assert '名单后来重出过' in page and '9.70 元' in page and '11.00 元' in page
+    assert '触及涨停' not in page and '自动命中' not in page
+
+
+@pytest.mark.parametrize('change', [
+    dict(schema=3),
+    dict(plans=[]), dict(plans=None), dict(market={'zt': []}), dict(plans={A: dict(trigger={})}),
+    dict(comparison=dict(primary='auto', plans={B: {}}, market={})),
+    dict(comparison=dict(primary='mine', plans={}, market={'zt': []})),
+    dict(plans=[1]),
+    dict(plans={B: dict(trigger='dip')}),            # 不是这晚挑的票
+    dict(plans={A: dict(mood='high')}),              # 前提只有升平降
+    dict(plans={A: dict(trigger='call')}),           # 触发方式不在表里
+    dict(plans={A: dict(giveup='gap2')}),
+    dict(plans={A: dict(price=0)}),
+    dict(plans={A: dict(price='10')}),
+    dict(plans={A: dict(kind='x')}),                 # 表定义外的字段
+])
+def test_parse_rejects_plan_outside_table(change):
+    lists = {'first': [A, B]}
+    raw = json.dumps(_plan_rec(DAYS[0], lists, [A], **change)).encode()
+    with pytest.raises(ValueError):
+        user_picks._parse(raw, datetime.fromisoformat(f'{DAYS[0]}T21:05:00+08:00'))
