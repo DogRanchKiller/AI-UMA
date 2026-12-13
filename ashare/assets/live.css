@@ -3,7 +3,7 @@
 .view.wait{top:45px}
 body:has(#gate:not([hidden])){padding:0}
 body:has(#gate:not([hidden])) :is(.site,#main>.top){display:none}
-#main:has(#gate:not([hidden])){display:grid;min-height:85dvh;place-items:center}
+#main:has(#gate:not([hidden])){display:grid;grid-template-columns:minmax(0,1fr);min-height:85dvh;place-items:center}
 #main .gate{width:100%;padding:26px;border:1px solid var(--line);margin:0}
 #main .gate h2{font-size:23px}
 #main .gate input,#main .gate button{min-height:44px;font-size:16px}
