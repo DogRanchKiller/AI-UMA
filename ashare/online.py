@@ -209,21 +209,29 @@ def site_files(data: dict, pages: dict | None, key: bytes, salt: str, iterations
         if compress:
             plain = gzip.compress(plain, mtime=0)
             header['z'] = 'gzip'
-        return json.dumps({**header, **seal(key, plain)}) + '\n'
+        return {**header, **seal(key, plain)}
 
     index = live.page(online=True)
     # data.json 里带上页面的版本号：开着的旧页面比对后自己重新载入换新（live-boot.js 的 upgrade）
     shell = live.shell(index)
-    files = {'index.html': index, 'data.json': box({**data, 'shell': shell} if shell else data), '.nojekyll': ''}
+    boxes = {'data.json': box({**data, 'shell': shell} if shell else data)}
     if pages:
-        files['pages.json'] = box({'v': data['pages_v'], 'pages': pages}, compress=True)
-    return files
+        # 旧外壳还会读整包。分栏不带全站版号，只有内容或密钥变化才换校验码。
+        boxes['pages.json'] = box({'v': data['pages_v'], 'pages': pages}, compress=True)
+        tags = {}
+        for name in ('复盘', '历史', '体检', '规则', '模拟', '因子', '发现'):
+            if name in pages:
+                part = box({'pages': {name: pages[name]}}, compress=True)
+                boxes[f'page-{name}.json'] = part
+                tags[name] = part['tag']
+        boxes['pages-index.json'] = box({'v': data['pages_v'], 'tags': tags})
+    return {'index.html': index, '.nojekyll': '', **{name: json.dumps(b) + '\n' for name, b in boxes.items()}}
 
 
 def publish(data: dict, log, pages: dict | None = None) -> bool:
     """加密写进仓库副本，提交并推送。没设密码就不发；出错只记日志，不抛出。返回是否推送成功。
 
-    pages：栏目名 → 整页 HTML，用同一把钥匙加密成 pages.json，线上页点开对应栏目时才取。
+    pages：栏目名 → 整页 HTML，同一把钥匙加密分栏和索引，保留旧版整包。
     """
     if not paths.PUSH_ENABLED:
         return _finished(log, 'skip', '独立目录试跑，仅生成本地页面')

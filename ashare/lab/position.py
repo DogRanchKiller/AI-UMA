@@ -7,13 +7,13 @@ import pandas as pd
 
 from .. import board
 from ..decision_auto import fees
-from . import losses
+from . import contributions, losses
 
 
 CAPITAL = 2_000_000
 CASES = {
     'fixed': '固定仓', 'dynamic': '仅动态首仓', 'scale': '仅加减仓',
-    'exit': '仅变退出', 'combined': '三项合用',
+    'exit': '仅变退出', 'combined': '三项合用', 'drawdown': '回撤降仓',
 }
 
 
@@ -91,7 +91,7 @@ def _buy_order(close, budget):
     return 0, limit, 0
 
 
-def _simulate(days, signals, quote, case, *, blocked=()):
+def _simulate(days, signals, quote, case, *, blocked=(), closes=None):
     dynamic = case in ('dynamic', 'combined')
     scale = case in ('scale', 'combined')
     trail = case in ('exit', 'combined')
@@ -103,7 +103,7 @@ def _simulate(days, signals, quote, case, *, blocked=()):
     cost = turnover = 0
     counts = dict(entries=0, adds=0, trims=0, exits=0, blocked_buys=0, delayed_sells=0,
                   missing_buys=0, missing_sells=0, stale_marks=0, adjustments=0,
-                  unverified_gaps=0, budget_skips=0)
+                  unverified_gaps=0, budget_skips=0, cash_days=0, reduced_days=0, reduced_skips=0)
     for i, day in enumerate(days):
         # 仅连续报价可以直接比昨收。跨缺档时不能把漏掉的涨跌当成分红。
         for code, p in held.items():
@@ -195,9 +195,12 @@ def _simulate(days, signals, quote, case, *, blocked=()):
                 p.stale += 1
             value += p.mark * p.shares
         equity = cash + value
+        if closes is not None:
+            closes.append((cash, equity, cost, {c: (p.shares, p.mark, p.fixed_qty) for c, p in held.items()}))
         high = max(high, equity)
         drawdown = max(drawdown, (high - equity) / high)
         exposure += value / equity
+        counts['cash_days'] += int(not held)
 
         # 收盘后才读信号。全退未成持续顺延；减仓未成按新收盘重新判断。
         buys, sells = {}, {}
@@ -227,10 +230,17 @@ def _simulate(days, signals, quote, case, *, blocked=()):
         if day in signals:
             code, close, weight = signals[day]
             if code not in held:
-                budget = min(available, equity * (weight if dynamic else 25) // 100)
+                # 只用当日收盘前已形成的净值峰值，缩减下一笔首仓，不假定旧仓可以卖出。
+                reduced = case == 'drawdown' and equity * 100 <= high * 95
+                fixed_budget = min(available, equity // 4)
+                budget = min(available, equity // 8) if reduced else (
+                    min(available, equity * weight // 100) if dynamic else fixed_budget)
                 n, ceiling, _ = _buy_order(close, budget)
+                fixed_qty = _buy_order(close, fixed_budget)[0] if dynamic or reduced else n
+                if reduced:
+                    counts['reduced_days'] += 1
+                    counts['reduced_skips'] += int(not n and fixed_qty > 0)
                 if n:
-                    fixed_qty = _buy_order(close, min(available, equity * 25 // 100))[0] if dynamic else n
                     buys[code] = n, ceiling, budget, fixed_qty
                 else:
                     counts['budget_skips'] += 1
@@ -256,9 +266,12 @@ def run(ctx: dict) -> dict:
     signals, runners = _signals(panel, days)
     codes = {v[0] for pool in (signals, runners) for v in pool.values()}
     quote = _quotes(ctx['bars'], days, codes)
-    results, reviews = {}, {}
+    results, reviews, attribution = {}, {}, {}
+    peers = contributions.peer_returns(ctx, days, {s[0] for s in signals.values()})
     for case in CASES:
-        m, ledger = _simulate(days, signals, quote, case)
+        closes = []
+        m, ledger = _simulate(days, signals, quote, case, closes=closes)
+        attribution[case] = contributions.reconcile(days, closes, ledger, quote, peers, CAPITAL)
         results[case] = m
         reviews[case] = losses.review(ledger, days, runners, quote, _buy_order, m, CAPITAL)
     base = results['fixed']
@@ -272,7 +285,12 @@ def run(ctx: dict) -> dict:
         lines.append(f"| {name} | {m['net_pct']:+.2f}% | {m['delta_pp']:+.2f} | {m['max_drawdown_pct']:.2f}% "
                      f"| {m['avg_exposure_pct']:.1f}% | {m['entries']}/{m['adds']}/{m['trims']}/{m['exits']} "
                      f"| {m['turnover']:.2f} | {m['fees']:.2f} | {m['open_positions']} |")
+    reduced = results['drawdown']
     lines.extend([
+        '回撤降仓仅作离线对照。收盘净值自历史峰值（含初始本金）回撤达到 5%，次日首仓预算从 25% 降至 12.5%，'
+        '低于 5% 恢复。原有持仓按固定仓规则退出。'
+        f"有新标的时调低预算 {reduced['reduced_days']} 日，其中 {reduced['reduced_skips']} 日从够一手变为不足一手。"
+        f"收盘空仓 {reduced['cash_days']} 日，固定仓 {base['cash_days']} 日。全程空仓按现金无息、收益和回撤均为零对照。",
         '固定首仓预算25%，截面上涨家数占比≥一半时动态用30%，否则15%。首买价上方≥3%加10%预算，'
         '从首买价与历次收盘最高值回落≥3%减半（向下取整手），各至多成交一次，减后不加。',
         '均按收盘较首买价跌≥7%或持满3个市场日退出；变退出组另设回撤5%退出，第3日起仍盈利则续持，最多6日。'
@@ -290,7 +308,8 @@ def run(ctx: dict) -> dict:
                    f"最大回撤{combined['max_drawdown_pct']:.2f}%（固定仓{base['max_drawdown_pct']:.2f}%），仅为历史探索。")
     else:
         summary = '固定仓或合用组无建仓成交，无法判断仓位效果。'
+    lines.extend(contributions.report(attribution, CASES))
     lines.extend(losses.report(reviews, CASES))
-    return dict(title=title, summary=summary, lines=lines, losses=reviews,
+    return dict(title=title, summary=summary, lines=lines, losses=reviews, attribution=attribution,
                 metrics=dict(start=days[0], end=days[-1], days=len(days), signal_days=len(signals),
                              initial=CAPITAL / 100, **results))

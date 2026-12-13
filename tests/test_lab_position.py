@@ -3,7 +3,7 @@ import json
 import pandas as pd
 import pytest
 
-from ashare.lab import position
+from ashare.lab import contributions, position
 
 
 def _ctx(*prices):
@@ -43,6 +43,35 @@ def test_flat_round_trip_and_no_lookahead():
     assert early['metrics']['fixed']['cash'] == 15994.96
     ctx['bars'].loc[1:, ['open', 'close']] = 99
     assert position.run(ctx) == early
+
+
+def test_daily_attribution_industry_sizing_execution_and_unknown_peers(tmp_path):
+    ctx = _ctx((10.2, 10.5), (10.5, 10.4))
+    ctx['out'] = tmp_path
+    first, second, third = ctx['calendar']
+    codes = [f'sh60000{i}' for i in range(6)]
+    folder = tmp_path / 'sources' / 'csrc'
+    folder.mkdir(parents=True)
+    pd.DataFrame({'code': codes, 'industry': '01'}).to_csv(folder / f'{first}.csv', index=False)
+    batch = pd.concat([ctx['panel'].assign(date=second, code=c, vx=1., r1=1. if i else 5.)
+                       for i, c in enumerate(codes)], ignore_index=True)
+    ctx['panel'] = pd.concat([ctx['panel'], batch, batch.iloc[:-1].assign(date=third)], ignore_index=True)
+    result = position.run(ctx)['attribution']['dynamic']
+    idle, entry, next_day = result['daily']
+    assert idle['equity'] == 2_000_000 and idle['fees'] == 0
+    # 参照 400 股、实际 500 股。五名同行均涨 1%，自身涨 5%，开盘高开 2%。
+    assert (entry['industry'], entry['selection'], entry['sizing'], entry['execution']) == (4000, 16000, 5000, -10000)
+    assert (entry['commission'], entry['transfer'], entry['stamp']) == (500, 5, 0)
+    assert entry['net'] == 14495 and entry['equity'] == 2014495
+    assert next_day['industry'] is next_day['selection'] is None
+    assert next_day['unassigned'] == -4000 and next_day['sizing'] == -1000
+    assert result['totals']['covered'] == 1 and result['totals']['net'] == 9495
+
+
+def test_daily_attribution_catches_intermediate_error_even_when_final_matches():
+    closes = [(2_000_000, 1_999_999, 0, {}), (2_000_000, 2_000_000, 0, {})]
+    with pytest.raises(ValueError, match='d1 逐日归因'):
+        contributions.reconcile(['d1', 'd2'], closes, [], {}.get, {}.get, 2_000_000)
 
 
 def test_order_is_fixed_before_open_with_fee_and_market_breadth():
@@ -121,6 +150,8 @@ def test_ex_dividend_and_stale_price_do_not_fabricate_fills_or_returns():
     ctx['bars'].loc[1, 'preclose'] = 9.
     m = position.run(ctx)['metrics']['fixed']
     assert m['adjustments'] == 0 and m['equity'] == 19594.96 and m['stale_marks'] == 1
+    t = position.run(ctx)['attribution']['fixed']['totals']
+    assert t['adjustment'] == -40000 and t['net'] == -40504
     ctx = _ctx((10, float('nan')))
     m = position.run(ctx)['metrics']['fixed']
     assert m['entries'] == m['stale_marks'] == 1 and m['equity'] == 19994.96
@@ -133,6 +164,23 @@ def test_empty_panel_and_no_breakout():
     assert result['metrics']['signal_days'] == 0 and '无建仓' in result['summary']
     ctx['panel'] = pd.DataFrame()
     assert position.run(ctx)['metrics'] == {}
+
+
+@pytest.mark.parametrize('capital,expected', [(2010080, 1), (2010081, 0)])
+def test_drawdown_uses_closing_equity_and_keeps_blocked_sale(monkeypatch, capital, expected):
+    # 400 股从 10 元跌到 7.50，含买费损失 1005.04 元。多一分本金即未到 5%。
+    monkeypatch.setattr(position, 'CAPITAL', capital)
+    days = ['d0','d1','d2','d3','d4']
+    signals = {'d0':('a',1000,30), 'd3':('b',2500,30)}
+    quote = {('d1','a'):(1000,1000,900,1.), ('d2','a'):(810,900,810,1.),
+             ('d3','a'):(729,810,750,1.), ('d4','a'):(675,750,760,1.),
+             ('d4','b'):(2500,2500,2500,1.)}.get
+    m, _ = position._simulate(days, signals, quote, 'drawdown')
+    assert m['reduced_days'] == m['reduced_skips'] == expected
+    assert m['pending_exits'] == 1 and m['delayed_sells'] == 3
+    assert m['cash_days'] == 1 and m['entries'] == 2 - expected
+    fixed, _ = position._simulate(days, signals, quote, 'fixed')
+    assert fixed['entries'] == 2 and fixed['reduced_days'] == 0
 
 
 def test_loss_comparisons_same_dates_second_pick_delay_and_early_sale():

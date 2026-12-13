@@ -13,6 +13,7 @@ from .daily import _write_csv, _write_text
 
 WINDOW = 20
 KINDS = ('封住涨停', '炸板', '回封', '跌破昨低', '短时放量', '尾盘急涨', '尾盘急跌')
+COMPARISONS = ('book', 'book', 'reseal', 'low', 'volume', 'late', 'late')
 EVENT_FIELDS = ['day', 'code', 'name', 'kind', 'minute', 'quote_at', 'collected_at', 'price', 'basis']
 
 
@@ -62,7 +63,7 @@ class Changes:
     def __init__(self, history, calendar, day):
         self.day = day
         self.events = []
-        self.counts = Counter()
+        self.by_code = defaultdict(Counter)
         self.recent = defaultdict(lambda: deque(maxlen=6))
         self.broken = set()
         self.seen = set()
@@ -94,13 +95,16 @@ class Changes:
                                     minute=hm, quote_at=row['quote_at'], collected_at=row['collected_at'],
                                     price=row['price'], basis=basis))
 
-        self.counts['intervals'] += 1
+        counts = self.by_code[code]
+        counts['intervals'] += 1
         prev = recent[-1]
         was, now = _sealed(prev), _sealed(row)
         if was is None or now is None or prev['limit_up'] != row['limit_up']:
             self.broken.discard(code)
         else:
-            self.counts['book'] += 1
+            counts['book'] += 1
+            if code in self.broken:
+                counts['reseal'] += 1
             basis = f"涨停价 {row['limit_up']:.2f}，上档 {prev['price']:.2f}"
             if was and not now:
                 self.broken.add(code)
@@ -110,7 +114,7 @@ class Changes:
                 self.broken.discard(code)
 
         if code in self.lows and row.get('preclose') and prev.get('preclose') == row['preclose']:
-            self.counts['low'] += 1
+            counts['low'] += 1
             low, close = self.lows[code]
             # 除权日用报价当时的昨收折算前低，不需要当日收盘或日线因子。
             level = round(low * row['preclose'] / close, 8)
@@ -121,19 +125,24 @@ class Changes:
             # 六个旧报价夹出五个基准区间，不把本档的量混入基准。
             volume = prev['volume'] - recent[0]['volume']
             if volume > 0:
-                self.counts['volume'] += 1
+                counts['volume'] += 1
                 seconds = sum(x['seconds'] for x in list(recent)[1:])
                 ratio = row['delta_volume'] * seconds / (volume * row['seconds'])
                 if ratio >= 3 and row['delta_amount'] >= 5_000_000:
                     add('短时放量', f"成交速度为前 5 档的 {ratio:.2f} 倍，本档成交 {row['delta_amount']/10000:,.0f} 万元")
 
         if '14:35' <= hm < '14:57' and len(recent) >= 5:
-            self.counts['late'] += 1
+            counts['late'] += 1
             start = recent[-5]['price']
             pct = round((row['price'] / start - 1) * 100, 8)
             if abs(pct) >= 2:
                 add('尾盘急涨' if pct > 0 else '尾盘急跌', f'5 档前 {start:.2f}，变化 {pct:+.2f}%')
         recent.append(row)
+
+    def states(self, code):
+        return {kind: '已触发' if (code, kind) in self.seen else
+                '未触发' if self.by_code[code][key] else '数据不足'
+                for kind, key in zip(KINDS, COMPARISONS)}
 
 
 def _outcomes(checks, history, days):
@@ -182,8 +191,8 @@ def _report(today, quality, records):
             lines.append(f"| {e['minute']} | {e['name']} {e['code']} | {e['kind']} | {e['price']:.2f} | {e['basis']} |")
         if len(current) > 10:
             lines += ['', f'按时间列前 10 项，另有 {len(current) - 10} 项见明细。']
-    elif compare.get('intervals'):
-        lines.append('在可比较的报价中没有看到符合条件的变化。')
+    elif any(compare.get(key) for key in COMPARISONS):
+        lines.append('可比区间内未触发变化。各股缺少依据的项目见[分钟核对](分钟核对.md)。')
     else:
         lines.append('今天没有可连续比较的报价，无法判断盘中变化。')
     lines += ['', '今日可比区间（股票 × 时段）：' + '、'.join(

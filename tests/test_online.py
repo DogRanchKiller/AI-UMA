@@ -272,6 +272,30 @@ def test_pages_seal_round_trip_and_stable_ciphertext(site, remotes):
     assert _git_at(public, 'rev-parse', 'main') == head
 
 
+def test_page_index_tracks_only_changed_ciphertext(site, monkeypatch):
+    monkeypatch.setattr(paths, 'DAILY', site / 'daily')
+    monkeypatch.setattr(paths, 'NOTES', site / 'notes.json')
+    key = bytes(32)
+
+    def pack(pages):
+        data = daily.live_data(pages)
+        files = online.site_files(data, pages, key, base64.b64encode(bytes(16)).decode(), 1)
+        index = _open(json.loads(files['pages-index.json']), key)
+        assert index['v'] == data['pages_v']
+        assert set(index['tags']) == set(pages)
+        for name, tag in index['tags'].items():
+            part = json.loads(files[f'page-{name}.json'])
+            assert part['tag'] == tag and part['z'] == 'gzip'
+            assert _open(part, key) == {'pages': {name: pages[name]}}
+        return files
+
+    first = pack({'复盘': '第一版', '历史': '存档'})
+    new = pack({'复盘': '第二版', '历史': '存档'})
+    assert first['page-历史.json'] == new['page-历史.json']
+    assert first['page-复盘.json'] != new['page-复盘.json']
+    assert first['pages-index.json'] != new['pages-index.json']
+
+
 @needs_git
 def test_close_publishes_fresh_research_in_encrypted_pages(site, remotes, monkeypatch):
     from ashare import duel, factors, user_picks

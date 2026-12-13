@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import time
@@ -113,6 +114,10 @@ def saved_table(path, *, require_date=False, log=None):
     if not path.is_file():
         return None
     try:
+        if path.name == 'midday.csv' and path.with_suffix('.sha256').is_file():
+            stamp = path.with_suffix('.sha256').read_text(encoding='utf-8').strip()
+            if stamp != f'{path.parent.name} {hashlib.sha256(path.read_bytes()).hexdigest()}':
+                raise ValueError('午间日期或文件校验不符')
         frame = pd.read_csv(path, dtype={'code': str}, encoding='utf-8-sig')
         if 'code' not in frame or not frame.code.is_unique or not frame.code.fillna('').map(board.is_main).all():
             raise ValueError('代码无效或重复')
@@ -145,6 +150,24 @@ def flow_values(frame, source):
     if source not in FLOW_NAMES or 'net_main' not in frame:
         return pd.Series(float('nan'), index=frame.index)
     return pd.to_numeric(frame['net_main'], errors='coerce').replace([math.inf, -math.inf], float('nan'))
+
+
+def invalid_amounts(close: pd.DataFrame, mid: pd.DataFrame) -> dict[str, str]:
+    """按代码核对两次累计成交额。旧档整列缺失时跳过，单只缺值不能当零。"""
+    if 'amount' not in close or 'amount' not in mid:
+        return {}
+    end, first = close['amount'].align(mid['amount'], join='inner')
+    end = pd.to_numeric(end, errors='coerce').astype(float)
+    first = pd.to_numeric(first, errors='coerce').astype(float)
+    issues = {}
+    for code, total, morning in zip(end.index, end, first):
+        if not math.isfinite(total) or not math.isfinite(morning):
+            issues[code] = '成交额缺失或非有限值'
+        elif total < 0 or morning < 0:
+            issues[code] = '成交额为负'
+        elif total < morning:
+            issues[code] = '成交额倒退'
+    return issues
 
 
 def parse_sina_flow(rows: list[dict]) -> pd.DataFrame:

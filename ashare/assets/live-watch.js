@@ -3,7 +3,7 @@
 S.watch = (() => {
   let held = [], followed = [], unreadable = false, expanded = false;
   let day = '', lastSlot = -1, restarted = false;
-  const current = new Map(), events = new Map();
+  const current = new Map(), events = new Map(), coverage = new Map();
   const api = {codes: [], start, observe, render};
 
   function readSelection() {
@@ -25,6 +25,7 @@ S.watch = (() => {
       $('watch-receipt').textContent = '';
       const active = new Set([...allRows().map(r => r.code), ...api.codes]);
       for (const c of current.keys()) if (!active.has(c)) current.delete(c);
+      for (const c of coverage.keys()) if (!api.codes.includes(c)) coverage.delete(c);
     }
     render();
   }
@@ -65,6 +66,7 @@ S.watch = (() => {
   function reset(date) {
     day = date;
     current.clear();
+    coverage.clear();
     events.clear();
     lastSlot = -1;
     expanded = restarted = false;
@@ -77,12 +79,34 @@ S.watch = (() => {
     return S.data?.day === prior.toISOString().slice(0, 10) ? S.data.watchBase : null;
   }
 
+  // 只统计该股进入本页自选后的观察时段。跳过的交易分钟也算缺档，午休切开两段。
+  function recordCoverage(minute, slot) {
+    for (const code of api.codes) {
+      const item = coverage.get(code) || {minute: minute - 1, total: 0, valid: 0, gap: 0, longest: 0};
+      if (item.minute <= 690 && minute >= 780) {
+        const missed = 690 - item.minute;
+        item.total += missed;
+        item.longest = Math.max(item.longest, item.gap + missed);
+        item.gap = 0;
+        item.minute = 779;
+      }
+      const steps = minute - item.minute, good = current.get(code)?.slot === slot;
+      item.total += steps;
+      item.gap += steps - Number(good);
+      item.longest = Math.max(item.longest, item.gap);
+      if (good) { item.valid++; item.gap = 0; }
+      item.minute = minute;
+      coverage.set(code, item);
+    }
+  }
+
   function observe(q) {
     const at = q.error ? Date.now() : q.at, slot = Math.floor(at / MIN);
     if (day !== bj(at).day) reset(bj(at).day);
     const session = bookSession(at);
     if (!['上午', '下午'].includes(session) || slot === lastSlot) return render();
-    restarted = lastSlot >= 0 && lastSlot + 1 !== slot;
+    const afterLunch = lastSlot >= 0 && session === '下午' && bookSession(lastSlot * MIN) === '上午';
+    restarted = lastSlot >= 0 && lastSlot + 1 !== slot && !afterLunch;
     lastSlot = slot;
     const base = previousBase();
     if (!q.error && q.day === day && Math.floor(q.requestedAt / MIN) === slot) {
@@ -93,7 +117,7 @@ S.watch = (() => {
         if (prev && row.slot === slot - 1 && x.ts - prev.ts <= BOOK_GAP && at - row.at <= BOOK_GAP) {
           compareWatch(events, code, row, x, base?.[code], at, bj(at).min);
         } else {
-          if (prev) restarted = true;
+          if (prev && !afterLunch) restarted = true;
           row.recent.length = 0;
           row.broken = false;
         }
@@ -102,6 +126,7 @@ S.watch = (() => {
         current.set(code, Object.assign(row, {slot, at, last: x}));
       }
     }
+    recordCoverage(bj(at).min, slot);
     render();
   }
 
@@ -112,16 +137,19 @@ S.watch = (() => {
     if (day !== today()) reset(today());
     const q = S.quotes, listed = new Set(allRows().map(r => r.code)), active = new Set([...listed, ...api.codes]);
     const rows = [...events.values()].filter(e => active.has(e.code)).sort((a, b) => rank(a.code) - rank(b.code) || b.at - a.at);
-    const status = [], session = bookSession(Date.now());
-    const valid = [...active].map(c => current.get(c)).filter(r => r?.slot === lastSlot);
+    const now = Date.now(), status = [], session = bookSession(now);
+    const trading = ['上午', '下午'].includes(session);
+    const fresh = trading && !q.error && lastSlot >= 0 && bookSession(lastSlot * MIN) === session &&
+      Math.floor(now / MIN) <= lastSlot + 1;
+    const valid = fresh ? [...active].map(c => current.get(c)).filter(r => r?.slot === lastSlot && now - r.last.ts <= BOOK_GAP) : [];
     const pairs = valid.filter(r => r.recent.length > 1);
     const lowCount = pairs.filter(r => r.lowComparable).length;
     if (!active.size) status.push('暂无可跟踪的股票');
     else if (q.error) status.push('本次行情未取到');
     else if (['开盘集合竞价', '收盘集合竞价'].includes(session)) status.push(session);
-    else if (['上午', '下午'].includes(session)) {
-      if (lastSlot < 0) status.push('等待首档报价');
-      else if (Math.floor(Date.now() / MIN) > lastSlot + 1) status.push('行情有间断，等待新报价');
+    else if (trading) {
+      if (lastSlot < 0 || bookSession(lastSlot * MIN) !== session) status.push('等待本时段首档报价');
+      else if (!fresh) status.push('行情有间断，等待新报价');
       else if (!valid.length) status.push('本档无有效报价');
       else if (!pairs.length) status.push(restarted ? '报价有间断，已重新开始比较' : '首档报价已到，等待连续报价');
       else status.push(`${hm(lastSlot * MIN)} 连续报价 ${pairs.length}/${active.size} 只` +
@@ -130,7 +158,7 @@ S.watch = (() => {
     if (unreadable) status.push('浏览器名单读取不完整，暂不能交接');
     $('watch-state').textContent = status.join(' · ');
     $('watch-state').hidden = !status.length;
-    $('watch-note').textContent = (rows.length ? `本页今日 ${rows.length} 项 · ` : pairs.length ? '本页暂未观察到变化 · ' : '') +
+    $('watch-note').textContent = (rows.length ? `本页今日 ${rows.length} 项 · ` : '') +
       `四榜 ${listed.size} 只` + (api.codes.length ? ` · 持仓 ${held.length} 只 · 关注 ${followed.length} 只` : '');
     $('watch-events').innerHTML = (expanded ? rows : rows.slice(0, 5)).map(e =>
       `<li><time>${hm(e.at)}</time><span><b>${esc(e.name)}</b> <small>${label(e.code)} · ${e.code.slice(2)}</small></span>` +
@@ -142,9 +170,13 @@ S.watch = (() => {
     $('watch-count').textContent = api.codes.length ? `持仓和关注共 ${api.codes.length} 只` : '当前浏览器未读到持仓和关注';
     $('watch-stocks').innerHTML = api.codes.map(c => {
       const x = q.data?.get(c), name = x?.name || S.data?.watchBase?.[c]?.[2] || '';
-      const latest = current.get(c), live = latest && latest.slot === lastSlot && !q.error;
-      const quote = q.excluded?.has(c) ? '名称不适用' : x?.suspended ? '停牌' : live ? `${hm(latest.at)}　${p2(latest.last.price)}` : '暂无有效报价';
-      return `<div><span>${label(c)}　${esc(name)} ${c.slice(2)}</span><span>${quote}</span></div>`;
+      const latest = current.get(c), live = valid.includes(latest), item = coverage.get(c);
+      const quote = q.excluded?.has(c) ? '名称不适用' : x?.suspended ? '停牌' : live ? `${hms(latest.last.ts)}　${p2(latest.last.price)}` : trading ? '暂无有效报价' : session;
+      const state = !trading ? '本页记录' : !live || latest.recent.length < 2 || !latest.comparable ? '数据不足' :
+        latest.triggered ? '本档有变化' : '可比项未触发';
+      const delay = live ? ` · 延迟 ${Math.floor((latest.at - latest.last.ts) / 1000)} 秒` : '';
+      const info = item ? `<small>${state} · 有效 ${item.valid}/${item.total} 档 <span>最长缺 ${item.longest} 档${delay}</span></small>` : '';
+      return `<div><span>${label(c)}　${esc(name)} ${c.slice(2)}</span><span>${quote}</span>${info}</div>`;
     }).join('') || '<div class="watch-links"><a href="最新.html">复盘</a><a href="发现.html">发现</a></div>';
     $('watch-send').hidden = !api.codes.length;
     $('watch-send').disabled = unreadable;

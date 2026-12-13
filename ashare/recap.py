@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from . import board
-from .sources import SINA_SOURCE, flow_values
+from .sources import SINA_SOURCE, flow_values, invalid_amounts
 
 LIST_COLS = ['code', 'name', 'industry', 'boards', 'first_seal', 'breaks', 'seal_fund', 'pct', 'close',
              'amount', 'turnover', 'net_main', 'net_am', 'net_pm', 'since_zt', 'drawdown', 'vol_x', 'ma10_gap', 'trigger_price', 'trigger_cut']
@@ -56,7 +56,7 @@ def _attach(df: pd.DataFrame, snap, morning, info) -> pd.DataFrame:
         s = snap.set_index('code')
         df['net_main'] = df['code'].map(s['net_main'])
         for col in ('turnover', 'amount'):
-            if col not in df or df[col].isna().all():
+            if col in s and (col not in df or df[col].isna().all()):
                 df[col] = df['code'].map(s[col])
     if morning is not None:
         am = df['code'].map(morning)
@@ -123,7 +123,12 @@ def build(day: str, f: pd.DataFrame, pools: dict, snap=None, mid=None, info=None
     morning = None
     # 两套资金定义不能相减；旧版纯腾讯收盘仍可单列东财上午值。
     if mid is not None and len(mid) and sina == (midday_source == SINA_SOURCE):
-        morning = flow_values(mid.set_index('code'), midday_source)
+        mid = mid.set_index('code')
+        morning = flow_values(mid, midday_source)
+        if snap is not None:
+            # 留着无效行，避免主板合计将它误当成上午停牌。
+            invalid = invalid_amounts(snap.set_index('code'), mid)
+            morning = morning.mask(morning.index.isin(invalid))
     # 日线不带名称；同一代码优先认当天快照，查不到名称时不因此剔除。
     zt, zb, dt, yzt = (pools.get(k) for k in ('zt', 'zb', 'dt', 'yzt'))
     names = pd.Series(dtype=str)
@@ -191,7 +196,8 @@ def build(day: str, f: pd.DataFrame, pools: dict, snap=None, mid=None, info=None
     if snap is not None and len(snap):
         live = snap[~snap['code'].isin(excluded)]
         s['up'], s['down'] = int((live['pct'] > 0).sum()), int((live['pct'] < 0).sum())
-        s['amount'] = _yi(live['amount'].sum(min_count=max(1, len(live))))
+        amounts = pd.to_numeric(live['amount'], errors='coerce') if 'amount' in live else None
+        s['amount'] = _yi(amounts.sum(min_count=max(1, len(live)))) if amounts is not None else None
         if len(snap) < .95 * typical:
             s['amount'] = s['up'] = s['down'] = None
             s['partial_snapshot'] = True

@@ -143,7 +143,7 @@ def _plan(day, *, scheduled=None):
         if paths.HOME == paths.ROOT:
             from . import decision_sim
             extra.update(c for c in decision_sim.watch(day) if c not in names or board.tradable_name(names[c] or ''))
-    plan = dict(day=str(day), source=source, codes=sorted(codes | extra), extra=len(extra - codes),
+    plan = dict(day=str(day), source=source, codes=sorted(extra) + sorted(codes - extra), extra=len(extra - codes),
                 reconstructed=closing)
     if not closing:
         if not plan['codes'] or (not evidence and not _calendar_open(scheduled)):
@@ -333,7 +333,9 @@ def _compare(row, last, hm, previous_valid):
 
 
 def _replay(folder, codes, closes, changes):
-    summary = {code: dict(valid=0, last_minute=None, last_price=None) for code in codes}
+    summary = {code: dict(valid=0, last_minute=None, last_price=None, longest_gap=0,
+                          max_delay_seconds=None, stale=0) for code in codes}
+    gaps = Counter()
     last, counts, missing = {}, Counter(), []
     detail = io.StringIO(newline='')
     writer = csv.writer(detail, lineterminator='\n')
@@ -350,7 +352,17 @@ def _replay(folder, codes, closes, changes):
             changes.observe(code, hm, row)
             if hm == '15:00' and row['issues'] == ['停牌'] and not item['valid']:
                 item['suspended'] = True
-            if not row['issues']:
+            if hm == '13:00':
+                gaps[code] = 0
+            if row['issues']:
+                gaps[code] += 1
+                item['longest_gap'] = max(item['longest_gap'], gaps[code])
+                item['stale'] += '过期报价' in row['issues']
+            else:
+                gaps[code] = 0
+                # 有效报价与收到时刻已核实在同一分钟，延迟取秒差。
+                delay = datetime.fromisoformat(row['collected_at']).second - int(row['quote_at'][-2:])
+                item['max_delay_seconds'] = max(item['max_delay_seconds'] or 0, delay)
                 item['valid'] += 1
                 item.update(last_minute=hm, last_price=row['price'], last_volume=row['volume'], last_amount=row['amount'])
                 last[code] = row
@@ -361,6 +373,8 @@ def _replay(folder, codes, closes, changes):
                              '、'.join(row.get('stamps', [])), '、'.join(row['issues'])))
     _write_text('\ufeff' + detail.getvalue(), folder / 'detail.csv')
     for code, item in summary.items():
+        item.update(coverage=item['valid'] / len(SLOTS), comparable=changes.by_code[code],
+                    states=changes.states(code))
         market = closes.get(code, {})
         for key, sampled in (('close', 'last_price'), ('volume', 'last_volume'), ('amount', 'last_amount')):
             value = market.get(key)
@@ -403,6 +417,21 @@ def _report(result):
               '北京时间 09:30 至 11:30、13:00 至 15:00，含首尾。腾讯定时快照，非连续分钟 K 线。',
               '偏差为 15:00 有效报价减去当日本地不复权快照，较早的末笔不替代收盘。',
               '盘后快照可能包含 15:05 至 15:30 的固定价格交易，量额差异不一定是漏采。', '']
+    if stocks:
+        lines += ['## 逐股盯盘', '', '最长缺档按上午、下午分别计数，含无效报价。延迟取有效报价到本机收到的最大秒差。',
+                  '未触发只指有依据的区间。缺档、午休前后不连算，回封需先看到炸板。', '',
+                  '| 股票 | 有效档数 | 覆盖率 | 最长缺档 | 最大延迟 | 过期档数 | 已触发 | 未触发 | 数据不足 |',
+                  '|---|---:|---:|---:|---:|---:|---|---|---|']
+        browser = set(plan.get('browser', []))
+        for code in sorted(stocks, key=lambda c: c not in browser):
+            x = stocks[code]
+            label = ('自选 ' if code in browser else '') + code + ('（停牌）' if x.get('suspended') else '')
+            delay = '—' if x['max_delay_seconds'] is None else f"{x['max_delay_seconds']} 秒"
+            groups = ['、'.join(k for k, v in x['states'].items() if v == state) or '—'
+                      for state in ('已触发', '未触发', '数据不足')]
+            lines.append(f"| {label} | {x['valid']}/{len(SLOTS)} | {x['coverage']:.1%} | {x['longest_gap']} | "
+                         f"{delay} | {x['stale']} | " + ' | '.join(groups) + ' |')
+        lines.append('')
     different = [(code, x) for code, x in stocks.items() if x['close_diff'] or x['volume_diff'] or x['amount_diff']]
     if different:
         lines.extend(['| 代码 | 15:00 报价 | 收盘价 | 价差（元） | 量差（手） | 额差（元） |',
@@ -433,9 +462,12 @@ def check(day=None, *, now=None):
     stocks, issues, missing = _replay(folder, plan['codes'], closes, changes)
     expected = len(stocks) * len(SLOTS)
     valid = sum(x['valid'] for x in stocks.values())
+    comparable = Counter()
+    for item in stocks.values():
+        comparable.update(item['comparable'])
     result = dict(day=str(day), plan=plan, expected=expected, valid=valid, coverage=valid / expected if expected else None,
                   missing_slots=missing, issues=issues, market_issue=market_issue, stocks=stocks,
-                  events=changes.events, comparable=changes.counts,
+                  events=changes.events, comparable=comparable,
                   end_valid=sum(x['last_minute'] == '15:00' for x in stocks.values()))
     for key, prefix in (('close_diff', ''), ('volume_diff', 'volume_'), ('amount_diff', 'amount_')):
         diffs = [item[key] for item in stocks.values() if item[key] is not None]

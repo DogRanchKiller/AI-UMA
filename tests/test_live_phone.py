@@ -304,6 +304,16 @@ def test_book_two_snapshots_observe_same_price_volume_and_seal(tmp_path):
 
 
 @node
+def test_book_duplicate_cannot_be_current_or_previous_baseline(tmp_path):
+    out = _run(tmp_path, BOOK + '''
+      await load('10:30:06', batch1 + batch1);
+      const duplicate = bookContent('sh600001');
+      await load('10:31:06', batch2);
+      return [duplicate,bookContent('sh600001')];''')
+    assert '报价重复' in out[0] and '上次报价不连续' in out[1] and '区间成交' not in out[1]
+
+
+@node
 def test_book_rejects_stale_replayed_interrupted_and_reversed_quotes(tmp_path):
     out = _run(tmp_path, BOOK + '''
       const log = [], step = async (at, text) => {
@@ -387,6 +397,55 @@ def test_online_shows_when_this_version_went_up(tmp_path):
     assert x['made'] == '名单 12-04 周五 · 生成于 12-04 18:02 · 线上这一版 12-04 18:06 更新'
     assert '<li>线上：' + late + '</li>' in x['errs']
     assert x['today'] == '' and x['made2'].endswith('线上这一版 12-07 09:31 更新')
+
+
+@node
+def test_online_shares_inflight_pages_and_ignores_late_versions(tmp_path):
+    got = _run(tmp_path, '''
+      Object.assign(S, {ready: true, data: {pages_v: '1'}, key: {}, keyFor: 's/1'});
+      const seen = [];
+      let release;
+      unseal = async box => box.payload;
+      fetchBox = async (name, tag) => {
+        seen.push(name);
+        const box = {salt: 's', iter: 1, tag};
+        if (name === 'pages-index.json') return {...box, payload: {v: S.data.pages_v, tags: {'复盘': S.data.pages_v, '历史': 'h'}}};
+        if (tag === '1') await new Promise(resolve => { release = resolve; });
+        return {...box, payload: {pages: {[name.slice(5, -5)]: tag}}};
+      };
+      location.hash = '#v=复盘';
+      const old = Promise.all([route(), route()]);
+      await flush();
+      location.hash = '#v=历史'; await route();
+      const history = els['view-f'].srcdoc;
+      S.data = {pages_v: '2'}; S.pagesStale = true;
+      location.hash = '#v=复盘'; await route();
+      release(); await old;
+      await getPages('历史'); await getPages('复盘');
+      return [seen, history, els['view-f'].srcdoc, els['view-f'].hidden];''', online=True)
+    assert got == [['pages-index.json', 'page-复盘.json', 'page-历史.json', 'pages-index.json', 'page-复盘.json'],
+                   'h', '2', False]
+
+
+@node
+def test_online_rejects_wrong_revision_and_retries_without_whole_bundle(tmp_path):
+    got = _run(tmp_path, '''
+      Object.assign(S, {ready: true, data: {pages_v: 'new'}, key: {}, keyFor: 's/1'});
+      const seen = [];
+      let stale = true;
+      reloadData = async () => seen.push('refresh');
+      unseal = async box => box.payload;
+      fetchBox = async (name, tag) => {
+        seen.push(name);
+        const box = {salt: 's', iter: 1};
+        if (name === 'pages-index.json') return {...box, payload: {v: 'new', tags: {'历史': 'correct'}}};
+        return {...box, tag: stale ? 'old' : tag, payload: {pages: {'历史': stale ? '旧' : '新'}}};
+      };
+      location.hash = '#v=历史'; await route();
+      const failed = [els['view-f'].hidden, els['view-msg'].innerHTML.includes('再试一次')];
+      stale = false; await route();
+      return [seen, failed, els['view-f'].srcdoc];''', online=True)
+    assert got == [['pages-index.json', 'page-历史.json', 'refresh', 'page-历史.json'], [True, True], '新']
 
 
 @node

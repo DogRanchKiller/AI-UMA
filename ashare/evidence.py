@@ -87,6 +87,7 @@ def _day_flows(day, market, summary, current, codes, *, end_visible=True, decisi
     chain = _chain(day, summary, source, current[1])
     mid = sources.saved_table(folder / 'midday.csv')
     mid_source, am, am_amount, reason = '', {}, {}, ''
+    invalid = {}
     if mid is None:
         reason = '午间档待核' if (folder / 'midday.csv').exists() else '缺午间档'
     else:
@@ -97,9 +98,17 @@ def _day_flows(day, market, summary, current, codes, *, end_visible=True, decisi
         elif mid_source != source:
             reason = f'午间{mid_source}、收盘{source}异源，不相减'
         else:
-            am = sources.flow_values(mid.set_index('code'), kind).dropna().to_dict()
-            if decision and 'amount' in mid:
-                am_amount = mid.set_index('code').amount.to_dict()
+            # 回放的 market 是原名单，分拆要核对当日收盘快照的累计成交额。
+            close = market if decision else sources.saved_table(folder / 'market.csv', require_date=True)
+            if close is None:
+                reason = '收盘档待核'
+            else:
+                mid = mid.set_index('code')
+                invalid = sources.invalid_amounts(close if decision else close.set_index('code'), mid)
+                mid = mid.drop(index=list(invalid))
+                am = sources.flow_values(mid, kind).dropna().to_dict()
+                if decision and 'amount' in mid:
+                    am_amount = mid.amount.to_dict()
     ft_am, am_status = _ft(day, '1130', codes)
     ft, end_status = _ft(day, '1530', codes) if end_visible else ({}, '尚未到时')
     result = {}
@@ -113,7 +122,7 @@ def _day_flows(day, market, summary, current, codes, *, end_visible=True, decisi
             if code not in frame:
                 break
             continuity.append(frame[code])
-        issue = reason or ('缺收盘净额' if net is None else '缺午间净额' if morning is None else '')
+        issue = reason or invalid.get(code) or ('缺收盘净额' if net is None else '缺午间净额' if morning is None else '')
         text = issue or f'同源：上午{_direction(morning)}、下午{_direction(pm)}'
         if net == 0:
             text += '；收盘净额为零'

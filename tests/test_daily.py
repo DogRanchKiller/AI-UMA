@@ -365,6 +365,26 @@ def test_auction_prepends_section_to_latest(env, monkeypatch):
     assert web.AUCTION_SLOT in (env / '复盘' / f'{TODAY}.html').read_text(encoding='utf-8')   # 前一天的网页不动
 
 
+def test_auction_restore_uses_saved_quotes_without_recollecting(env, monkeypatch):
+    from ashare import automation
+    _use(monkeypatch, _snap())
+    published = []
+    monkeypatch.setattr(daily.online,'publish',lambda data,log,pages: published.append(pages['复盘']) or True)
+    daily.close(now=_at(TODAY,15,40))
+    nxt = TODAY + timedelta(days=3 if TODAY.weekday()==4 else 1)
+    snap = _snap(day=nxt,pct=(4.0,0.0,0.0))
+    saved = paths.day_dir(nxt)/'auction.csv'
+    daily._write_csv(snap[['code','name','pct','close','amount']],saved)
+    before = saved.read_bytes()
+    monkeypatch.setattr(daily,'take_snapshot',lambda *a,**kw:pytest.fail('开盘后不能重取竞价'))
+    published.clear()
+    automation._auction_check(str(nxt),False)
+    automation._auction_check(str(nxt),False)
+    assert saved.read_bytes()==before and len(published)==1
+    assert f'data-day="{nxt}"' in published[0] and '+4.00%' in published[0]
+    assert (saved.parent/'auction_picks.csv').is_file()
+
+
 def test_relay_goes_into_latest_only_and_survives_auction(env, monkeypatch):
     prev = date.fromisoformat(HIST[-1])
     paths.day_dir(prev).mkdir(parents=True, exist_ok=True)

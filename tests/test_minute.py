@@ -209,6 +209,7 @@ def test_replay_rejects_bad_ticks_and_never_bridges_gaps(archive, qq):
     check = minute.check()
     rows = details(archive)
     assert check['valid'] == 5 and check['coverage'] == pytest.approx(5 / 242)
+    assert check['stocks'][A]['stale'] == 2 and check['stocks'][A]['max_delay_seconds'] == 7
     assert rows[A, '09:31']['delta_amount'] == '5200.0' and rows[A, '09:31']['delta_volume'] == '5.0'
     assert rows[A, '09:32']['issues'] == '过期报价、重复报价'
     assert rows[A, '09:34']['issues'] == '累计量倒退' and rows[A, '09:35']['issues'] == '累计额倒退'
@@ -218,6 +219,27 @@ def test_replay_rejects_bad_ticks_and_never_bridges_gaps(archive, qq):
     for hm, why in zip(('09:39', '09:40', '09:41', '09:42', '09:43', '09:44', '09:45'),
                        ('未来报价', '回包重码', '过期报价', '价量额无效', '名称不适用', '时间无效', '截断或错码')):
         assert why in rows[A, hm]['issues']
+
+
+def test_individual_coverage_split_at_lunch_and_comparable_changes(archive, qq):
+    archive.parent.mkdir()
+    (archive.parent / 'watch.txt').write_text(B)
+    for hm in minute.SLOTS:
+        text = quote(A, hm, up=11)
+        if hm not in ('11:29', '11:30', '13:00', '13:01', '13:02'):
+            text += quote(B, hm, stamp='20261211' + hm.replace(':', '') + '01')
+        qq[0].append((200, text))
+        minute.capture(clock=lambda: at(hm))
+    check = minute.check()
+    assert qq[1][0] == [B, A] and check['missing_slots'] == []
+    a, b = check['stocks'][A], check['stocks'][B]
+    assert (a['coverage'], a['longest_gap'], a['max_delay_seconds']) == (1, 0, 7)
+    assert (b['coverage'], b['longest_gap'], b['max_delay_seconds']) == (237 / 242, 3, 14)
+    assert a['states']['炸板'] == '未触发' and b['states']['炸板'] == '数据不足'
+    assert a['states']['回封'] == a['states']['短时放量'] == '数据不足'
+    assert b['states']['尾盘急跌'] == '未触发'
+    report = (paths.REPORTS / '分钟核对.md').read_text(encoding='utf-8')
+    assert '237/242 | 97.9% | 3 | 14 秒' in report
 
 
 def test_suspension_with_current_stamp_breaks_interval(archive, qq):

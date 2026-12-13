@@ -265,7 +265,7 @@ async function run(k, manual = false) {
   try {
     const got = await LOADERS[k]();
     // 盘口只和紧邻的上一次成功回包比。失败、换日、上次没这只股，都不能往前找一条顶替。
-    if (k === 'quotes') s.previous = !s.error && s.data && got.day === s.day ? {at: s.at, data: s.data} : null;
+    if (k === 'quotes') s.previous = !s.error && s.data && got.day === s.day ? {at: s.at, data: s.data, duplicate: s.duplicate} : null;
     if (got.day !== s.day) s.hist = [];
     Object.assign(s, got, {fails: 0, error: '', at: Date.now()});
     // 切回前台补取过一次的，下一次至少隔一轮少 10 秒（不然紧接着又到整点，一轮里发两次）；之后回到整点的第 5 秒

@@ -140,6 +140,17 @@ def markdown(data):
         lines += [f"## D1 独立模拟 · {p['target'] or '日期待核'} · {status}", '',
                   f"{p['market']['label']}。{p['market']['note']}。新增后仓位上限 {p['market']['limit']}%。",
                   '、'.join(f'{k} {v} 只' for k,v in p['counts'].items()) + '。仅封存后在目标日开盘模拟一次。', '']
+        a = sim['portfolio']
+        if not sim['issue']:
+            lines.append(a['label'] + '。')
+        if 'remaining' in a:
+            lines += [f"含费预占 {p['risk']['reserved']/100:,.2f} 元，剩余现金 {a['remaining']/100:,.2f} 元，"
+                      f"预案仓位 {p['risk']['weight']:.2f}%。不预支卖款。",
+                      f"跌 10% 情景下，原持仓压力损失 {a['current']/100:,.2f} 元，含预案 {p['risk']['risk']/100:,.2f} 元，"
+                      f"限额 {a['limit']/100:,.2f} 元，{'超出限额' if a['headroom'] < 0 else '剩余额度'} {abs(a['headroom'])/100:,.2f} 元。"]
+        if a['reasons']:
+            lines.append('未新增的原因包括' + '、'.join(f'{reason}（{n} 只）' for reason, n in a['reasons']) + '。')
+        lines.append('')
         for r in p['rows']:
             if not r['qty'] and not r.get('held'):
                 continue

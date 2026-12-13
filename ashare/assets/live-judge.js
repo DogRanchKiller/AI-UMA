@@ -65,6 +65,8 @@ function bookSnapshot(code) {
   const q = S.quotes, x = q.data?.get(code), now = Date.now(), session = bookSession(now);
   if (!x) return {why: q.error ? '这次没取到名单行情' : q.at ? '这次没有这只股票的报价' : '还没取到这只股票的报价'};
   if (q.error) return {x, why: '这次取数失败，显示上次快照'};
+  if (q.duplicate?.has(code)) return {why: '本次报价重复，无法确认盘口'};
+  if (x.suspended) return {x, why: '停牌'};
   if (x.ts > now || x.ts > q.at) return {x, why: '报价晚于本机时间'};
   if (bj(x.ts).day !== bj(now).day) return {x, why: '不是今天的报价'};
   if (session !== '上午' && session !== '下午') return {x, why: session + '，只看快照'};
@@ -73,7 +75,8 @@ function bookSnapshot(code) {
   const p = q.previous, prev = p?.data.get(code);
   if (!prev) return {x, why: '等下一次连续报价再比较'};
   if (x.ts <= prev.ts) return {x, why: x.ts === prev.ts ? '报价时间未更新' : '报价时间回退'};
-  if (!traded(prev) || bookSession(prev.ts) !== session || prev.ts > p.at || p.at - prev.ts > BOOK_GAP ||
+  if (p.duplicate?.has(code) || prev.suspended || !traded(prev) || bookSession(prev.ts) !== session ||
+      Math.floor(x.ts / MIN) !== Math.floor(prev.ts / MIN) + 1 || prev.ts > p.at || p.at - prev.ts > BOOK_GAP ||
       q.at <= p.at || q.at - p.at > BOOK_GAP || x.ts - prev.ts > BOOK_GAP) return {x, why: '上次报价不连续'};
   if (x.vol < prev.vol || x.amount < prev.amount) return {x, why: '累计成交数据回退'};
   return {x, prev};

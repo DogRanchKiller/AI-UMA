@@ -117,6 +117,76 @@ def test_only_flow_missing_checks_sina_without_refetching_quotes(env, monkeypatc
     assert frame.net_main.dropna().tolist() == [2, 0]
 
 
+@pytest.mark.parametrize('rerun', [False, True])
+@pytest.mark.parametrize('window, typical, expected, reason', [
+    (daily.CLOSE_WINDOW, 21, '东财', '达到主板合计 95% 门槛'),
+    (daily.CLOSE_WINDOW, 22, sources.SINA_SOURCE, '东财未达主板合计'),
+    (daily.MIDDAY_WINDOW, 21, sources.SINA_SOURCE, '新浪有效覆盖更多'),
+])
+def test_main_board_flow_threshold_after_exclusions(env, monkeypatch, rerun, window, typical, expected, reason):
+    codes = [f'sh{600000+i}' for i in range(typical)]
+    market = pd.concat([_snap().iloc[:1]] * 21, ignore_index=True).assign(
+        code=codes[:21], name=['甲'] * 20 + ['*ST乙'], net_main=[0] + [-1] * 18 + [None, 5])
+    saved = None
+    if rerun:
+        saved = market.assign(net_main=[0] + [None] * 20)
+        market.loc[0, 'net_main'] = None
+    _use(monkeypatch, market)
+    monkeypatch.setattr(daily, 'load_info', lambda: pd.DataFrame({'code': codes}))
+    monkeypatch.setattr(sources, 'snapshot_qq', lambda _: pytest.fail('行情够数'))
+    monkeypatch.setattr(sources, 'sina_flow', lambda: _flow(market, [-2] * 21))
+    frame, src = daily.take_snapshot(TODAY, True, window, saved)
+    if rerun:
+        frame, src, _ = daily._best_snapshot(frame, src, saved, '东财', typical, closing=window == daily.CLOSE_WINDOW)
+    assert src == expected
+    if expected == '东财':
+        assert frame.net_main.iloc[:19].tolist() == [0] + [-1] * 18
+        assert pd.isna(frame.net_main.iloc[19])
+    else:
+        assert frame.net_main.eq(-2).all()
+    log = paths.LOG.read_text(encoding='utf-8')
+    assert f'东财有效 19/{typical-1} 只，新浪有效 20/{typical-1} 只' in log and reason in log
+
+
+@pytest.mark.parametrize('rerun', [False, True])
+@pytest.mark.parametrize('excluded', ['ST乙', '退市乙', 'N乙', 'C乙'])
+def test_ineligible_flow_cannot_win_a_tie(env, monkeypatch, rerun, excluded):
+    market = _snap(net=(0, None, float('-inf'))).assign(name=['甲', excluded, '丙'])
+    saved = market.assign(net_main=[None, None, None]) if rerun else None
+    _use(monkeypatch, market)
+    monkeypatch.setattr(sources, 'sina_flow', lambda: _flow(market, [float('inf'), 6, -2]))
+    frame, src = daily.take_snapshot(TODAY, saved=saved)
+    if rerun:
+        frame, src, _ = daily._best_snapshot(frame, src, saved, '东财', 3)
+    assert src == '东财' and frame.net_main.dropna().tolist() == [0]
+    assert '有效覆盖相同，优先东财' in paths.LOG.read_text(encoding='utf-8')
+
+
+def test_rerun_without_info_keeps_recent_market_size(env, monkeypatch):
+    codes = [f'sh{600000+i}' for i in range(21)]
+    market = pd.concat([_snap().iloc[:1]] * 20, ignore_index=True).assign(code=codes[:20], net_main=[-1] * 19 + [None])
+    saved = market.assign(net_main=0)
+    _use(monkeypatch, market)
+    monkeypatch.setattr(bars, 'load', lambda: pd.DataFrame({'code': codes, 'date': '2026-01-05'}))
+    monkeypatch.setattr(sources, 'sina_flow', lambda: _flow(market, [-2] * 20))
+    frame, src = daily.take_snapshot(TODAY, saved=saved)
+    result, src, _ = daily._best_snapshot(frame, src, saved, sources.SINA_SOURCE, daily.MIN_SNAPSHOT)
+    assert src == sources.SINA_SOURCE and result.net_main.eq(0).all()
+    assert '东财有效 19/21 只' in paths.LOG.read_text(encoding='utf-8')
+
+
+@pytest.mark.parametrize('missing', [True, False])
+def test_missing_or_nonfinite_flow_is_not_complete(env, monkeypatch, missing):
+    market = _snap(net=(0, float('inf'), float('-inf')))
+    _use(monkeypatch, market.drop(columns='net_main') if missing else market)
+    monkeypatch.setattr(sources, 'snapshot_qq', lambda _: pytest.fail('行情已齐'))
+    responses = iter([_flow(market, [None, -2, 0])])
+    monkeypatch.setattr(sources, 'sina_flow', lambda: next(responses))
+    frame, src = daily.take_snapshot(TODAY)
+    assert src == sources.SINA_SOURCE and pd.isna(frame.net_main.iloc[0])
+    assert frame.net_main.iloc[1:].tolist() == [-2, 0]
+
+
 @pytest.mark.parametrize('partial, label, brief, node', [
     (False, sources.EM_SINA_SOURCE, '东财＋新浪', '新浪资金'),
     (True, sources.MIXED_SINA_SOURCE, '东财及腾讯＋新浪', '腾讯行情＋新浪资金'),

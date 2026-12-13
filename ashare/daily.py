@@ -103,7 +103,7 @@ def _with_sina_flow(snap, flow):
     same = matched.sum()
     if len(prices) < .95 * len(snap) or same < .90 * len(prices):
         raise ValueError(f'无法确认同一时段：代码重叠 {len(prices)}/{len(snap)}，价格和成交额相符 {same}/{len(prices)}')
-    net = snap.code.map(prices.loc[matched].set_index('code').net_main).replace([float('inf'), -float('inf')], float('nan'))
+    net = snap.code.map(sources.flow_values(prices.loc[matched].set_index('code'), sources.SINA_SOURCE))
     if not net.notna().any():
         raise ValueError('重叠股票都没有资金净额')
     return snap.assign(net_main=net)
@@ -111,6 +111,29 @@ def _with_sina_flow(snap, flow):
 
 MIDDAY_WINDOW = ('113000', '130000')
 CLOSE_WINDOW = ('150000', '240000')
+
+
+def _choose_flow(names, em, sina, typical, *, closing, prior=None):
+    """两套净额各自按代码补齐后，只用可交易主板股比较，整批采用一个口径。"""
+    live = set(names.index[names.map(board.tradable_name)])
+    previous = live.intersection(prior) if prior is not None else set()
+    expected = len(live) + max(0, typical - len(names))
+    east, backup = len(live.intersection(em)), len(live.intersection(sina))
+    src = '东财'
+    if closing and east and east >= .95 * expected:
+        reason = '达到主板合计 95% 门槛'
+    elif east == backup:
+        reason = '有效覆盖相同，优先东财'
+    elif east > backup:
+        reason = '东财有效覆盖更多'
+    elif closing and previous and len(previous) >= .95 * (len(previous) + max(0, typical - len(prior))):
+        reason = '已存东财主板合计达标，新浪仅多出新增股票'
+    else:
+        src = sources.SINA_SOURCE
+        reason = ('东财未达主板合计 95% 门槛，' if closing else '') + '新浪有效覆盖更多，降级为个股净额'
+    log(f'资金择优：东财有效 {east}/{expected} 只，新浪有效 {backup}/{expected} 只，'
+        f'采用{sources.FLOW_NAMES[src]}（{reason}）')
+    return src
 
 
 def take_snapshot(today: date | None = None, with_flow: bool = True, qq_window=None, saved=None,
@@ -138,9 +161,11 @@ def take_snapshot(today: date | None = None, with_flow: bool = True, qq_window=N
     try:
         snap = latest_rows(sources.snapshot())
         if not snap.empty:
+            if 'net_main' in snap:
+                snap = snap.assign(net_main=sources.flow_values(snap, '东财'))
             choices.append((snap, '东财'))
         if not snap.attrs.get('partial') and len(snap) >= .95 * typical and _data_day(snap) == today:
-            if not with_flow or 'net_main' not in snap or snap.net_main.notna().all():
+            if not with_flow or (saved is None and 'net_main' in snap and snap.net_main.notna().all()):
                 return snap, '东财'
             check_qq = False
         else:
@@ -165,7 +190,7 @@ def take_snapshot(today: date | None = None, with_flow: bool = True, qq_window=N
     snap, src = max(choices, key=lambda pair: (_data_day(pair[0]), len(pair[0])))
     if len(choices) == 2 and _data_day(choices[0][0]) == _data_day(choices[1][0]):
         em, qq = choices[0][0], choices[1][0]
-        if em.net_main.notna().any() or not em.code.isin(qq.code).all() or len(em) >= len(qq):
+        if ('net_main' in em and em.net_main.notna().any()) or not em.code.isin(qq.code).all() or len(em) >= len(qq):
             snap, src = em, '东财'
             extra = qq[~qq['code'].isin(em['code'])]
             if len(extra):
@@ -178,27 +203,38 @@ def take_snapshot(today: date | None = None, with_flow: bool = True, qq_window=N
                 log(f'东财快照 {len(em)} 只，腾讯另补 {len(extra)} 只行情（没有资金和行业）')
     covered = len(snap)
     if saved is not None and _data_day(snap) == today:
+        # 资料表为空时，重跑也沿用近五日估计值，不能用最低快照数替代。
+        snap.attrs['flow_typical'] = typical
         covered += (~saved.code.isin(snap.code)).sum()
     if covered < typical / 2:
         if window != AUCTION_WINDOW:
             raise ValueError(f'{src}快照只有 {len(snap)} 只，平时约 {typical} 只')
         # 竞价只对照昨晚名单，每张名单写明今早列出几只；全市场少了不挡竞价表（盘后照旧要够数）
         log(f'竞价快照只有 {len(snap)} 只（{src}，平时约 {typical} 只），按昨晚名单的覆盖出表')
-    if with_flow and _data_day(snap) == today and (src == sources.QQ_SOURCE or snap.net_main.isna().any()):
+    if with_flow and _data_day(snap) == today and (src == sources.QQ_SOURCE or 'net_main' not in snap
+                                                  or snap.net_main.isna().any()):
+        if not {'close', 'amount'} <= set(snap):
+            return snap, src
+        if 'net_main' not in snap:
+            snap = snap.assign(net_main=float('nan'))
         try:
             checked = _with_sina_flow(snap, sources.sina_flow())
-            log(f'新浪个股净额时段已核实且有数：{checked.net_main.count()}/{len(checked)} 只')
-            if src == sources.QQ_SOURCE:
-                return checked, sources.SINA_SOURCE
-            checked.attrs.setdefault('qq_codes', ())
-            # 同一来源的两次断批可能互补。保留另一套候选值，落盘前再和同日存档一起择优。
-            other, other_src = checked, sources.SINA_SOURCE
-            if checked.net_main.count() > snap.net_main.count():
-                snap, src, other, other_src = checked, sources.SINA_SOURCE, snap, '东财'
-            if saved is not None:
-                snap.attrs['other_flow'] = (other_src, other.set_index('code').net_main.dropna().to_dict())
         except Exception as exc:
-            log(f'新浪资金未采用（{type(exc).__name__}：{exc}）')
+            log(f'新浪资金未采用，有效 0 只（{type(exc).__name__}：{exc}）')
+        else:
+            sina = checked.set_index('code').net_main.dropna().to_dict()
+            if saved is not None:
+                if src == sources.QQ_SOURCE:
+                    return checked, sources.SINA_SOURCE
+                # 同源断批可能互补，等合并同一时段的存档后再比较。
+                snap.attrs['other_flow'] = (sources.SINA_SOURCE, sina)
+            else:
+                quotes = snap.set_index('code')
+                em = quotes.net_main.dropna().index if src == '东财' else ()
+                if _choose_flow(quotes.name, em, sina, typical, closing=window == CLOSE_WINDOW) == sources.SINA_SOURCE:
+                    if src == '东财':
+                        checked.attrs.setdefault('qq_codes', ())
+                    return checked, sources.SINA_SOURCE
     return snap, src
 
 
@@ -1071,6 +1107,10 @@ def _write_snapshot(frame, csv_path, source_path, source):
     if _source_kind(previous) != _source_kind(source):
         _write_text(SOURCE_PENDING, source_path)
     _write_csv(frame, csv_path)
+    if csv_path.name == 'midday.csv':
+        # 午间 CSV 沿用原五列。把已核交易日与这份文件绑定，防止错放到另一天。
+        digest = hashlib.sha256(csv_path.read_bytes()).hexdigest()
+        _write_text(f'{csv_path.parent.name} {digest}', csv_path.with_suffix('.sha256'))
     _write_text(source, source_path)
 
 
@@ -1096,7 +1136,7 @@ def _saved_snapshot(directory, *, midday=False):
     return frame, _saved_source(directory, frame, midday=midday)
 
 
-def _best_snapshot(snap, src, saved, saved_label, typical):
+def _best_snapshot(snap, src, saved, saved_label, typical, *, closing=True):
     """同日同一时段：行情取并集，净额只在同一来源内补缺，覆盖相同时优先东财。"""
     # 在资金择优之前记住行情来源。缺净额不能证明这只股票是腾讯补的。
     qq_codes = set(snap.attrs.get('qq_codes', () if src == '东财' else snap.code))
@@ -1108,20 +1148,18 @@ def _best_snapshot(snap, src, saved, saved_label, typical):
             return saved, old, saved_label
         flows = {key: {} for key in sources.FLOW_NAMES}
         if src in flows:
-            flows[src] = snap.set_index('code').net_main.dropna().to_dict()
+            flows[src] = sources.flow_values(snap.set_index('code'), src).dropna().to_dict()
         if 'other_flow' in snap.attrs:
             other, values = snap.attrs['other_flow']
             flows[other] = values.copy()
         if old in flows:
-            flows[old].update(saved.set_index('code').net_main.dropna().to_dict())
+            saved_net = sources.flow_values(saved.set_index('code'), old)
+            flows[old].update(saved_net.dropna().to_dict())
         em, sina = flows['东财'], flows[sources.SINA_SOURCE]
         if em or sina:
-            src = '东财' if len(em) >= len(sina) else sources.SINA_SOURCE
-            # 新浪只多出新股票，不能算它把已存东财的资金缺口补得更好。
-            if old == '东财' and em and src == sources.SINA_SOURCE and len(saved) >= .95 * typical:
-                prior = set(saved.code)
-                if len(sina.keys() & prior) <= len(em.keys() & prior):
-                    src = '东财'
+            names = saved.set_index('code').name.combine_first(snap.set_index('code').name)
+            prior = set(saved.code) if old == '东财' and saved_net.notna().all() else None
+            src = _choose_flow(names, em, sina, snap.attrs.get('flow_typical', typical), closing=closing, prior=prior)
         elif not old and 'net_main' in saved and saved.net_main.notna().any():
             # 来源丢失时保留原始文件供核实，不能用纯行情抹掉净额或给它补写东财标签。
             return saved, old, saved_label
@@ -1388,7 +1426,7 @@ def midday(now: datetime | None = None, *, clock=datetime.now) -> date:
     if day != now.date():
         raise Skip('今天不是交易日')
     expected = len(load_info())
-    snap, src, label = _best_snapshot(snap, src, saved, saved_label, expected)
+    snap, src, label = _best_snapshot(snap, src, saved, saved_label, expected, closing=False)
     if src not in sources.FLOW_NAMES or not snap.net_main.notna().any():
         raise Skip('东财不可用，午间没有主力资金数据，跳过')
     if snap is not saved:
@@ -1415,6 +1453,13 @@ def auction(now: datetime | None = None, *, clock=datetime.now) -> date:
     if day != now.date():
         raise Skip('今天不是交易日')
     _write_csv(snap[['code', 'name', 'pct', 'close', 'amount']], paths.day_dir(day) / 'auction.csv')
+    _publish_auction(day, snap, src)
+    _request_refresh()
+    return day
+
+
+def _publish_auction(day, snap, src):
+    """只用当时取得的竞价报价恢复对照表，不用开盘后的行情补价。"""
     weekday = day - timedelta(days=1)
     while weekday.weekday() >= 5:
         weekday -= timedelta(days=1)
@@ -1482,9 +1527,7 @@ def auction(now: datetime | None = None, *, clock=datetime.now) -> date:
     auction_html = web.auction_section(str(day), rows, hints, tiers=tiers, cover=cover)
     page = relay.insert_html(template, extra_html).replace(web.AUCTION_SLOT, auction_html, 1)
     _latest('\n'.join([title, '', *section, rest.lstrip('\n')]), page)
-    _request_refresh()
     log(f'竞价 {day}：对照 {prev} 名单 {len(rows)} 只（{src}）')
-    return day
 
 
 def backfill(n: int = 15, force: bool = False) -> list[date]:

@@ -108,9 +108,9 @@ def _panel(frame, calendar, track, daily, *, breaks=None, coverage=None):
     return pd.DataFrame(data), verified
 
 
-def load(data=None):
+def load(data=None, *, through=None):
     data = paths.DATA if data is None else data
-    b, calendar, coverage, breaks = history.load(data)
+    b, calendar, coverage, breaks = history.load(data, through=through)
     file = data / 'track.csv'
     track = (pd.read_csv(file, encoding='utf-8-sig', dtype={'code': str, 'date': str}) if file.is_file()
              else pd.DataFrame(columns=['date', 'code', 'list']))

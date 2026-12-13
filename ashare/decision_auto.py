@@ -10,6 +10,7 @@ from . import exchange_calendar, paper
 
 CAPITAL = 2_000_000  # 以下账户金额和委托价格均为分
 CAP = 40_000
+PORTFOLIO_RISK_PCT = 4
 HOLD = {'短线接力': 3, '波段趋势': 20, '均值回归': 5, '成长观察': 60, '价值观察': 120}
 EVENTS = ('立案', '风险提示', '减持', '退市', '处罚', '亏损', '预亏', '违约', '冻结', '非标意见')
 
@@ -284,15 +285,17 @@ def _compare_entry(r, q, flow, peers, overhead):
     r.update(action='持有' if r.get('held') else '等待', reason=reason)
 
 
+def pressure(cost, price, qty):
+    proceeds = (price * 90 // 100) * qty
+    return max(0, cost - proceeds + fees(proceeds, True))
+
+
 def _allocate(rows, account, market):
     """只花已有现金，不提前使用拟卖款。按买价上限预占资金，亏损不与浮盈对冲。"""
     positions, cash = account['positions'], account['cash']
     value = sum(p['mark'] * p['qty'] for p in positions.values())
     equity = cash + value
     sectors = {p['sector'] for p in positions.values()}
-    def pressure(cost, price, qty):
-        proceeds = (price * 90 // 100) * qty
-        return max(0, cost - proceeds + fees(proceeds, True))
     used = {c: pressure(p['cost'], p['mark'], p['qty']) for c, p in positions.items()}
     total = sum(used.values())
     buys = [r for r in rows if r['action'] in ('建仓', '加仓')]
@@ -312,14 +315,18 @@ def _allocate(rows, account, market):
         spend = high * qty + fees(high * qty)
         # 第二手合并为同一笔委托，替换第一手的预算和压力损失。
         projected = value - pos.get('mark', 0)*old + high*(old + qty - r['qty'])
-        if spend > cash + r.get('budget', 0) or high * (old + qty) * 5 > equity:
-            return '现金或单股仓位限额不足一手'
+        if spend > cash + r.get('budget', 0):
+            return '剩余现金不足一手含费金额'
+        if high * (old + qty) * 5 > equity:
+            return '单股仓位超过净值 20%'
         if projected * 100 > equity * market['limit']:
             return '组合剩余仓位不足一手'
         risk = max(pressure(pos.get('cost', 0) + px*qty + fees(px*qty), px, old + qty) for px in range(low, high+1))
         after = total - used.get(c, 0) + risk
-        if risk > CAP or after * 100 > equity * 4:
-            return '单股或组合压力损失超限'
+        if risk > CAP:
+            return '单股压力损失超过 400 元'
+        if after * 100 > equity * PORTFOLIO_RISK_PCT:
+            return f'组合压力损失超过净值 {PORTFOLIO_RISK_PCT}%'
         cash += r.get('budget', 0) - spend
         value, total, used[c] = projected, after, risk
         sectors.add(r['sector'])

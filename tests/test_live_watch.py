@@ -104,3 +104,28 @@ def test_watch_breaks_on_gaps_unknown_ask_and_bad_quotes(tmp_path):
       return {states, html:$('watch-events').innerHTML};''')
     assert not result['html'] and '未取到' in result['states'][1] and '间断' in result['states'][2]
     assert '收盘集合竞价' in result['states'][-1]
+
+
+@node
+def test_watch_quality_per_stock_resets_comparison_at_lunch_and_after_gap(tmp_path):
+    frames = []
+    for hm in ('11:27', '11:28', '11:30', '13:00', '13:01', '13:02', '13:03'):
+        text = quote(B, hm, up=11)
+        if hm not in ('11:30', '13:00'):
+            text += quote(C, hm, up=11 if hm != '13:02' else '')
+        frames.append([hm, text])
+    result = _run(tmp_path, SETUP + 'const frames = ' + json.dumps(frames) + r''';
+      const states = [];
+      for (const f of frames) {
+        await feed(...f);
+        states.push([$('watch-stocks').innerHTML.replace(/<[^>]+>/g,''), $('watch-state').textContent]);
+      }
+      setClock('2026-12-11T13:05:00'); S.watch.render();
+      return {states, stale:$('watch-stocks').innerHTML};''')
+    states = result['states']
+    assert '可比项未触发 · 有效 2/2 档 最长缺 0 档 · 延迟 7 秒' in states[1][0]
+    assert '数据不足 · 有效 2/4 档 最长缺 2 档' in states[2][0]
+    assert '间断' not in states[3][1] and states[3][0].count('数据不足') == 2
+    assert '数据不足 · 有效 3/6 档 最长缺 2 档' in states[4][0]
+    assert '数据不足 · 有效 4/7 档' in states[5][0] and '可比项未触发 · 有效 6/7 档' in states[5][0]
+    assert '未触发' not in result['stale'] and '延迟' not in result['stale']

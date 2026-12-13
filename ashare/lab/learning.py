@@ -24,7 +24,7 @@ def _fit(moment):
     return mean[:-1], inv, weights
 
 
-def _walk_forward(panel, days, day, models):
+def _walk_forward(panel, days, day, models, *, rankings=None):
     paired, ranking = [], []
     metrics = {"train_days": 0, "train_rows": 0, "candidates": 0}
     # 样本按日期、代码升序生成。只切当天的行，避免复制多年面板。
@@ -72,6 +72,9 @@ def _walk_forward(panel, days, day, models):
         mean, inv, weights = _fit(sum(moments[j] for j in train))
         scores = ((x - mean) * inv) @ weights
         order = np.argsort(-scores, kind="stable")
+        if rankings is not None:
+            codes = batch['code'].to_numpy()[complete]
+            rankings[date] = [(str(codes[k]), round(float(scores[k]), 6)) for k in order[:10]]
         if date == day:
             metrics["weights"] = dict(zip(_FEATURES, weights.tolist()))
             codes = batch["code"].to_numpy()[complete]

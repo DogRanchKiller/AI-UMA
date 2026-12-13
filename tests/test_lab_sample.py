@@ -87,6 +87,10 @@ def test_history_per_stock_split_and_cutoff(tmp_path):
     assert first.y3 == pytest.approx(-.3) and first.end3 == dates[64]
     assert p.loc[p.date == dates[69], 'y1'].isna().all()
     assert p.loc[(p.date == dates[63]) & (p.code == 'sh600001'), 'vx'].isna().all()
+    cut = sample.load(tmp_path, through=dates[64])
+    assert cut['day'] == cut['bars'].date.max() == dates[64]
+    assert cut['panel'].y5.isna().all()
+    pd.testing.assert_frame_equal(cut['panel'].loc[:, :'listed'], p.loc[p.date <= dates[64], :'listed'])
 
 
 def test_history_identity_and_bad_seam_do_not_rewrite_past(tmp_path):

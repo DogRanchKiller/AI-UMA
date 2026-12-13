@@ -130,7 +130,7 @@ VIEW = """<div id="view" class="view" hidden><iframe id="view-f" title="栏目�
 
 def page(data: dict | None = None, online: bool = False) -> str:
     """data：名单、复盘摘要、点评（见 daily.live_data）。online：线上版，不带 data，打开后输密码解密 data.json；
-    其余栏目点开时取 pages.json，同一把密钥解开后放进 iframe。"""
+    其余栏目点开时按加密索引取对应密文，同一把密钥解开后放进 iframe。"""
     notes = ''.join(f'<li>{escape(n)}</li>' for n in NOTES + (ONLINE_NOTES if online else []))
     meta = '<span id="made"></span>'
     links = ('<section id="links"><h2>数据链路<small>这一页从哪里取数，哪一环断了标红</small></h2>'

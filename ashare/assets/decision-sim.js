@@ -88,6 +88,19 @@
       ${other.length?`<details><summary>其他通过初筛的股票 · ${other.length} 只</summary>${other.map(r=>detail(r,false,true)).join('')}</details>`:''}
       ${criteria()}</div>`;
   }
+  function portfolio() {
+    const a = s.portfolio;
+    if (s.issue) return '';
+    const reasons = a.reasons.map(([reason,n])=>`${esc(reason)}（${n} 只）`).join('、');
+    return `<p>${esc(a.label)}</p>
+      ${a.remaining==null?'':`<dl class="trial-risk"><div><dt>含费预占（元）</dt><dd>${money(risk.reserved)}</dd></div>
+        <div><dt>剩余现金（元）</dt><dd>${money(a.remaining)}</dd></div><div><dt>预案仓位</dt><dd>${pct(risk.weight)}</dd></div></dl>
+        <p>跌 10% 时，压力损失 ${money(risk.risk)}&nbsp;元，限额 ${money(a.limit)}&nbsp;元。</p>`}
+      <details id="sim-risk"><summary>现金与风险 · 未新增的原因</summary>
+        ${a.remaining==null?'<p>持仓估值待核，暂不计算组合风险。</p>':`<p>模拟现金 ${money(s.account.cash)} 元。买入按上沿含费预占，卖出成交前保留原仓风险，不计卖款。</p>
+          <p>原持仓压力损失 ${money(a.current)}&nbsp;元。计入预案后，${a.headroom<0?'超出限额':'剩余额度'} ${money(Math.abs(a.headroom))}&nbsp;元。压力损失按含费成本估算，实际损失可能更高。</p>`}
+        ${reasons?`<p>${reasons}。</p>`:''}</details>`;
+  }
   d.simSummary = () => {
     const main = rows.filter(r=>r.qty || r.held), rest = rows.filter(r=>!r.qty && !r.held);
     const orders = main.filter(r=>r.qty).length;
@@ -96,7 +109,7 @@
       ${p.single?`<p>只选一只：<b>${esc(planByCode.get(p.single).name)}</b></p>`:''}
       <h3>${date} 开盘 <small>${orders?orders+' 笔预案 · 仅限这次开盘':s.issue?'暂停执行':'没有新指令'}</small></h3>
       ${main.map(r=>detail(r)).join('')}
-      ${risk.reserved || main.length && risk.risk!=null?`<p class="note">${risk.reserved?'预占 '+money(risk.reserved)+' 元 · ':''}组合压力损失 ${money(risk.risk)} 元</p>`:''}
+      ${portfolio()}
       <details id="sim-screen"><summary>筛选依据 · 等待 ${p.counts['等待']||0} 只 · 待核 ${p.counts['待核']||0} 只</summary>
         <p>${esc(market.note)}。${market.sector?'当日行业涨幅中位数前三：'+esc(market.sector)+'。':''}</p>
         <p>扫描 ${Object.keys(p.scan).length+rows.filter(r=>r.close).length} 只，逐项复核 ${rows.length} 只。另有 ${p.outside} 只触发量价条件，未入围补数。${esc(p.funds.join('；'))}。指数仅观察。</p>

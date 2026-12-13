@@ -72,13 +72,13 @@ def _flows(x, day, summary, previous):
     x['net_main'] = net.where(np.isclose(net, x.net_main, rtol=1e-9, atol=.01))
     x['flow_source'] = sources.FLOW_NAMES.get(kind, '')
     am = pd.Series(np.nan, index=x.index)
-    if values and (folder / 'midday.csv').is_file() and sources.source_kind(
-            sources.saved_source(folder, None, midday=True)) == kind:
-        mid = pd.read_csv(folder / 'midday.csv')
-        valid = ~mid.code.duplicated(keep=False)
-        if 'trade_date' in mid:
-            valid &= mid.trade_date.eq(day)
-        am = x.code.map(sources.flow_values(mid[valid].set_index('code'), kind))
+    mid = sources.saved_table(folder / 'midday.csv')
+    if values and mid is not None and sources.source_kind(sources.saved_source(folder, mid, midday=True)) == kind:
+        close = sources.saved_table(folder / 'market.csv', require_date=True)
+        if close is not None:
+            mid = mid.set_index('code')
+            invalid = sources.invalid_amounts(close.set_index('code'), mid)
+            am = x.code.map(sources.flow_values(mid, kind)).mask(x.code.isin(invalid))
     pm = x.net_main - am
     ok = np.isclose(am, x.net_am, rtol=1e-9, atol=.01) & np.isclose(pm, x.net_pm, rtol=1e-9, atol=.01)
     x['net_am'], x['net_pm'] = am.where(ok), pm.where(ok)

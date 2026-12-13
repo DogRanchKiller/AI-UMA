@@ -57,6 +57,9 @@ gap:3px 14px;border-top:1px solid var(--line);padding:10px 0;font-size:14px;over
 #watch-list{flex:1 1 12em;min-width:0}
 #watch-count{color:var(--accent);cursor:pointer;width:fit-content;padding:6px 0;font-size:13px}
 #watch-stocks>div{display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 12px;padding:6px 0;font-size:13px;max-width:34em}
+#watch-stocks small{flex-basis:100%;color:var(--text2);font-size:13px}
+#watch-stocks small span{display:inline-block}
+#watch-stocks small span::before{content:'· '}
 #watch-stocks .watch-links{justify-content:flex-start;gap:24px}
 #watch-stocks a{padding:5px 0;min-width:32px}
 #watch-state[hidden]+#watch-events:empty~.watch-tools{border-top:0}
@@ -67,6 +70,8 @@ gap:3px 14px;border-top:1px solid var(--line);padding:10px 0;font-size:14px;over
 @media (max-width:640px){
 #watch{margin-top:22px}.watch-panel{padding:0 14px}
 #watch-count,#watch .btn{min-height:44px;padding-block:11px}
+#watch-stocks small span{display:block}
+#watch-stocks small span::before{content:none}
 #watch-events li{grid-template-columns:3em minmax(0,1fr) auto auto;column-gap:7px}
 #watch-events small{display:block;font-size:12px}.watch-basis{grid-column:1/-1}
 #watch-stocks a{padding:12px 0}}

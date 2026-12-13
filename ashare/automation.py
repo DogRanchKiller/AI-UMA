@@ -1,13 +1,14 @@
 """本机定时补漏、日终核对和离线周检。"""
 import argparse
-import filecmp
 import json
 import re
 import subprocess
 import sys
 from datetime import date, datetime
 
-from . import board, daily, exchange_calendar, paper, paths, run_status, sources, web_doc
+from . import board, daily, deadlines, exchange_calendar, flow_audit, local_backup, online, paper, paths, run_status, sources, web_doc
+
+MINUTE_START = '2026-12-14'  # 本机 12-13 注册，首个应采交易日；不能按首份成功文件推断。
 
 
 def _read(path):
@@ -51,7 +52,7 @@ def _text(day, slot):
     text = '收盘' + '，'.join(parts) + '。'
     if s.get('zb_rate') is not None:
         text += f"炸板率 {s['zb_rate']:.1%}。"
-    if s.get('net_main') is not None and s.get('flow_source') == '东财':
+    if s.get('net_main') is not None and flow_audit.inspect(day, len(daily.load_info())).board_total:
         text += f"主板主力合计 {s['net_main']:+.1f} 亿元。"
     else:
         text += '主板主力合计未核实。'
@@ -60,6 +61,64 @@ def _text(day, slot):
 
 def _call(*args):
     subprocess.run([sys.executable, '-X', 'utf8', '-m', *args], cwd=paths.ROOT, check=True)
+
+
+def _running(name):
+    # runs.jsonl 在推送前就会写入，原任务是否结束以 Windows 为准。
+    cmd = (f"$task = Get-ScheduledTask -TaskPath '\\' -TaskName 'AI股市分析-{name}' -ErrorAction Stop\n"
+           "if ($task.State -in 'Running','Queued') { 'busy' } else { 'idle' }")
+    result = subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',cmd],
+                            check=True, capture_output=True, timeout=15)
+    return result.stdout.strip() != b'idle'
+
+
+def _auction_check(day, collect):
+    folder = paths.day_dir(day)
+    snap = sources.saved_table(folder/'auction.csv')
+    if not _auction_valid(snap):
+        if not collect:
+            raise ValueError('竞价快照缺失，已过采集时间')
+        _call('ashare','auction')
+        snap = sources.saved_table(folder/'auction.csv')
+        if not _auction_valid(snap):
+            raise ValueError('竞价补采后仍无有效快照')
+    page = paths.REPORTS/'最新.html'
+    section = f'<section id="auction" class="auction" data-day="{day}">'
+    if (not (folder/'auction_picks.csv').is_file() or not page.is_file()
+            or section not in page.read_text(encoding='utf8')):
+        daily._publish_auction(date.fromisoformat(day), snap, '当日竞价存档')
+        if not daily.refresh_live():
+            raise ValueError('已从竞价存档恢复本机对照，手机页面待更新')
+        return
+    record = _read(paths.DATA/'status.json').get('online',{})
+    if record.get('at','') >= day+' 09:25' and record.get('result') == 'error':
+        online.retry_pending(daily.log)
+        if _read(paths.DATA/'status.json').get('online',{}).get('result') != 'ok':
+            raise ValueError('本机竞价已出，手机页面补推未成功')
+
+
+def _window(day, clock):
+    if '09:28' <= clock < '09:35':
+        if not _running('竞价'):
+            _auction_check(day, clock < '09:30')
+    elif '11:43' <= clock < '11:50' or '12:15' <= clock < '12:25':
+        folder = paths.day_dir(day)
+        typical = len(daily.load_info())
+        if not flow_audit.batch(folder, True, typical).ok and not _running('午间'):
+            _call('ashare','midday')
+            noon = flow_audit.batch(folder, True, typical)
+            if not noon.ok:
+                raise ValueError(f'午间补采后仍待核，{noon.detail}，13:00 截止')
+    elif '15:55' <= clock < '16:05' or '18:05' <= clock < '18:15':
+        if not _ready(day) and not _running('盘后'):
+            _call('ashare','close')
+            if not _ready(day):
+                raise ValueError('盘后补跑后仍缺当日发布或行情，模拟账户无法封包')
+    elif '18:25' <= clock < '19:00':
+        accounts = ('A1',) if clock < '18:35' else ('A1','A2')
+        issues = deadlines.paper_issues(day,accounts)
+        if issues:
+            raise ValueError('19:00 交单截止，' + '、'.join(issues))
 
 
 def _note(day, slot):
@@ -136,33 +195,31 @@ def _weekly_checks(day, check):
     check('仓位退出周检',stamp >= str(cutoff),f'生成于 {stamp}' if stamp else '')
 
 
+def _auction_valid(frame):
+    return frame is not None and not frame.empty and {'name','pct','close','amount'} <= set(frame)
+
+
 def inspect_day(day):
     root, reports = paths.DATA, paths.REPORTS
     folder = paths.day_dir(day)
     decision = root/'decision'
-    next_day = exchange_calendar.next_session(date.fromisoformat(day))
+    when = date.fromisoformat(day)
+    next_day = exchange_calendar.next_session(when) if exchange_calendar.is_session(when) is True else None
     plan = _read(decision/'D1'/'plans'/f'{next_day}.json')
     research = _read(decision/'research'/f'{day}.json')
     lab = _read(root/'research'/'model-lab'/'latest.json')
     feed = _read(decision/f'{day}.json')
     notes = _read(paths.NOTES)
     slots = [it.get('slot') for it in notes.get('items',[]) if notes.get('day') == day and isinstance(it,dict) and it.get('text')]
-    minute = _read(root/'minute'/day/'check.json')
     checks = {}
     def check(label, good, detail=''):
         checks[label] = dict(ok=bool(good), detail=detail)
 
-    for name, file in [('竞价','auction.csv'),('午间','midday.csv'),('资金与行情','market.csv')]:
-        frame = sources.saved_table(folder/file, require_date=file=='market.csv')
-        ok = frame is not None and not frame.empty and {'name','pct','amount'} <= set(frame)
-        detail = ''
-        if ok and file != 'auction.csv':
-            source = sources.source_kind(sources.saved_source(folder,frame,midday=file=='midday.csv'))
-            count = sources.flow_values(frame,source).count()
-            detail = f'{source or "来源待核"}，资金 {count}/{len(frame)}'
-            if file == 'market.csv':
-                ok = count > 0
-        check(name,ok,detail)
+    check('竞价',_auction_valid(sources.saved_table(folder/'auction.csv')))
+    funds = flow_audit.inspect(day, len(daily.load_info()))
+    check('午间',funds.noon.ok,funds.noon.detail)
+    check('资金与行情',funds.close.ok,funds.close.detail)
+    check('午后分拆',funds.split_ok,funds.split_detail)
     try:
         daily._check_picks(daily._read_csv(folder/'picks.csv'),day,(reports/'最新.html').read_text(encoding='utf8'))
         check('四榜',True)
@@ -173,8 +230,18 @@ def inspect_day(day):
     check('收盘发布',_ready(day))
     for slot in daily.NOTE_SLOTS.values():
         check(slot+'点评', slot in slots)
-    check('分钟采样与核对',minute.get('day') == day and minute.get('valid',0)>0 and not minute.get('market_issue')
-          and not minute.get('missing_slots'),f"{minute.get('valid',0)}/{minute.get('expected','—')} 个报价点")
+    if day >= MINUTE_START:
+        minute = _read(root/'minute'/day/'check.json')
+        detail = f"{minute.get('valid',0)}/{minute.get('expected','—')} 个报价点" if minute else '缺当日核对结果'
+        stocks = list(minute.get('stocks', {}).values())
+        if stocks:
+            gaps = [s.get('longest_gap', 0) for s in stocks]
+            delays = [s['max_delay_seconds'] for s in stocks if s.get('max_delay_seconds') is not None]
+            detail += f"，{sum(g > 0 for g in gaps)} 只有缺档，最长缺 {max(gaps)} 档"
+            if delays:
+                detail += f"，有效报价最大延迟 {max(delays)} 秒"
+        check('分钟采样与核对',minute.get('day') == day and minute.get('valid',0)>0 and not minute.get('market_issue')
+              and minute.get('valid') == minute.get('expected') and not minute.get('missing_slots'),detail)
     for name in ('最新','明日','发现','历史','盘中','因子研究','模拟','决策'):
         check(name+'页',_page_ok(name,day,lab.get('version','')))
     keys = ('reports','quotes','news','funds')
@@ -188,6 +255,7 @@ def inspect_day(day):
     check('决策补数',valid,detail)
     check('八类自动研究',research.get('day') == day and len(research.get('groups',{})) == 8 and research.get('source') == feed.get('updated'),
           f"覆盖 {research.get('count','—')} 只，已查公告 {research.get('checked','—')} 只。{research.get('issue','')}")
+    check('交易日历',next_day, f'下个交易日 {next_day}' if next_day else '无法确认当前或下个交易日，暂停封存预案')
     check('D1预案',next_day and plan.get('day') == day and plan.get('target') == str(next_day) and plan.get('sealed'),str(next_day or '交易日历待核'))
     if any(p.stem <= day for p in (decision/'D1'/'plans').glob('????-??-??.json')):
         check('D1结算',_read(decision/'D1'/'book'/f'{day}.json').get('day') == day)
@@ -198,8 +266,8 @@ def inspect_day(day):
         if day < start:
             continue
         ledger = _read(root/directory/'ledger.json')
-        order = _read(root/directory/'orders'/f'{day}.json').get('order',{})
-        check(name+'模拟单',order.get('signal_day') == day,'19:00 截止')
+        problem = deadlines.order_status(day,name)
+        check(name+'模拟单',not problem,(problem+'，' if problem else '')+'19:00 截止')
         if day > start:
             check(name+'结算',ledger.get('last_settled') == day and not ledger.get('blocked'),ledger.get('last_settled') or '无结算')
     for name, key in [('线上更新','online'),('每日备份','backup')]:
@@ -207,7 +275,7 @@ def inspect_day(day):
         ok = record.get('result') == 'ok' and record.get('at','') >= day+' 15:00'
         if ok and key == 'backup':
             dest = root/'backup'/'daily'/day
-            ok = all((folder/file).is_file() and (dest/file).is_file() and filecmp.cmp(folder/file,dest/file,shallow=False)
+            ok = all((folder/file).is_file() and (dest/file).is_file() and paper._digest(folder/file) == paper._digest(dest/file)
                      for file in ('market.csv','picks.csv','summary.json'))
         detail = record.get('at','')
         if not ok and key == 'backup':
@@ -251,7 +319,7 @@ def _audit(day, repair):
         if missing('决策补数'):
             attempt('补数与决策',_call,'ashare.decision_feed')
             checks = inspect_day(day)
-        elif missing('D1预案','D1结算','八类自动研究'):
+        elif missing('D1结算','八类自动研究') or (missing('D1预案') and not missing('交易日历')):
             attempt('决策结算',_call,'ashare.decision_feed','settle')
         lab = paths.DATA/'research'/'model-lab'
         latest = lab/'latest.json'
@@ -269,9 +337,21 @@ def _audit(day, repair):
             from . import backup
             attempt('每日备份',backup.sync,daily.log,date.fromisoformat(day))
         checks = inspect_day(day)
+    if '每日备份' in checks:
+        try:
+            if repair:
+                local_backup.save(day)
+            checks['本机备份'] = dict(ok=True, detail=local_backup.check(day))
+        except (OSError, ValueError) as exc:
+            checks['本机备份'] = dict(ok=False, detail=str(exc) if isinstance(exc, ValueError) else '读写失败，请检查冷备份目录')
     issues = [k for k,v in checks.items() if not v['ok']]
     lines = [f'# 自动运行核对 · {day}', '', f'核对时间 {datetime.now():%Y-%m-%d %H:%M}。待核 {len(issues)} 项。',
-             '、'.join(issues), '', '、'.join(actions), '', '|模块|结果|明细|','|---|---|---|']
+             '、'.join(issues), '', '、'.join(actions)]
+    warning = exchange_calendar.coverage_warning(date.fromisoformat(day))
+    if warning:
+        lines += ['', '**交易日历**　' + warning]
+    lines += flow_audit.report(day, len(daily.load_info()))
+    lines += ['### 逐项核对', '', '|模块|结果|明细|','|---|---|---|']
     lines += [f"|{k}|{'已核' if v['ok'] else '待核'}|{v['detail'] or '—'}|" for k,v in checks.items()]
     lines += ['', '竞价、午间及分钟错过采集时间后不能恢复。模拟单截止后不补交。', '',
               '体检、规则、仓位退出和方法验证按周更新。个人账本使用浏览器已录入的真实流水。']
@@ -311,9 +391,13 @@ def run(job, now):
     session = exchange_calendar.is_session(now.date())
     if session is False:
         return
-    if session is None and not _ready(day) and not (paths.day_dir(day)/'midday.csv').is_file():
-        raise ValueError('交易日历待更新，无法确认今日开市')
-    if job == 'morning' and '08:00' <= clock < '09:15':
+    if session is None and not _ready(day) and not flow_audit.batch(paths.day_dir(day), True, len(daily.load_info())).ok:
+        raise ValueError(exchange_calendar.coverage_warning(now.date()))
+    if job == 'window':
+        if session is not True:
+            raise ValueError('交易日历待更新，无法确认补采窗口')
+        _window(day,clock)
+    elif job == 'morning' and '08:00' <= clock < '09:15':
         _call('ashare','reveal')
     elif job == 'noon' and '11:35' <= clock < '13:00':
         _note(day,'noon')
@@ -330,7 +414,7 @@ def run(job, now):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('job',choices=['morning','noon','close','audit','report','weekly'])
+    parser.add_argument('job',choices=['morning','noon','close','audit','report','weekly','window'])
     job = parser.parse_args().job
     if paths.HOME != paths.ROOT:
         raise RuntimeError('仅在本机目录运行')

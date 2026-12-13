@@ -82,6 +82,25 @@ def test_intraday_source_and_three_day_chain(store):
     assert pd.isna(x.net_main.iloc[0]) and pd.isna(x.min3.iloc[0])
 
 
+def test_factor_split_rechecks_amount_and_midday_receipt(store):
+    day = DAYS[0]
+    folder = paths.day_dir(day)
+    folder.mkdir(parents=True)
+    (folder / 'source.txt').write_text('东财', encoding='utf-8')
+    (folder / 'midday_source.txt').write_text('东财', encoding='utf-8')
+    pd.DataFrame(dict(code=[A, B], net_main=5, trade_date=day, amount=50)).to_csv(folder / 'market.csv', index=False)
+    pd.DataFrame(dict(code=[B, A], net_main=7, amount=[50, 51])).to_csv(folder / 'midday.csv', index=False)
+    picks = pd.DataFrame([sample(code=c, net_am=7, net_pm=-2) for c in (A, B)])
+    x = picks.copy()
+    factor_data._flows(x, day, dict(day=day), [])
+    assert x.net_main.tolist() == [5, 5]
+    assert x.loc[0, ['net_am', 'net_pm']].isna().all()
+    assert x.loc[1, ['net_am', 'net_pm']].tolist() == [7, -2]
+    (folder / 'midday.sha256').write_text('invalid', encoding='utf-8')
+    factor_data._flows(picks, day, dict(day=day), [])
+    assert picks.net_main.tolist() == [5, 5] and picks[['net_am', 'net_pm']].isna().all().all()
+
+
 def test_forward_is_timed_first_write_without_outcomes_or_next_auction(tmp_path):
     reg = dict(through=DAYS[0], version='v1')
     day = DAYS[1]

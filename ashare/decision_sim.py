@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from statistics import mean
 
@@ -251,6 +251,30 @@ def _ledger(day, update):
     return state, history, issue
 
 
+def _portfolio(plan, state, issue):
+    """按最终采用的预案解释资金去向，不用新版重筛结果补写原封存。"""
+    account, equity = state['account'], state['equity']
+    positions, risk = account['positions'], plan['risk']
+    buys = sum(bool(r['qty'] and r.get('budget')) for r in plan['rows'])
+    reasons = Counter(r['reason'] for r in plan['rows'] if r['action'] in ('等待', '待核', '持有'))
+    if issue:
+        return dict(label=issue, reasons=[])
+    if equity is None or risk.get('risk') is None:
+        return dict(label='持仓估值待核，暂停新增', reasons=reasons.most_common())
+    if buys:
+        label = ('已有持仓' if positions else '当前空仓') + f'，拟新增 {buys} 只'
+    elif positions:
+        label = '仍有持仓，本次不新增'
+    elif plan['counts'].get('待核'):
+        label = '当前空仓，资料待核，暂无新增'
+    else:
+        label = '继续空仓，暂无符合条件的候选'
+    current = sum(rules.pressure(p['cost'], p['mark'], p['qty']) for p in positions.values())
+    limit = equity * rules.PORTFOLIO_RISK_PCT // 100
+    return dict(label=label, reasons=reasons.most_common(), remaining=account['cash'] - risk['reserved'],
+                current=current, limit=limit, headroom=limit - risk['risk'])
+
+
 def report(d, *, update=False, now=None):
     now = now.astimezone(BJ) if now else datetime.now(BJ)
     day = d['day']
@@ -294,6 +318,7 @@ def report(d, *, update=False, now=None):
                                sessions=len(valid), net=round(mean(valid),3) if valid else None))
     fills = [t for h in history for t in h['trades'] if t.get('price')]
     return dict(plan=plan, trial=trial, account=state['account'], equity=state['equity'], realized=state['realized'], issue=issue, status=status,
-                capital=rules.CAPITAL, fees=sum(t['fee'] for t in fills), fills=len(fills), sessions=len(history),
+                portfolio=_portfolio(plan, state, issue), capital=rules.CAPITAL,
+                fees=sum(t['fee'] for t in fills), fills=len(fills), sessions=len(history),
                 worst=min((h['draw'] for h in history if h['draw'] is not None), default=None),
                 history=history[-30:][::-1], comparison=comparison)

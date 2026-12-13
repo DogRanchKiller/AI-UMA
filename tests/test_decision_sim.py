@@ -74,6 +74,9 @@ def test_forward_only_fills_blocked_exit_and_replay():
     market(TUE, 9.3, 8.37, 8.5)
     t = run(desk(TUE, 8.5))
     assert t['history'][0]['trades'][0]['reason'] == '开盘跌停'
+    assert t['portfolio']['remaining'] == 1799498
+    assert t['portfolio']['current'] == t['plan']['risk']['risk'] > 40000
+    assert '仍有持仓' in t['portfolio']['label']
     assert t['plan']['rows'][0]['qty'] == 200 and t['comparison'][0]['n'] == 0
     market(WED, 8.5, 8.6, 8.8)
     w = run(desk(WED, 8.8))
@@ -176,6 +179,7 @@ def test_open_position_stops_on_market_gap_and_rejects_changed_basis():
     market(TUE,9.4,9.5,9.5)
     result = run(desk(WED,9.6))
     assert result['equity'] is None and result['plan']['risk']['risk'] is None
+    assert 'remaining' not in result['portfolio'] and '待核' in result['portfolio']['label']
     assert result['plan']['counts'] == {'待核':1} and result['fills'] == 1
 
 
@@ -253,8 +257,36 @@ def test_old_seal_uses_identical_inputs_for_trial_and_keeps_original_orders():
     d['overhead'][A]['wall'] = 10.3
     s = run(d)
     assert s['trial']['counts'] == {'等待':1} and s['plan'] == original
+    assert s['portfolio']['remaining'] == 1795498 and s['portfolio']['reasons'] == []
+    assert s['portfolio']['headroom'] == 80000 - original['risk']['risk']
     assert sim.watch(MON) == [A] and path.read_bytes() == before
     d['flows'][A]['net'] += 1
     assert not run(d)['trial']
     market(MON,10,10,10)
     assert run(desk(MON))['fills'] == 1
+
+
+def test_cash_only_rejections_and_unavailable_data():
+    d = desk(FRI)
+    d['flows'][A]['net'] = -1
+    result = run(d, update=False)['portfolio']
+    assert '继续空仓' in result['label'] and result['remaining'] == 2000000
+    assert result['headroom'] == result['limit'] == 80000
+    assert result['reasons'] == [('主力未净流入', 1)]
+    d['flows'].clear()
+    assert '待核' in run(d, update=False)['portfolio']['label']
+    early = run(d, '14:59')['portfolio']
+    assert '尚未收盘' in early['label'] and 'remaining' not in early
+
+
+@pytest.mark.parametrize('cash,qty', [(102501,100), (102500,0)])
+def test_reserve_includes_fee_and_never_spends_pending_sale(cash, qty):
+    account = dict(cash=cash, positions={A:dict(mark=1000,qty=500,cost=400000,sector='甲',method='波段趋势')})
+    sell = dict(code=A, action='清仓', qty=500)
+    buy = dict(code=B, action='建仓', qty=0, entry=dict(score=1,ratio=1), close=1000, sector='乙', method='短线接力')
+    risk = auto._allocate([sell,buy], account, {'limit':100})
+    assert buy['qty'] == qty and account['cash'] == cash
+    if qty:
+        assert risk['reserved'] == cash
+    else:
+        assert '现金' in buy['reason'] and risk['reserved'] == 0

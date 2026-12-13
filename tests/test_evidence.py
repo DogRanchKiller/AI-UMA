@@ -100,6 +100,28 @@ def test_decision_float_value_and_same_source_amount(store):
     assert f['floatValue'] == 499000 and f['amAmount'] is None
 
 
+def test_decision_and_replay_compare_snapshot_amounts_independently_of_picks(store):
+    _snapshot(DAY, 60, 80)
+    folder = paths.day_dir(DAY)
+    pd.DataFrame([dict(list='first', code=CODE, name='甲', close=10, amount=2000, net_main=60)]).to_csv(
+        folder / 'picks.csv', index=False)
+    history = pd.DataFrame([dict(code=CODE, date=DAY, open=10, high=10, low=10, close=10, preclose=10,
+                                 volume=10, amount=2000, adj=1.)])
+    _ft('1130', 10)
+    _ft('1530', -20)
+    (folder / 'midday.csv').write_text(f'code,net_main,amount\n{CODE},80,1001\n')
+    decision = evidence.flows(DAY)[CODE]
+    replay = evidence.replay(DAY, history)
+    assert decision['amAmount'] is None and decision['amount'] == 1000
+    assert replay['daily'] == 1 and replay['pairs'] == 0
+    for row in (decision, replay['flow'][CODE]):
+        assert (row['net'], row['am'], row['pm'], row['ft_pm']) == (60, None, None, -30)
+        assert '成交额倒退' in row['issue']
+    (folder / 'midday.csv').write_text(f'code,net_main,amount\n{CODE},80,1000\n')
+    assert evidence.flows(DAY)[CODE]['pm'] == -20
+    assert evidence.replay(DAY, history)['pairs'] == 1
+
+
 def test_three_day_chain_does_not_skip_or_replace_sources(store):
     _snapshot('2026-12-07', 3, 3, '东财')
     _snapshot('2026-12-08', -1, 1, '东财', '2026-12-07')

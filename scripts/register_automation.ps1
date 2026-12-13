@@ -1,14 +1,18 @@
-﻿param([switch]$Unregister)
+﻿param([switch]$Unregister, [switch]$WindowOnly)
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 $Entry = Join-Path $PSScriptRoot 'run.cmd'
 $Tasks = [ordered]@{
+    'AI股市分析-时窗核对' = @{ Job = 'window'; At = @('09:28','09:33','11:43','12:15','15:55','18:05','18:25','18:35','18:55') }
     'AI股市分析-收取锁定' = @{ Job = 'morning'; At = @('09:05') }
     'AI股市分析-午评' = @{ Job = 'noon'; At = @('11:50','12:30') }
     'AI股市分析-收评' = @{ Job = 'close'; At = @('16:05','19:10') }
     'AI股市分析-日终巡检' = @{ Job = 'audit'; At = @('21:40') }
     'AI股市分析-研究周检' = @{ Job = 'weekly'; At = @('08:30') }
     'AI股市分析-周检核对' = @{ Job = 'report'; At = @('11:15') }
+}
+if ($WindowOnly) {
+    $Tasks = [ordered]@{ 'AI股市分析-时窗核对' = $Tasks['AI股市分析-时窗核对'] }
 }
 if ($Unregister) {
     foreach ($name in $Tasks.Keys) {

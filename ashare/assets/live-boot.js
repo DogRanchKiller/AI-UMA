@@ -1,7 +1,11 @@
 
 // —— 线上版：data.json 用密码加密（online.seal），这里一步步对着解开 ——
 const UTF8 = new TextEncoder(), KEY_STORE = 'ashare-live-key';
-const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+function b64(s) {
+  const text = atob(s), bytes = new Uint8Array(text.length);
+  for (let i = 0; i < bytes.length; i++) bytes[i] = text.charCodeAt(i);
+  return bytes;
+}
 const unb64 = b => btoa(String.fromCharCode(...b));
 function cat(...xs) {
   const out = new Uint8Array(xs.reduce((n, x) => n + x.length, 0));
@@ -23,12 +27,19 @@ async function unseal(box, raw) {
   const encK = await hmacKey(await hmac(k, UTF8.encode('enc'))), macK = await hmacKey(await hmac(k, UTF8.encode('mac')));
   const nonce = b64(box.nonce), ct = b64(box.data);
   if (!(await crypto.subtle.verify('HMAC', macK, b64(box.tag), cat(nonce, ct)))) return null;
-  const blocks = await Promise.all(Array.from({length: Math.ceil(ct.length / 32)}, (_, i) => {
-    const n = new Uint8Array(4);
-    new DataView(n.buffer).setUint32(0, i);
-    return hmac(encK, cat(nonce, n));
-  }));
-  let plain = ct.map((b, i) => b ^ blocks[i >> 5][i & 31]);
+  // 发现页有三十多万个块，分批解密，避免同时分配几十万个 Promise 和结果数组。
+  const count = Math.ceil(ct.length / 32);
+  for (let first = 0; first < count; first += 512) {
+    const blocks = await Promise.all(Array.from({length: Math.min(512, count - first)}, (_, i) => {
+      const n = new Uint8Array(4);
+      new DataView(n.buffer).setUint32(0, first + i);
+      return hmac(encK, cat(nonce, n));
+    }));
+    for (let i = first * 32; i < Math.min(ct.length, (first + blocks.length) * 32); i++) {
+      ct[i] ^= blocks[(i >> 5) - first][i & 31];
+    }
+  }
+  let plain = ct;
   if (box.z === 'gzip') {     // pages.json 加密前先压缩过（iPhone 要 iOS 16.4 起才有 DecompressionStream）
     if (typeof DecompressionStream !== 'function') throw new Error('gzip');
     const s = new Blob([plain]).stream().pipeThrough(new DecompressionStream('gzip'));
@@ -52,8 +63,8 @@ function saveKey(box, raw) {
   } catch (e) { /* 无痕模式存不下：这次照样能看，下次打开再输 */ }
 }
 
-async function fetchBox(name = 'data.json') {
-  const r = await fetch(name + '?' + Date.now(), {cache: 'no-store'});
+async function fetchBox(name = 'data.json', revision = '') {
+  const r = await fetch(name + '?' + (revision ? 'v=' + encodeURIComponent(revision) : Date.now()), {cache: 'no-store'});
   if (!r.ok) throw new Error('HTTP ' + r.status);
   const box = await r.json();
   const isB64 = s => typeof s === 'string' && s.length % 4 === 0 && /^[A-Za-z0-9+\/]+={0,2}$/.test(s);
@@ -76,13 +87,16 @@ function take(box, data) {
   Object.assign(S, {box, data, dataError: '', sent: box.sent});
   if (pagesChanged) S.pagesStale = true;
   if (changed) autoRun('quotes');   // 换名单也遵守交易时段和上一轮安排的取数间隔
-  if (pagesChanged && S.ready && S.view) route();   // 正看着别的栏目时换成新版
+  if (S.ready && pagesChanged && viewName() !== '盘中') route();
 }
 
 // 密码换过、或者记住的密钥解不开时回到密码框
 function gate(msg) {
   if ($('book').open) $('book').close();
-  Object.assign(S, {ready: false, key: null, keyFor: '', box: null, pages: null, view: ''});
+  Object.assign(S, {ready: false, key: null, keyFor: '', box: null, data: null, pages: null, view: ''});
+  pageIndex = null;
+  pageLoads.clear();
+  $('view-f').srcdoc = '';
   try { localStorage.removeItem(KEY_STORE); } catch (e) { /* 同上 */ }
   $('view').hidden = true;
   $('main').hidden = false;
@@ -145,10 +159,11 @@ function start() {
   if (!S.timer) S.timer = setInterval(tick, 5e3);
 }
 
-// —— 线上版的其余栏目整页加密在 pages.json，第一次点开时取，解开后放进 iframe ——
+// —— 线上栏目：核对同批索引，再按栏目校验码取密文 ——
 const viewLinks = [...document.querySelectorAll('.site a[data-v]')];
 const VIEWS = viewLinks.map(a => a.dataset.v);
-let pagesLoad = null;
+const pageLoads = new Map();
+let pageIndex = null;
 
 function viewName() {
   const m = /^#v=(.+)$/.exec(location.hash);
@@ -165,24 +180,73 @@ function pagesWhy(e) {
   return dataWhy(e).replace('data.json', 'pages.json');
 }
 
-// 同一时间只取一次；data.json 换过以后（S.pagesStale）下次点开栏目时重取
-function getPages() {
-  if (S.pages && !S.pagesStale) return Promise.resolve(S.pages);
-  if (!pagesLoad) {
-    pagesLoad = (async () => {
-      const box = await fetchBox('pages.json');
-      if (box.salt + '/' + box.iter !== S.keyFor) throw new Error('key');
-      const got = await unseal(box, S.key);
-      if (!got) throw new Error('tag');
-      // 现在的格式是 {v, pages}，v 要和 data.json 的 pages_v 一样：网站更新到一半时，别把旧栏目当新的。
-      // data.json 隔几分钟才重取一次（dataEvery），对不上时先重取它一次（旧的可能是它）
-      const same = () => !got.pages || got.v === (S.data && S.data.pages_v);
-      if (!same() && await loadData()) render();
-      if (!same()) throw new Error('old');
-      return Object.assign(S, {pages: got.pages || got, pagesStale: false}).pages;
-    })().finally(() => { pagesLoad = null; });
+function sharedLoad(id, load) {
+  if (!pageLoads.has(id)) {
+    const task = load().finally(() => { if (pageLoads.get(id) === task) pageLoads.delete(id); });
+    pageLoads.set(id, task);
   }
-  return pagesLoad;
+  return pageLoads.get(id);
+}
+
+async function openPageBox(box, key, tag) {
+  if (key !== S.key || box.salt + '/' + box.iter !== S.keyFor || (tag && box.tag !== tag)) throw new Error('old');
+  const got = await unseal(box, key);
+  if (!got) throw new Error('tag');
+  return got;
+}
+
+async function readPage(v, tag, key) {
+  const name = 'page-' + v + '.json', url = name + '?v=' + encodeURIComponent(tag);
+  let cache;
+  try {
+    cache = await caches.open('ashare-pages-v1');
+    const hit = await cache.match(url);
+    if (hit) return await openPageBox(await hit.json(), key, tag);
+  } catch (e) { /* 缓存不可用或损坏，重新取密文 */ }
+  const box = await fetchBox(name, tag), got = await openPageBox(box, key, tag);
+  if (!got.pages || typeof got.pages[v] !== 'string') throw new Error('format');
+  if (cache && key === S.key && pageIndex?.tags?.[v] === tag) {
+    try {
+      await cache.put(url, new Response(JSON.stringify(box)));
+      const current = new URL(url, location.href);
+      for (const req of await cache.keys(name, {ignoreSearch: true})) {
+        if (req.url !== current.href && pageIndex?.tags?.[v] === tag) await cache.delete(req);
+      }
+    } catch (e) { /* 空间不足时仍可看本次已验证的内容 */ }
+  }
+  return got;
+}
+
+async function getPages(v) {
+  const key = S.key, version = S.data?.pages_v;
+  if (!version) return {};
+  const current = () => key === S.key && version === S.data?.pages_v;
+  if (pageIndex?.v !== version) {
+    const next = await sharedLoad('index/' + version, async () => {
+      let box;
+      try { box = await fetchBox('pages-index.json'); }
+      catch (e) {
+        // 回到只提供旧整包的站点时仍能阅读。新版分栏缺失不触发整包下载。
+        if (e.message !== 'HTTP 404' || S.data?.shell === CFG.shell) throw e;
+        box = await fetchBox('pages.json');
+      }
+      const index = await openPageBox(box, key);
+      if (index.v !== version) throw new Error('old');
+      if (!index.tags && !index.pages) throw new Error('format');
+      return index;
+    });
+    if (!current()) throw new Error('old');
+    pageIndex = next;
+  }
+  if (pageIndex.pages) return pageIndex.pages;
+  const tag = pageIndex.tags[v];
+  if (!tag) return {};
+  if (S.pages?.[v]?.tag === tag) return S.pages[v].pages;
+  const got = await sharedLoad(v + '/' + tag, () => readPage(v, tag, key));
+  if (!current()) throw new Error('old');
+  S.pages ??= {};
+  S.pages[v] = {tag, pages: got.pages};
+  return got.pages;
 }
 
 // 换版前记下正在读的地方：窗口顶上落在哪一节（带 id 的 section、footer）、往下读了多少；换版后回到同一节的同一处。
@@ -219,22 +283,19 @@ async function route() {
   };
   // 有旧内容时先留着，取到新版再换；没有才显示「正在取」
   if (S.view !== v) { frame(false); msg.textContent = '正在取「' + v + '」…'; }
+  const key = S.key, version = S.data?.pages_v;
+  const current = () => S.ready && key === S.key && viewName() === v && version === S.data?.pages_v;
   let pages;
   try {
-    pages = await getPages();
+    pages = await getPages(v);
   } catch (e) {
-    if (e.message === 'key') return gate('密码换过了，请输入新密码。');
-    // 网站更新到一半：手上有上一版就接着显示，下次点开栏目再取
-    if (e.message === 'old' && S.pages && S.pages[v]) {
-      S.pagesStale = true;
-      if (S.view === v && !f.hidden) return;
-      pages = S.pages;
-    } else {
-      if (viewName() === v) fail(pagesWhy(e) + '。');
-      return;
-    }
+    if (!current()) return;
+    if (e.message === 'old' && !S.dataBusy) await reloadData();
+    if (current()) fail(pagesWhy(e) + '。');
+    return;
   }
-  if (viewName() !== v) return;      // 等的时候又点了别的栏目
+  if (!current()) return;
+  S.pagesStale = false;
   if (!pages[v]) return fail('网站上还没有「' + v + '」这一页，等下一次更新。');
   // 推送以后正看着的这一栏：内容没变就不重载；变了换成新版，再回到原来读的那一节（不然会跳回顶上）
   const same = S.view === v && !f.hidden;

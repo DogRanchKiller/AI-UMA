@@ -72,12 +72,14 @@ def _join(old, new, calendar, stats):
     return joined, first.loc[~ok, 'date'].to_dict()
 
 
-def load(data):
+def load(data, *, through=None):
     new = bars.load(data / 'bars.csv.gz')
+    if through:
+        new = new[new.date <= through]
     main = [c for c in new.code.dropna().unique() if board.is_main(c)]
     new = new[new.code.isin(main) & new.date.notna()]
     root = data / 'raw' / 'baostock_raw_v1'
-    old = _seed(root, new.date.max() if len(new) else '9999-12-31')
+    old = _seed(root, new.date.max() if len(new) else through or '9999-12-31')
     dates = set(new.date.unique()) | set(old.date.unique())
     if not dates:
         raise ValueError('没有可用的主板日线')

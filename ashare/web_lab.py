@@ -60,15 +60,26 @@ def _losses(stage):
     if not losses:
         return ''
     rows = []
-    for key, name in [('fixed', '固定仓'), ('combined', '三项合用')]:
+    for key, name in [('fixed', '固定仓'), ('drawdown', '回撤降仓'), ('combined', '三项合用')]:
+        if key not in losses:
+            continue
         m, trades = stage['metrics'][key], losses[key]
         rows.append((name, f"{trades['losses']}/{trades['closed']}", _pct(m['net_pct']),
                      f"{m['max_drawdown_pct']:.2f}%"))
     fixed, combined = stage['metrics']['fixed'], stage['metrics']['combined']
+    comparison = ''
+    if reduced := stage['metrics'].get('drawdown'):
+        comparison = ('<p>回撤降仓仅作历史对照。收盘净值较峰值回撤达到 5%，次日首仓预算从 25% 减至 12.5%，低于 5% 恢复。'
+                      f"有新标的时调低预算 {reduced['reduced_days']} 日，累计费用 {reduced['fees']:,.2f} 元。"
+                      f"收盘空仓 {reduced['cash_days']} 日，固定仓 {fixed['cash_days']} 日。全程空仓按无息计，收益和回撤均为零。</p>")
+        if stage.get('attribution'):
+            comparison += (f"<p>回撤降仓较固定仓，成交笔数变化 {reduced['fills']-fixed['fills']:+,} 笔，"
+                           f"费用变化 {reduced['fees']-fixed['fees']:+,.2f} 元。各组每日盈亏与权益变化均已对平。</p>")
     return ('<p>每天取放量突破中量比最高的一只。三项指动态首仓、加减仓和退出。</p>'
             + _table(['方案', '亏损/已平', '累计净收益', '最大回撤'], rows)
+            + comparison
             + f'<p>固定仓累计费用 {fixed["fees"]:,.2f} 元，三项合用 {combined["fees"]:,.2f} 元，均已扣除。</p>'
-            '<p class="note">资金不足一手会跳过交易。下方仅对亏损交易逐项比较，各项有重叠，不能相加。</p>')
+            '<p class="note">资金不足一手会跳过交易。明细中已平仓亏损的各项对照有重叠，不能相加。</p>')
 
 
 def _short_term(stage):

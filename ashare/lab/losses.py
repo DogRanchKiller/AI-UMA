@@ -192,5 +192,5 @@ def report(reviews, cases):
             lines.append(f"- {cases[k]}大额亏笔 {t['code']}：{fills}（{t['trigger']}）；净额{t['net_yuan']:+.2f}，"
                          f"含费{t['fees_yuan']:.2f}。较差项：{gaps or '无可确认的负差'}。")
     lines.append('逐笔核对：本机 `data/research/model-lab/latest.json` → `stages.5.losses` → 方案键'
-                 '（fixed / dynamic / scale / exit / combined）→ `trades`，含成交、折现、未平估值和亏笔的对照及缺失原因。')
+                 '（fixed / dynamic / scale / exit / combined / drawdown）→ `trades`，含成交、折现、未平估值和亏笔的对照及缺失原因。')
     return lines

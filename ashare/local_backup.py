@@ -1,0 +1,204 @@
+"""本机业务存档。按内容保存副本，按日期清单恢复到全新目录。"""
+import argparse
+import json
+import re
+import shutil
+import tempfile
+from datetime import date
+from pathlib import Path
+
+from . import backup, paper, paths
+
+
+PATTERNS = (
+    *backup.FILES, 'themes/????-??-??.csv', 'themes/????-??-??_blocks.csv', 'recs/????-??-??.json',
+    'decision/????-??-??.json', 'decision/D1/plans/????-??-??.json', 'decision/D1/book/????-??-??.json',
+    'decision/research/????-??-??.json', 'decision/trials/????-??-??.json',
+    'position_study/registration.json', 'position_study/registration-*.json', 'research/method-study.json',
+    'factors/*/registration.json', 'factors/*/history.json', 'factors/*/????-??-??.json',
+    'research/model-lab/versions/registry.json', 'research/model-lab/versions/three-day.json',
+    'research/model-lab/blind/????-??-??/analyst.json', 'research/model-lab/blind/????-??-??/challenge.json',
+    'research/model-lab/blind/????-??-??/answers/*.json', 'research/model-lab/latest.json',
+    'minute/watch.txt', 'minute/browser-watch.json', 'minute/events.csv', 'minute/quality.csv',
+    'minute/????-??-??/plan.json', 'minute/????-??-??/slots/????.json',
+    'minute/????-??-??/check.json', 'minute/????-??-??/detail.csv',
+)
+
+
+def store():
+    if paths.DATA == paths.ROOT / 'data':
+        return paths.ROOT.with_name(paths.ROOT.name + '-冷备份') / '业务存档'
+    return paths.DATA / 'local-backup'
+
+
+def _sources():
+    for pattern in PATTERNS:
+        yield from paths.DATA.glob(pattern)
+    for file in paths.DAILY.glob('????-??-??/*'):
+        if file.name in backup.DAILY | {'midday.sha256', 'rebuild_snapshot.pending'}:
+            yield file
+    for account in ('A1', 'A2'):
+        with paper._account_dir(account):
+            root = paths.PAPER
+            for pattern in ('account.json', 'ledger.json', 'settled.csv', 'corrections.csv', 'hs300.csv',
+                            'rejects/????-??-??.csv', 'orders/????-??-??.json', 'orders/????-??-??.receipt.json'):
+                yield from root.glob(pattern)
+            orders = root / 'orders'
+            days = {p.name for p in (root / 'inputs').glob('????-??-??')}
+            days.update(p.name[:10] for p in orders.glob('????-??-??*.json')
+                        if re.fullmatch(r'\d{4}-\d\d-\d\d(?:\.receipt)?\.json', p.name))
+            for day in sorted(days):
+                folder = root / 'inputs' / day
+                order = orders / f'{day}.json'
+                try:
+                    expected = None
+                    if order.exists():
+                        record = paper._read(order)
+                        expected = record['inputs_sha256']
+                        if not expected or record['order']['signal_day'] != day:
+                            raise ValueError('订单日期或摘要不符')
+                    elif order.with_suffix('.receipt.json').exists():
+                        raise ValueError('有回执但缺订单')
+                    manifest = folder / 'manifest.json'
+                    names = paper._read(manifest)['files']
+                    for name in names:
+                        if name not in {'picks.csv', 'state.json', '复盘.md', 'holdings.csv', 'themes.csv'} and not (
+                                account == 'A2' and re.fullmatch(r'k_(sh|sz)\d{6}\.md', name)):
+                            raise ValueError('原件名称异常')
+                    yield manifest
+                    for name in names:
+                        yield folder / name
+                    paper._sealed(day, expected)
+                except (KeyError, TypeError, OSError, ValueError) as exc:
+                    raise ValueError(f'{account} {day} 资料包缺失或校验失败') from exc
+
+
+def _inventory():
+    files = {}
+    for src in _sources():
+        name = src.relative_to(paths.DATA).as_posix()
+        if not src.is_file() or src.resolve() != src.absolute():
+            raise ValueError(f'缺文件或不是普通文件 {name}')
+        files[name] = paper._digest(src)
+    if not files:
+        raise ValueError('本机没有可备份的业务存档')
+    for name in files:
+        if name.endswith('/midday.sha256'):
+            proof = paths.DATA / name
+            digest = files.get(name.removesuffix('.sha256') + '.csv')
+            if not digest or proof.read_text('utf-8').strip() != f'{proof.parent.name} {digest}':
+                raise ValueError(f'午间校验不符 {name}')
+    return files
+
+
+def _verify(root, files, *, objects=False):
+    for name, digest in files.items():
+        path = root / (digest if objects else name)
+        if not path.is_file() or path.resolve() != path.absolute():
+            raise ValueError(f'缺少副本 {name}')
+        if paper._digest(path) != digest:
+            raise ValueError(f'副本内容不符 {name}')
+
+
+def _load(day):
+    folder = store() / '清单'
+    path = folder / f'{day}.json'
+    if not path.is_file():
+        raise ValueError(f'{day} 尚无本机备份')
+    files = json.loads(path.read_bytes())
+    if not isinstance(files, dict) or not files:
+        raise ValueError('本机备份清单为空或损坏')
+    for name, digest in files.items():
+        rel = Path(name)
+        if (not rel.parts or rel.anchor or '..' in rel.parts or ':' in name or '\\' in name
+                or rel.as_posix() != name or not isinstance(digest, str) or not re.fullmatch('[a-f0-9]{64}', digest)):
+            raise ValueError('本机备份清单路径或摘要异常')
+    return files
+
+
+def save(day):
+    files = _inventory()
+    folder = store() / '清单'
+    objects = store() / '内容'
+    previous = max(folder.glob('????-??-??.json'), default=None)
+    if previous:
+        missing = _load(previous.stem).keys() - files.keys()
+        missing = sorted(p for p in missing if p.startswith(('paper/', 'paper-a2/', 'decision/D1/', 'minute/20'))
+                         or p.endswith(('/midday.sha256', '/registration.json', '/registry.json', '/three-day.json')))
+        if missing:
+            raise ValueError(f'原档比上次少了 {missing[0]}')
+    objects.mkdir(parents=True, exist_ok=True)
+    for name, digest in files.items():
+        dest = objects / digest
+        if not dest.exists():
+            with tempfile.NamedTemporaryFile(dir=objects, delete=False) as f:
+                tmp = Path(f.name)
+            try:
+                shutil.copyfile(paths.DATA / name, tmp)
+                if paper._digest(tmp) != digest:
+                    raise ValueError(f'备份过程中原件有变化 {name}')
+                tmp.replace(dest)
+            finally:
+                tmp.unlink(missing_ok=True)
+    _verify(objects, files, objects=True)
+    paper._write(folder / f'{day}.json', files)
+    return len(files)
+
+
+def check(day):
+    files = _load(day)
+    current = _inventory()
+    if current != files:
+        name = next(p for p in sorted(files.keys() | current.keys()) if files.get(p) != current.get(p))
+        raise ValueError(f'原档与清单不符 {name}')
+    _verify(store() / '内容', files, objects=True)
+    packs = [sum(p.startswith(root + '/inputs/') and p.endswith('/manifest.json') for p in files)
+             for root in ('paper', 'paper-a2')]
+    return f'{len(files)} 份文件已核，A1 原包 {packs[0]} 份，A2 原包 {packs[1]} 份'
+
+
+def restore(day, target):
+    files = _load(day)
+    objects = store() / '内容'
+    _verify(objects, files, objects=True)
+    target = target.resolve()
+    if target.exists() or target.is_relative_to(paths.DATA) or target.is_relative_to(store()):
+        raise ValueError('请指定业务数据和备份目录以外的全新目录')
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as work:
+        data = Path(work) / 'data'
+        for name, digest in files.items():
+            dest = data / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(objects / digest, dest)
+        _verify(data, files)
+        target.mkdir()
+        data.rename(target / 'data')
+    return len(files)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=['save', 'check', 'restore', 'verify'])
+    parser.add_argument('day', type=date.fromisoformat)
+    parser.add_argument('target', nargs='?', type=Path)
+    args = parser.parse_args()
+    if (args.command in ('restore', 'verify')) != bool(args.target):
+        parser.error('仅 restore 和 verify 需指定隔离目录')
+    try:
+        if args.command == 'restore':
+            print(f'已恢复并核对 {restore(args.day, args.target)} 份文件')
+        elif args.command == 'verify':
+            files = _load(args.day)
+            _verify(args.target / 'data', files)
+            print(f'恢复目录已核对 {len(files)} 份文件')
+        elif args.command == 'save':
+            print(f'本机已备份 {save(args.day)} 份文件')
+        else:
+            print(check(args.day))
+    except (ValueError, OSError) as exc:
+        parser.exit(1, f'本机备份待核 {exc}\n')
+
+
+if __name__ == '__main__':
+    main()
