@@ -53,9 +53,11 @@
         tile(labels[0], pair.hit, '配对均值') + tile(labels[1], pair.base, '配对均值') + '</div>' +
         `<span class="fac-alert">${pair.days} 个可比日${pair.days < data.minDays ? '，样本少，暂不判断有效性' : ' · 按天等权'}</span>`;
     }
-    $('reading').innerHTML = note(text(context)) + scores + (cover ? note(cover) : '');
+    $('reading').innerHTML = scores;
+    $('fac-detail').open = false;
+    const info = note(text(context)) + (cover ? note(cover) : '');
     if (!result) {
-      $('distribution').replaceChildren();
+      $('distribution').innerHTML = info;
       return;
     }
     const row = (title, r) => [title, fmt(r.n), pct(r.win), value(r.mean), value(r.median), value(r.worst)];
@@ -63,7 +65,7 @@
     const excluded = record.known - record.hit - record.base;
     const opposite = pair?.days && pair.diff * (result.hit.mean - result.base.mean) < 0;
     const detail = opposite ? '两种平均方向相反。上方仅比较同日同名单、按天等权；下表也含未配对的股次，每只等权。' : '';
-    $('distribution').innerHTML = (detail ? note(detail) : '') + table(['按股次', '已知', '胜率', '平均', '中位', '最差'],
+    $('distribution').innerHTML = info + (detail ? note(detail) : '') + table(['按股次', '已知', '胜率', '平均', '中位', '最差'],
       [row(labels[0], result.hit), row(labels[1], result.base)]) +
       note(`含留现金 ${fmt(result.cash)} 股次，另有 ${fmt(missing)} 股次待结算或缺行情。${excluded ? `同向或零值 ${fmt(excluded)} 股次未入组。` : ''}`);
   }

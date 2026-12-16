@@ -49,12 +49,26 @@
     return `<div class="sim-stock">${full}${t && (!f || f.qty!==t.qty || f.reason!==t.reason)?detail(t,true,'固定原名单'):''}${original}</div>`;
   };
   function review(h) {
-    const trades = h.trades.map(t=>`<p>${esc(t.name)} · ${order(t)}　${t.price?`${money(t.price)} 元，费用 ${money(t.fee)} 元${t.realized==null?'':'，已实现 '+money(t.realized)+' 元'}`:`未成交：${esc(t.reason)}${t.opening?'，开盘 '+money(t.opening)+' 元':''}`}<br>${esc(t.method)} · ${esc(t.trigger)}</p>`);
-    const checks = Object.entries(h.checks).map(([c,q])=>`<p>${esc(stocks[c]?.name || c)} · 竞价 ${pct(q.auction)}，午间 ${pct(q.midday)}，${q.samples?`${q.samples} 档有效报价 ${q.low}–${q.high} 元`:'分钟报价待核'}</p>`);
-    return `<details><summary>${h.day}　${money(h.equity)} · ${h.planned?trades.length+' 笔指令':'未封存'}</summary>${trades.join('')||'<p>无模拟指令。</p>'}${checks.join('')}</details>`;
+    const trades = h.trades.map(t=>{
+      const r = h.original[t.code], q = h.review[t.code];
+      const condition = !r ? '原预案缺档或与结算不符，仅看账本' : r.low && r.high ?
+        `V${r.version} 区间 ${money(r.low)}–${money(r.high)} 元，涨停不买` : `V${r.version} 卖出，跌停不成交`;
+      const result = t.price ? `费用 ${money(t.fee)} 元${t.realized==null?'':'，已实现 '+money(t.realized)+' 元'}` : '盘中触价不补成交';
+      return `<details class="sim-execution"><summary><span>${esc(t.name)} · ${order(t)}</span>　<span>${t.price?`模拟成交 ${money(t.price)} 元`:`未成交：${esc(t.reason)}`}</span></summary>
+        <p><b>D1 开盘</b>　${condition}。${t.opening==null?'开盘价待核':`开盘 ${money(t.opening)} 元`}，${result}。</p>
+        <p><b>四榜对照</b>　${esc(q.board)}。</p>
+        <p><b>当日存档</b>　${esc(q.snapshots)}${esc(q.close)}。<br>${esc(q.minutes)}。</p>
+        <p>四榜条件不参与 D1 成交判定。采样间走势未知，缺档不补成交。</p>
+        ${r?`<details><summary>${esc(t.method)} · 封存依据与退出条件</summary>
+          <p>${esc(r.sealed.slice(0,16).replace('T',' '))} 封存 · ${esc(t.trigger)}</p>
+          <p>${esc(r.why.join('；'))}${r.exit?'。退出条件：'+esc(r.exit):''}</p></details>`:`<p>${esc(t.method)} · ${esc(t.trigger)}</p>`}</details>`;
+    });
+    const checks = Object.entries(h.checks).filter(([c])=>!h.review?.[c]).map(([c,q])=>`<p>${esc(stocks[c]?.name || c)} · 竞价 ${pct(q.auction)}，午间 ${pct(q.midday)}，${q.samples?`${q.samples} 档有效报价 ${q.low}–${q.high} 元`:'分钟报价待核'}</p>`);
+    const missed = h.trades.filter(t=>!t.price).length;
+    return `<details><summary>${h.day}　${money(h.equity)} · ${h.planned?trades.length+' 笔指令':'未封存'}${missed?' · 未成交 '+missed+' 笔':''}</summary>${trades.join('')||'<p>无模拟指令。</p>'}${checks.join('')}</details>`;
   }
   d.simAttribution = () => `<div class="panel pad"><h2>D1 模拟成交复核 <small>独立于个人账本</small></h2>
-    <p>${s.sessions?`已结算 ${s.sessions} 日，成交 ${s.fills} 笔，累计费用 ${money(s.fees)} 元，已实现 ${money(s.realized)} 元。`:
+    <p>${s.sessions?`已结算 ${s.sessions} 日，成交 ${s.fills} 笔，累计费用 ${money(s.fees)} 元。${esc(s.pnl)}。`:
       `等待首日结算。${esc(date)} ${esc(state())}，${rows.filter(r=>r.qty).length} 笔模拟预案。`}</p>
     ${s.history.map(review).join('')}</div>`;
   function ledger() {
@@ -62,7 +76,7 @@
     return `<details id="sim-book"><summary>模拟账户与跟踪　${money(s.equity)}${s.equity==null?'':' 元'} · ${s.fills} 笔成交</summary>
       <p>本金 ${money(s.capital)} 元 · 现金 ${money(s.account.cash)} 元 · ${positions.length?positions.length+' 只持仓':'空仓'}</p>
       ${positions.map(v=>`<p>${esc(v.name)} ${v.qty} 股 · 第 ${v.days} 日 · 含费成本 ${money(v.cost/v.qty)} · 止损 ${money(v.stop)} · ${v.stale?esc(v.stale):'浮盈亏 '+money(v.mark*v.qty-v.cost)+' 元'}</p>`).join('')}
-      <p>${s.sessions?`已结算 ${s.sessions} 日 · 相对空仓 ${s.equity==null?'待核':pct(100*(s.equity/s.capital-1))} · 最大回撤 ${pct(s.worst)} · 已实现 ${money(s.realized)} 元 · 累计费用 ${money(s.fees)} 元`:'等待首个交易日结算，暂无收益和回撤数据。'}</p>
+      <p>${s.sessions?`已结算 ${s.sessions} 日 · 相对空仓 ${s.equity==null?'待核':pct(100*(s.equity/s.capital-1))} · 最大回撤 ${pct(s.worst)} · ${esc(s.pnl)} · 累计费用 ${money(s.fees)} 元`:'等待首个交易日结算，暂无收益和回撤数据。'}</p>
       ${s.history.length?`<h3>最近结算 <small>竞价、分钟与午间只作事后核对</small></h3>${s.history.map(review).join('')}`:''}
       <h3>同条件对照</h3>
       ${s.comparison.map(r=>`<p>${r.days} 日 · ${esc(r.group)}　${pct(r.net)}　${r.n}/${r.total} 只次可比 · ${r.sessions} 个入场日</p>`).join('') || '<p>尚无到期样本。</p>'}
@@ -110,6 +124,7 @@
       <h3>${date} 开盘 <small>${orders?orders+' 笔预案 · 仅限这次开盘':s.issue?'暂停执行':'没有新指令'}</small></h3>
       ${main.map(r=>detail(r)).join('')}
       ${portfolio()}
+      <p><a href="盘中.html#watch">盘中核验</a>　<a href="历史.html#mine">回看两版计划</a>　<a href="#journal">D1 成交与未成交</a></p>
       <details id="sim-screen"><summary>筛选依据 · 等待 ${p.counts['等待']||0} 只 · 待核 ${p.counts['待核']||0} 只</summary>
         <p>${esc(market.note)}。${market.sector?'当日行业涨幅中位数前三：'+esc(market.sector)+'。':''}</p>
         <p>扫描 ${Object.keys(p.scan).length+rows.filter(r=>r.close).length} 只，逐项复核 ${rows.length} 只。另有 ${p.outside} 只触发量价条件，未入围补数。${esc(p.funds.join('；'))}。指数仅观察。</p>

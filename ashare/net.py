@@ -26,6 +26,10 @@ _em_last = float('-inf')                # 上一个东财请求结束的时刻�
 _em_down: dict[str, Exception] = {}     # 这次运行里已经试满还没取到的东财接口
 
 
+class MarketRedirect(requests.RequestException):
+    """原行情接口重定向，不能将其他主机的延时报价当成原接口成功。"""
+
+
 def _session(trust_env: bool) -> requests.Session:
     if trust_env not in _sessions:
         s = requests.Session()
@@ -57,9 +61,15 @@ def get_json(url: str, params: dict | None = None, *, retries: int = RETRIES):
             if remaining <= 0:
                 raise TimeoutError('补历史时间预算已用完')
             try:
-                r = _session(trust_env).get(url, params=params, timeout=min(TIMEOUT, remaining))
+                r = _session(trust_env).get(url, params=params, timeout=min(TIMEOUT, remaining),
+                                            allow_redirects=not eastmoney)
+                if eastmoney and 300 <= r.status_code < 400:
+                    raise MarketRedirect(f'{endpoint} HTTP {r.status_code} 重定向，未跟随')
                 r.raise_for_status()
                 return r.json()
+            except MarketRedirect as exc:
+                _em_down[endpoint] = exc
+                raise
             except (requests.RequestException, ValueError) as exc:
                 if not trust_env:
                     direct = exc

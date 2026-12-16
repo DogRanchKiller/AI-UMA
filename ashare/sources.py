@@ -170,6 +170,24 @@ def invalid_amounts(close: pd.DataFrame, mid: pd.DataFrame) -> dict[str, str]:
     return issues
 
 
+def invalid_splits(close, mid):
+    """仅对同口径资金使用。沿用累计成交额相等时仅核对快照差值的约定。"""
+    issues = invalid_amounts(close, mid)
+    if not {'amount','net_main'} <= set(close) & set(mid):
+        return issues
+    end, first = close.align(mid, join='inner', axis=0)
+    amount = pd.to_numeric(end.amount, errors='coerce')
+    am_amount = pd.to_numeric(first.amount, errors='coerce')
+    net = pd.to_numeric(end.net_main, errors='coerce')
+    am = pd.to_numeric(first.net_main, errors='coerce')
+    turnover = (amount - am_amount).round(2)
+    for c in end.index[turnover.gt(0) & (am.abs().gt(am_amount) | net.abs().gt(amount))]:
+        issues.setdefault(c, '累计净额绝对值超过成交额')
+    for c in end.index[turnover.gt(0) & (net-am).abs().round(2).gt(turnover)]:
+        issues.setdefault(c, '午后净额绝对值超过午后成交额')
+    return issues
+
+
 def parse_sina_flow(rows: list[dict]) -> pd.DataFrame:
     """解析新浪当期资金原始行。netamount 单位元，与东财 f62 口径不同。"""
     fields = {'symbol': 'code', 'trade': 'flow_close', 'amount': 'flow_amount', 'netamount': 'net_main'}

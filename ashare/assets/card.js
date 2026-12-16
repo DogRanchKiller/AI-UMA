@@ -63,6 +63,12 @@ function show(code) {
   const m = CARDS[code];
   if (!m) return;
   const k = m.k;
+  const stock = document.getElementById('card-stock');
+  if (stock && document.querySelector('.views a[data-v="个股分析"]')) {
+    stock.hidden = false;
+    stock.dataset.stock = code;
+    stock.href = `个股分析.html#${code}`;
+  }
   const detail = document.getElementById('card-decision');
   if (detail && document.querySelector('.views a[data-v="决策"]')) detail.href = `决策.html#overview/${code}`;
   else if (detail) detail.hidden = true;

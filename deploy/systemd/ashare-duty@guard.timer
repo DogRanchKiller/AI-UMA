@@ -1,0 +1,9 @@
+[Unit]
+Description=Ashare capture monitor
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 09..11,13..15:*:36 Asia/Shanghai
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

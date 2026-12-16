@@ -29,6 +29,11 @@ SITE_KEY = DATA / 'site_key.json'    # 线上页密码派生出的密钥和盐�
 REPORTS = HOME / '复盘'              # 给人看的：最新.md / 最新.html / 盘中.html、<日期>.md / .html、体检.md、规则.md
 
 
+def private_jobs() -> bool:
+    """独立目录单独启用研究和巡检，和正式发布开关无关。"""
+    return HOME == ROOT or (HOME / 'private_jobs_enabled').is_file()
+
+
 def day_dir(day) -> Path:
     return DAILY / str(day)
 

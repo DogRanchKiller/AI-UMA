@@ -7,8 +7,8 @@ import json
 from importlib import import_module
 from pathlib import Path
 
-from .. import board, daily, paths, patterns
-from . import review, sample, stage_text
+from .. import board, daily, paper, paths, patterns
+from . import blind, review, sample, stage_text
 
 
 STAGES = ('attribution', 'environment', 'strategies', 'flow_events', 'position', 'learning', 'review', 'iteration', 'adaptive')
@@ -60,27 +60,32 @@ def refresh(*, expected_day=None, review_files=None):
     ctx = sample.load()
     if expected_day and expected_day != ctx['day']:
         raise ValueError(f"日线截至 {ctx['day']}，与决策资料 {expected_day} 不一致")
-    blind = ctx['out'] / 'blind'
-    reviews = []
-    files = review_files if review_files else sorted(blind.glob('????-??-??/answers/*.json'))
-    for file in files:
-        if review_files:
-            reviews.extend(review.read_answers(file))
-            continue
-        try:
-            reviews.extend(review.submitted(file) if file.stem in review.ROLES else review.read_answers(file))
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            daily.log(f'盲评跳过 {file.relative_to(blind)} {type(exc).__name__}')
+    reviews = ([row for file in review_files for row in review.read_answers(file)]
+               if review_files else blind.load(ctx))
+    if review_files:
+        from . import strategies
+        ctx['results'] = {'3': strategies.run(ctx)}
+        ctx['reviews'] = reviews
+        ctx['results']['7'] = review.run(ctx)
+        report = dict(day=ctx['day'], version=version(), start=ctx['panel'].date.min(),
+                      days=int(ctx['panel'].date.nunique()), rows=len(ctx['panel']),
+                      verified=ctx['verified'], coverage=ctx.get('coverage', {}), stages=ctx['results'])
+        target = ctx['out']/'imported.json'
+        daily._write_text(json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2), target)
+        daily._write_text(markdown(report), paths.REPORTS/'模型研究-导入回顾.md')
+        return f"仅导入回顾 {report['day']} · 复盘/模型研究-导入回顾.md"
     report = evaluate(ctx, reviews)
+    folder = ctx['out']/'blind'/ctx['day']
+    stage = report['stages']['7']
+    blind.publish(folder, stage, report['version'], paper._now())
+    if (folder/'seal.json').exists():
+        source = blind.packets(folder)
+        ctx['archive'][ctx['day']] = source['analyst']
+        stage['packets'].update(source)
+        stage['case_index'] = paper._read(folder/'seal.json')['cases']
+    blind.reconcile(ctx, stage)
     text = markdown(report)
     daily._write_text(json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2), ctx['out'] / 'latest.json')
-    folder = blind / ctx['day']
-    (folder / 'answers').mkdir(parents=True, exist_ok=True)
-    for role in ('analyst', 'challenge'):
-        packet = report['stages']['7']['packets'][role]
-        target = folder / f'{role}.json'
-        if not target.exists():
-            daily._write_text(json.dumps(packet, ensure_ascii=False, allow_nan=False, indent=2), target)
     target = paths.REPORTS / '模型研究.md'
     daily._write_text(text, target)
     return f"模型研究 {report['day']} · {report['days']} 个信号日 · 复盘/{target.name}"

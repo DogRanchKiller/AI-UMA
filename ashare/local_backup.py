@@ -10,18 +10,33 @@ from pathlib import Path
 from . import backup, paper, paths
 
 
+INCOME = ('research/factor-study/income/returns.csv', 'research/factor-study/income/rolling.csv')
 PATTERNS = (
     *backup.FILES, 'themes/????-??-??.csv', 'themes/????-??-??_blocks.csv', 'recs/????-??-??.json',
     'decision/????-??-??.json', 'decision/D1/plans/????-??-??.json', 'decision/D1/book/????-??-??.json',
     'decision/research/????-??-??.json', 'decision/trials/????-??-??.json',
+    'decision/supplements/????-??-??/*.json',
     'position_study/registration.json', 'position_study/registration-*.json', 'research/method-study.json',
-    'factors/*/registration.json', 'factors/*/history.json', 'factors/*/????-??-??.json',
+    *INCOME, 'factors/*/registration.json', 'factors/*/history.json', 'factors/*/????-??-??.json',
+    'income-forward/registration.json', 'income-forward/funds/????-??-??.json',
+    'income-forward/months/????-??-??.json', 'income-forward/results/????-??-??.json',
+    'focus-forward/????-??-??.json', 'focus-forward/paired.json',
+    'p0-forward/registration.json', 'p0-forward/????-??-??.json', 'p0-forward/results/????-??-??.json',
+    'research/factor-study/p0/inputs-v2/signals.parquet', 'research/factor-study/p0/inputs-v2/checksums.json',
+    'research/factor-study/p0/inputs-v2/market.csv', 'research/factor-study/p0/inputs-v2/auction.csv',
+    'research/factor-study/paired/inputs/*.parquet', 'research/factor-study/paired/inputs/days.csv',
     'research/model-lab/versions/registry.json', 'research/model-lab/versions/three-day.json',
     'research/model-lab/blind/????-??-??/analyst.json', 'research/model-lab/blind/????-??-??/challenge.json',
+    'research/model-lab/blind/????-??-??/seal.json', 'research/model-lab/blind/????-??-??/receipts/*.json',
     'research/model-lab/blind/????-??-??/answers/*.json', 'research/model-lab/latest.json',
+    'dialogue/close.json', 'dialogue/events/????-??-??.json',
     'minute/watch.txt', 'minute/browser-watch.json', 'minute/events.csv', 'minute/quality.csv',
     'minute/????-??-??/plan.json', 'minute/????-??-??/slots/????.json',
+    'minute/????-??-??/radar-base.json', 'minute/????-??-??/radar-noon.json',
+    'minute/????-??-??/radar/????.json', 'minute/????-??-??/radar.json', 'minute/radar-events.csv',
     'minute/????-??-??/check.json', 'minute/????-??-??/detail.csv',
+    'minute/????-??-??/guard.jsonl',
+    'ai-runs/????-??-??/*.receipt.json', 'ai-runs/????-??-??/close-*.json', 'ai-runs/????-??-??/close-*.review',
 )
 
 
@@ -82,6 +97,8 @@ def _inventory():
         files[name] = paper._digest(src)
     if not files:
         raise ValueError('本机没有可备份的业务存档')
+    if len(files.keys() & set(INCOME)) == 1:
+        raise ValueError('长期研究汇总缺少全期或滚动对照')
     for name in files:
         if name.endswith('/midday.sha256'):
             proof = paths.DATA / name
@@ -123,7 +140,9 @@ def save(day):
     previous = max(folder.glob('????-??-??.json'), default=None)
     if previous:
         missing = _load(previous.stem).keys() - files.keys()
-        missing = sorted(p for p in missing if p.startswith(('paper/', 'paper-a2/', 'decision/D1/', 'minute/20'))
+        missing = sorted(p for p in missing if p in INCOME or p.startswith(('paper/', 'paper-a2/', 'decision/D1/', 'minute/20',
+                         'factors/', 'income-forward/', 'focus-forward/', 'p0-forward/', 'dialogue/events/',
+                         'research/factor-study/p0/inputs-v2/', 'research/factor-study/paired/inputs/', 'research/model-lab/blind/'))
                          or p.endswith(('/midday.sha256', '/registration.json', '/registry.json', '/three-day.json')))
         if missing:
             raise ValueError(f'原档比上次少了 {missing[0]}')

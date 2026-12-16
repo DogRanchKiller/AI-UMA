@@ -234,7 +234,7 @@
     const {eps,bv,bank,shares,scale,ttm} = s;
     const price = priceAt(desk.code,at);
     const div = s.dividends.at(-1);
-    const dividend = div && div.stage!=='终止' ? div.interim+div.final : null;
+    const dividend = div?.stage==='实施公告' && div.pay<=at.slice(0,10) ? div.interim+div.final : null;
     const currency = x => x>0 ? fmt(x) : '未核';
     const ratio = x => x>0 && price>0 ? fmt(price/x)+' 倍' : '未核';
     const input = (label,key,value,min,max,step='any') => `<label>${label}<input name="${key}" type="number" min="${min}" max="${max}" step="${step}" required value="${value}" inputmode="${min<0?'text':'decimal'}"></label>`;
@@ -248,7 +248,7 @@
       <div class="metrics">${metric('当日不复权收盘（元）',currency(price))}${metric('市净率 PB',ratio(bv))}
       ${bank?metric('普通股每股净资产（元）',currency(bv)):metric('滚动市盈率 PE',ratio(eps))+metric('扣非滚动 PE',ratio(alt))}
       ${metric('历史全年股息率',Number.isFinite(dividend)&&price>0?pct(dividend/price*100):'未核')}</div>
-      <p class="note">${bank?'PB 使用披露的普通股每股净资产。':'滚动 PE 用当时可见股本 × 收盘价 ÷ 近四季归母净利，亏损不列。'}${div?`股息按 ${div.period.slice(0,4)} 年${div.stage}含税计算。`:''}
+      <p class="note">${bank?'PB 使用披露的普通股每股净资产。':'滚动 PE 用当时可见股本 × 收盘价 ÷ 近四季归母净利，亏损不列。'}${div?`${div.period.slice(0,4)} 年分红处于${div.stage}阶段，全年股息率仅采用已到派息安排日的实施公告，按税前计算。`:''}
       ${price>0?'历史价取本机未复权日线，研究当日取主板快照。':'无该日有效收盘价，可填写假设价格。'}${esc(db.error)}</p>
       ${multiplesHistory(firm,at,bank,price,base)}
       <div class="panel pad co-calc"><h3>情景试算 · ${multiple} 法</h3>
@@ -288,6 +288,146 @@
       <div class="metrics">${metric('输入情景折现（元）',fmt(present))}${metric('价格安全边际',pct((1-price/present)*100))}${metric('预留后价格（元）',fmt(present*(1-margin/100)))}</div>
       ${table('增长及倍数敏感性',['情景','年增长','期末倍数','期末价','年化回报','折现值','预留后'],scenarios)}
       <p class="note">倍数变动幅度为 25%，双降、双升另将增速下调、上调 5 个百分点（最低 −99%）。金额单位为元。</p>`;
+  }
+
+  // 历史摘要按披露时点去重，同日年报与一季报各自保留。现金流比率只有小样本。
+  function archive(code,at) {
+    const date = at.slice(0,10), afterClose = at.slice(11)>='15:00';
+    const reports = new Map();
+    for (const [period,published,net,roe,eps,gross,margin,revenue,cfo,debt] of db.quality?.rows[code] || []) {
+      if (published+'T23:59'>at || reports.get(period)?.published>published) continue;
+      reports.set(period,{period,published,net,roe,eps,gross,margin,revenue,cfo,debt});
+    }
+    const rows = [...reports.values()].sort(byPeriod).reverse();
+    const latest = rows[0];
+    const prior = latest && reports.get((Number(latest.period.slice(0,4))-1)+latest.period.slice(4));
+    const cash = (db.cash?.rows[code] || []).filter(([d])=>d+'T15:00'<=at);
+    const since = new Date(Date.parse(date)-365*86400000).toISOString().slice(0,10);
+    const paid = cash.filter(([d])=>d>since);
+    const sum = paid.length ? paid.reduce((s,r)=>s+r[1],0) : null;
+    const dates = desk.bookDates || [], cents = stocks[code].rawCents || [];
+    const price = afterClose ? (date===day ? stocks[code]?.close : cents[dates.indexOf(date)]/100) : null;
+    const samples = [];
+    // 回放旧收盘时逐日重新挑选当时可见版本，不能用最新 EPS 回填。
+    const versions = (db.quality?.rows[code] || []).filter(r=>r[1]<date).sort((a,b)=>a[1].localeCompare(b[1]) || a[0].localeCompare(b[0]));
+    let pos=0, active;
+    const end = dates.findIndex(d=>d>=date);
+    for (let i=Math.max(0,end-250);i<dates.length && dates[i]<date;i++) {
+      while (pos<versions.length && versions[pos][1]<dates[i]) {
+        const r = versions[pos++];
+        if (!active || r[0]>=active[0]) active=r;
+      }
+      if (cents[i]>0 && active?.[4]>0) samples.push([dates[i],cents[i]/100/active[4]]);
+    }
+    const pe = price>0 && latest?.eps>0 ? price/latest.eps : null;
+    const rank = pe && samples.length ? samples.filter(r=>r[1]<=pe).length*100/samples.length : null;
+    return {rows,latest,prior,price,cash,sum,pe,rank,samples,yoy:change(latest?.net,prior?.net)};
+  }
+
+  const supplyRisk = /解禁|解除限售|限售股|上市流通|减持/;
+  let coverageAt, coverageHtml;
+  function coverage(at) {
+    if (at===coverageAt) return coverageHtml;
+    const codes=Object.keys(stocks), links=[];
+    let multi=0, growth=0, ranked=0, paid=0, checked=0;
+    for (const code of codes) {
+      const a=archive(code,at);
+      if (a.rows.length>=2) multi++;
+      if (a.yoy!=null) growth++;
+      if (a.rank!=null) ranked++;
+      if (a.sum!=null) paid++;
+      const news=desk.feed?.news?.[code];
+      if (!news) continue;
+      if (at===day+'T23:59') checked++;
+      const titles=news.rows.filter(r=>r.day+'T23:59'<=at && supplyRisk.test(r.title));
+      if (titles.length) links.push(`<a class="more" href="#company/${code}">${esc(stocks[code].name)} · ${titles.length} 条</a>`);
+    }
+    coverageAt=at;
+    coverageHtml=`<details id="co-coverage"><summary>主板资料覆盖 · ${links.length?`${links.length} 家涉及限售或减持标题`:'限售与减持待核'}</summary>
+      <p>研究日 ${codes.length} 家中，所选时点有多期摘要 ${db.quality?multi:'未核'} 家，净利润同比可算 ${db.quality?growth:'未核'} 家，PE 分位可算 ${desk.bookDates?.length && db.quality && at.slice(11)>='15:00'?ranked:'未核'} 家，近一年观察到除息 ${db.cash?paid:'未核'} 家。</p>
+      <p>${checked?`近七日公告已查 ${checked} 家。`:'完整公告范围未核。'}仅列标题线索，含计划、进展和终止，点公司查看事件日历。</p><div class="actions">${links.join('')}</div></details>`;
+    return coverageHtml;
+  }
+
+  function etfs(at) {
+    const funds = desk.allocation?.funds || [];
+    if (funds.length!==2) return '<p>ETF 同期行情未核。</p>';
+    const other = new Map(funds[1].rows.map(([d,p])=>[d,p]));
+    const pairs = funds[0].rows.filter(([d,p])=>d+'T15:00'<=at && p>0 && other.get(d)>0).slice(-61);
+    if (pairs.length<2) return '<p>ETF 同期价格样本不足。</p>';
+    const first=pairs[0][0], last=pairs.at(-1)[0];
+    const ratios=pairs.map(([d,p])=>[p/pairs[0][1],other.get(d)/other.get(first)]);
+    const labels = [...funds.map(f=>esc(f.name)),'各半持有'];
+    const results = labels.map((label,i)=>{
+      let peak=1, low=0, value;
+      for (const pair of ratios) {
+        value=i===2?(pair[0]+pair[1])/2:pair[i];
+        peak=Math.max(peak,value);
+        low=Math.min(low,value/peak-1);
+      }
+      return [label,pct((value-1)*100),pct(low*100)];
+    });
+    return table('ETF 同期价格对照',['ETF 配置','价格变化','最大回撤'],results)+
+      `<p class="note">${first} 至 ${last}，${pairs.length} 个共同收盘。各半按期初等金额持有，不调仓。只比较价格，未计分红、费用和整手限制。${at===day+'T23:59'?'<a class="more" href="#allocation">试算定投与再平衡</a>':''}</p>`;
+  }
+
+  function calendar(s,at,code) {
+    const date=at.slice(0,10), upcoming=[], history=[];
+    for (const r of s.rows) {
+      if (!['公告','分红'].includes(r.type)) continue;
+      const title = r.title || r.period.slice(0,4)+' 年末期分红';
+      history.push([r.published,`${esc(title)} · ${esc(r.stage)} · ${link(r.url,'原文')}`]);
+      if (r.stage==='实施公告' && r.register) {
+        for (const [k,label] of [['register','登记'],['ex','除息'],['pay','派息']]) {
+          if (r[k]>=date) upcoming.push([r[k],`${esc(title)} · ${label}安排`]);
+        }
+      } else if (r.type==='公告' && r.period>=date && supplyRisk.test(title) && !/终止|取消|未通过/.test(r.stage)) {
+        upcoming.push([r.period,`${esc(title)} · ${esc(r.stage)}，执行待核`]);
+      }
+    }
+    const news=desk.feed?.news?.[code];
+    const risks=[];
+    for (const r of news?.rows || []) {
+      if (r.day+'T23:59'>at || !(supplyRisk.test(r.title) || /分红|分派|业绩预告|停牌|复牌|风险警示|处罚|立案|担保/.test(r.title))) continue;
+      const stage=/终止|取消|未通过/.test(r.title)?'终止或取消':/完成|届满|结果/.test(r.title)?'结果披露':
+        /实施公告/.test(r.title)?'实施安排':/预披露|预案|拟|草案/.test(r.title)?'计划披露':'进度待核';
+      risks.push([r.day,`${stage} · <a target="_blank" rel="noopener noreferrer" href="${esc(r.url)}">${esc(r.title)}</a>`]);
+    }
+    const list = items => items.map(([d,text])=>`<li><b>${d}</b><span>${text}</span></li>`).join('');
+    upcoming.sort((a,b)=>a[0].localeCompare(b[0]));
+    const checked = at===day+'T23:59' && news;
+    const brief = upcoming.length ? `${upcoming[0][0]} 起有 ${upcoming.length} 项安排` : risks.length ? `${risks.length} 条公告线索` : '后续安排待核';
+    return `<details id="co-calendar"><summary>事件日历 · ${brief}</summary>
+      <ol class="co-time">${list(upcoming)}</ol><p>只列已披露的今日及后续安排，实际执行和到账待核。</p>
+      <h3>解禁、减持与其他风险</h3><p class="note">${checked?`${esc(news.source)}，${esc(desk.feed.start)} 至 ${day}。`:'所选时点的完整公告清单未核。'}仅按已收录标题识别，日期为披露日，数量、执行日与完成情况须查原文。</p>
+      ${risks.length?`<ol class="co-time">${list(risks.sort().reverse())}</ol>`:'<p>解禁、减持等事项未核。</p>'}
+      ${history.length?`<h3>已知事项的最近披露</h3><ol class="co-time">${list(history.sort().reverse())}</ol>`:''}</details>`;
+  }
+
+  function longTerm(s,at,code) {
+    const a=archive(code,at), r=a.latest;
+    const ratio = v=>pct(v==null?null:v*100);
+    const yi = v=>fmt(v==null?null:v/1e8);
+    const years=a.rows.filter(v=>v.period.endsWith('12-31') && v.net!=null).slice(0,5);
+    const profits=years.map(v=>v.net);
+    const cycle=years.length>=3?`${years.at(-1).period.slice(0,4)}–${years[0].period.slice(0,4)} 年的 ${years.length} 份年报，净利润从最低 ${yi(Math.min(...profits))} 亿到最高 ${yi(Math.max(...profits))} 亿，亏损 ${profits.filter(v=>v<0).length} 期。`:'不足三份有效年报，盈利区间未核。';
+    const count=a.samples.length;
+    const value=count?`${a.samples[0][0]} 至 ${a.samples.at(-1)[0]} 共 ${count} 个可比收盘。`:'无可比历史收盘。';
+    const end=db.cash?.end && db.cash.end<at.slice(0,10)?db.cash.end:at.slice(0,10);
+    const cashNote=db.cash?`通达信权息档截至 ${end}，仅合计近 365 日观察到的税前除息，可能漏项。`:'权息档未核。';
+    return `<div class="panel pad" id="co-long"><h3>长期观察 · ${esc(stocks[code].name)}<small>${r?`${quarter(r.period)} · ${r.published} 披露`:'历史财报未核'}</small></h3>
+      <div class="metrics">${metric('净利润同比',pct(a.yoy))}${metric('累计 ROE',ratio(r?.roe))}${metric('滚动 PE 分位',pct(a.rank))}${metric('近一年除息（元/股）',fmt(a.sum,4))}</div>
+      <p class="note">${cashNote}</p>
+      ${calendar(s,at,code)}
+      <details><summary>逐期财报与经营质量 · ${a.rows.length?`${a.rows.length} 期`:'未核'}</summary>
+      ${r?table('历史财报摘要',['报告期','披露日','净利润（亿）','累计 ROE','毛利率','净利率','主营收入（亿）','经营现金 / 净利','负债率','滚动 EPS'],a.rows.map(v=>[quarter(v.period),v.published,yi(v.net),ratio(v.roe),ratio(v.gross),ratio(v.margin),yi(v.revenue),ratio(v.cfo),ratio(v.debt),fmt(v.eps,4)])):'<p>未取得该时点可见的历史摘要。</p>'}
+      <p>来自 BaoStock 历史快照，可能含事后修订。按披露日日终可见，年内累计未年化。净利润与下方归母口径有别，现金流和负债仅有少量样本。</p></details>
+      <details><summary>价值、成长、红利、周期与 ETF 对照</summary>
+      <p><b>价值</b>　滚动 PE ${fmt(a.pe)} 倍。${value}分位为此前有效倍数不高于当前的比例。历史用当日收盘前已披露的正滚动 EPS 和未复权收盘，最多 250 个市场日。股本变动会影响比较，银行另查普通股 PB。</p>
+      <p><b>成长</b>　净利润 ${yi(r?.net)} 亿，上年同期 ${yi(a.prior?.net)} 亿。主营收入同比 ${pct(change(r?.revenue,a.prior?.revenue))}，比较基数非正留缺。</p>
+      <p><b>红利</b>　近一年已观察除息 / 收盘价 ${pct(a.price>0 && a.sum!=null?a.sum/a.price*100:null)}。除息与派息分开，预案不计入，送转可能改变每股口径。</p>
+      ${a.cash.length?table('历史除息',['除息日','每股税前现金（元）'],a.cash.slice().reverse().map(([d,v])=>[d,fmt(v,5)])):''}
+      <p><b>周期</b>　${cycle}盈利高点可能压低 PE，区间未必覆盖完整周期。</p>${etfs(at)}</details></div>`;
   }
 
   const storageKey = code => 'company.v1.' + code;
@@ -338,7 +478,25 @@
 
   let at = day+(desk.feed?.updated ? 'T23:59' : 'T15:00');
   let renderedCode;
-  function render(message='') {
+  let loading;
+  async function render(message='') {
+    if (db.packedQuality) {
+      if (loading) return;
+      loading = true;
+      root.innerHTML = '<p role="status">正在展开多期财报…</p>';
+      try {
+        const bytes = Uint8Array.fromBase64 ? Uint8Array.fromBase64(db.packedQuality) :
+          Uint8Array.from(atob(db.packedQuality), c => c.charCodeAt(0));
+        const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+        db.quality = await new Response(stream).json();
+        delete db.packedQuality;
+      } catch {
+        root.innerHTML = '<p role="alert">无法展开多期财报，请用支持 gzip 解压的浏览器重开本页。</p><button type="button" class="more">重试</button>';
+        root.querySelector('button').onclick = () => render();
+        return;
+      } finally { loading = false; }
+      if (root.hidden) return;
+    }
     const {code} = desk;
     renderedCode = code;
     const base = db.companies[code];
@@ -361,8 +519,8 @@
     const covered = Object.keys(desk.feed?.reports || {}).filter(c => stocks[c]);
     const directory = covered.length && at === day+'T23:59' ? `<details><summary>已核财报 · ${covered.length} 家</summary>
       <div class="actions">${covered.map(c=>`<a class="more" href="#company/${c}">${esc(stocks[c].name)}</a>`).join('')}</div></details>` : '';
-    root.innerHTML = controls + directory + (auto || '') + (s.history.length ? financials(s,firm)+timeline(s,at)+industry(s)+valuation(s,firm,at) :
-      auto ? '<p class="note">尚无可逐期重放的完整三张表。</p>' : '<div class="panel pad"><h3>这一时点的公司资料未核</h3><p>暂无可见的财报、公告或行业材料，无法估值。可切换到已收录公司，或在下方补充本机资料。</p></div>') +
+    root.innerHTML = controls + longTerm(s,at,code) + coverage(at) + directory + (auto || '') + (s.history.length ? financials(s,firm)+timeline(s,at)+industry(s)+valuation(s,firm,at) :
+      auto || db.quality?.rows[code]?.some(r=>r[1]+'T23:59'<=at) ? '<p class="note">尚无可逐期重放的完整三张表。</p>' : '<div class="panel pad"><h3>这一时点的公司资料未核</h3><p>暂无可见的三表详录，可切换到已收录公司，或在下方补充本机资料。</p></div>') +
       importPanel(warning?null:local,base,warning);
     for (const button of root.querySelectorAll('[data-company]')) button.onclick = () => desk.go('company',button.dataset.company);
     const dateField = root.querySelector('#co-day');

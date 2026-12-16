@@ -2,6 +2,7 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const data = JSON.parse($('desk-data').textContent);
+  $('desk-data').textContent = '';
   const {day, stocks, dates, breadth: b} = data;
   const codes = Object.keys(stocks);
   const esc = v => String(v ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
@@ -19,16 +20,38 @@
     try { return JSON.parse(localStorage.getItem(key)) ?? fallback; }
     catch { notice('无法读取此浏览器中的部分记录，请检查本机存储。'); return fallback; }
   }
-  const read = (key, fallback) => load(keyPrefix + key, fallback);
+  // 账本和研究记录都是整本替换。保留本页首次读到的版本，避免旧窗口覆盖更新。
+  const originals = new Map();
+  function read(key, fallback) {
+    if (key !== 'journal' && key !== 'plans') return load(keyPrefix + key, fallback);
+    let raw;
+    try {
+      if (!originals.has(key)) originals.set(key, localStorage.getItem(keyPrefix + key));
+      raw = originals.get(key);
+      return raw === null ? fallback : JSON.parse(raw);
+    } catch {
+      notice('无法读取本机账本或研究记录，请检查浏览器存储。');
+      return raw;
+    }
+  }
   function save(key, value) {
-    try { localStorage.setItem(keyPrefix + key, JSON.stringify(value)); return true; }
+    try {
+      if ((key === 'journal' || key === 'plans') && originals.get(key) !== localStorage.getItem(keyPrefix + key)) {
+        notice('其他页面已更改记录，本次未覆盖。请刷新后核对再试。');
+        return false;
+      }
+      const raw = JSON.stringify(value);
+      localStorage.setItem(keyPrefix + key, raw);
+      if (originals.has(key)) originals.set(key, raw);
+      return true;
+    }
     catch { notice('浏览器未能保存这次修改，请先导出记录。'); return false; }
   }
   const holdings = load(ADV_KEY, {});
   let watch = followCodes(load(FOLLOW_KEY, {}));
-  const tracked = () => [...new Set([...Object.keys(holdings), ...watch])].filter(valid);
+  const tracked = () => [...new Set([...Object.keys(holdings), ...watch, ...(window.desk?.account?.()?.positions || []).map(p=>p.code)])].filter(valid);
   const views = [...document.querySelectorAll('.desk-tabs a')];
-  const marketViews = ['study','allocation','journal','lab'];
+  const marketViews = ['study','allocation','journal','lab','insights'];
   document.getElementById('lab-period')?.addEventListener('change', e => {
     for (const table of document.querySelectorAll('#lab [data-period]')) {
       table.hidden = table.dataset.period !== e.target.value;
@@ -36,7 +59,7 @@
   });
   $('desk-switch').onchange = e => { location.hash = views.find(a => a.dataset.view === e.target.value).hash; };
   const initial = tracked()[0] || data.candidates.find(c => valid(c) && data.feed.reports[c]) || codes[0];
-  const desk = window.desk = {...data, code:initial, methods, esc, read, save, go, holdings};
+  const desk = window.desk = {...data, code:initial, methods, esc, read, save, go, holdings, tracked};
   const metric = (title, value) => `<div><span>${title}</span><b>${value}</b></div>`;
 
   function graph(q) {
@@ -55,6 +78,38 @@
       <text x="6" y="118">${esc(dates[0].slice(5))}</text><text x="332" y="118" text-anchor="end">${esc(day.slice(5))}</text></svg>`;
   }
 
+  function trail() {
+    const code = desk.code, el = $('desk-trail');
+    const saved = load(FOLLOW_KEY, {})?.saved;
+    const matches = Array.isArray(saved) ? saved.filter(s => Array.isArray(s?.yes) && s.yes.includes(code)) : [];
+    const versions = read('plans', []);
+    const plans = Array.isArray(versions) ? versions.filter(p => p?.code === code) : [];
+    const account = desk.account(), trades = desk.tradeHistory(code);
+    const lots = account?.positions.filter(p => p.code === code) || [];
+    const qty = lots.reduce((n,p)=>n+p.qty,0), locked = lots.reduce((n,p)=>n+(p.date === day ? p.qty : 0),0);
+    const frozen = account?.pending[code] || 0, mark = account?.marks[code];
+    const position = desk.ledgerError ? '账本待核' : qty ? `账本 ${qty} 股` : trades.length ? '账本已清仓' : '账本未记成交';
+    const tags = [watch.includes(code) && '已关注', holdings[code] && '手动标持仓', plans.length && `研究 ${plans.length} 版`, position];
+    const timeline = data.tracking.map(({day:date,auction,samples,through,uncovered}) => {
+      const draft = load('ashare-picks:'+date, {});
+      const picked = Array.isArray(draft?.picks) && draft.picks.includes(code);
+      const a = auction[code], sample = samples[code];
+      const price = a === undefined ? '竞价缺档或无效' : a === null ? '竞价与日线待核' : `竞价 ${num(a)} 元`;
+      const coverage = !through ? '无跟踪档' : !sample ? '未采样' :
+        `<a href="盘中跟踪.html#${date}/${code}">${sample[2]?'轮巡':'固定'} ${sample[0]}/${sample[1]} 档 · 截至 ${esc(through)}</a>` +
+        (uncovered ? `，其后 ${uncovered} 档未覆盖` : '');
+      return `<p><b>${date.slice(5)}</b>　${price} · ${coverage}${picked ? ' · 复盘已勾选（草稿）' : ''}</p>`;
+    });
+    el.innerHTML = `<summary>我的记录　${tags.filter(Boolean).join(' · ')}</summary>` +
+      (matches.length ? `<p>发现页保存的筛选命中 ${matches.length} 次 · 最近保存 ${esc(matches[0].day)} ${esc(matches[0].title)}</p>` : '') +
+      (plans.length ? `<p>最近研究 · ${esc(plans.at(-1).asof)} ${esc(plans.at(-1).method)} · ${esc(plans.at(-1).state)} · ${esc(plans.at(-1).reason)}</p>` : '') +
+      (qty ? `<p>账本收盘 ${mark == null ? '待核' : num(mark)+' 元'} · T+1 锁定 ${locked} 股 · 待卖 ${frozen} 股 · 可再报卖 ${qty-locked-frozen} 股</p>` : '') +
+      trades.slice(-3).reverse().map(t=>`<p>${esc(t)}</p>`).join('') +
+      `<div class="actions"><a class="more" href="#plans/${code}">研究记录</a><a class="more" href="#journal/${code}">成交与持仓</a><a class="more" href="#risk/${code}">试算仓位</a></div>` +
+      timeline.join('') + `<p>关注、勾选和持仓标记只读当前浏览器。持股按个人流水重放，试算和 D1 模拟另算。</p>` +
+      `<p>后台按首采文件和行情档回看。关注变更需到<a href="盘中.html">盘中页交接代码</a>，固定名单不代表个人已交接。<a href="历史.html#mine/${code}">核对本股锁定文件与原预案</a></p>`;
+  }
+
   function overview() {
     const q = stocks[desk.code], f = data.flows[desk.code];
     const flow = f?.net;
@@ -65,13 +120,14 @@
     const interpretation = q.cross == null ? '' : q.cross ? '越过前 20 日盘中高点' :
       flat(q.high20) ? '持平前 20 日盘中高点' : '仍低于前 20 日盘中高点';
     const width = (count, label) => `<div><span>${label}</span><meter min="0" max="${b.n}" value="${count}"></meter><b>${(100 * count / b.n).toFixed(1)}%</b></div>`;
-    const focus = [...new Set([...tracked(), ...data.top])].filter(valid);
-    $('overview').innerHTML = `${desk.simStock(desk.code)}<div class="desk-plot">
+    const personal = tracked();
+    const focus = [...new Set([...personal, ...data.top])].filter(valid);
+    $('overview').innerHTML = `<details id="desk-trail"></details>${desk.simStock(desk.code)}<div class="desk-plot">
       <div><h2>${title}${interpretation ? `，<span>${interpretation}</span>` : ''}</h2><p>前 60 日最高收盘 <b>${num(q.high60)}</b><br>前 20 日盘中最高 <b>${num(q.high20)}</b></p>
       <a href="发现.html#stock/${desk.code}">查看日、周、月 K 线</a></div>
       <figure>${graph(q)}<figcaption>前复权收盘 · 缺日断开</figcaption></figure></div>
       <div class="metrics desk-returns">${[20,60,120,250].map(n => metric(`${n} 日涨跌`, signed(q['r'+n]))).join('')}</div>
-      <div class="desk-shortcuts actions"><button type="button" class="more pri" data-open="plans">记录研究理由</button>
+      <div class="desk-shortcuts actions"><a class="more pri" href="#insights/${desk.code}/trend">综合研究</a><button type="button" class="more" data-open="plans">记录研究理由</button>
       <button type="button" class="more" data-open="risk">试算仓位</button><button type="button" class="more" data-open="company">查公告与估值</button></div>
       <div id="plan-review"></div><div class="desk-pair">
         <div><h3>个股与同行</h3><dl>${[
@@ -86,7 +142,7 @@
         <p class="note">前 60 日收盘新高 ${b.high60} 只，${b.out60 == null ? '四榜未核' : `其中 ${b.out60} 只不在四榜`}；新低 ${b.low60} 只。</p>` : '<p>连续样本不足。</p>'}
         <a href="发现.html">查看全市场和行业</a></div></div>
       ${focus.length ? `<details><summary>当前浏览器的持仓、关注及当日候选</summary><div class="actions">${focus.map(c =>
-        `<button class="more" data-stock="${c}">${esc(stocks[c].name)} · ${holdings[c] ? '持仓' : watch.includes(c) ? '关注' : '候选'}</button>`).join('')}</div></details>` : ''}
+        `<button class="more" data-stock="${c}">${esc(stocks[c].name)} · ${holdings[c] ? '手动标持仓' : watch.includes(c) ? '关注' : personal.includes(c) ? '账本持仓' : '候选'}</button>`).join('')}</div></details>` : ''}
       <details><summary>指标口径与数据覆盖</summary><p>收盘新高比较此前 60 天收盘；盘中前高比较此前 20 天最高价。两者均不含当天。相对涨跌用同期收益减对应组中位数。区间涨幅和均线位置是两件事。</p>
       <p>走势卡的均线多头是 MA5 &gt; MA10 &gt; MA20；明日候选是收盘 &gt; MA5 &gt; MA10；因子研究还要求 MA10 &gt; MA20。历史版本和当前精度对照见<a href="明日.html">明日候选</a>。</p>
       ${data.errors.map(s => `<p class="note">${esc(s)}</p>`).join('')}</details>`;
@@ -104,6 +160,7 @@
       if (!result.saved) notice('浏览器没能保存关注，本次修改只在当前页面有效。');
       stockHeader();
       overview();
+      trail();
       document.dispatchEvent(new CustomEvent('desk:view', {detail:desk.view}));
       $('desk-watch').focus();
     };
@@ -119,6 +176,7 @@
     desk.view = selected.dataset.view;
     $('desk-switch').value = desk.view;
     const summary = desk.view === 'overview' && !target;
+    $('desk-brief').hidden = !summary;
     $('daily-desk').hidden = !summary;
     $('auto-research').hidden = desk.view !== 'plans';
     const individual = !summary && !marketViews.includes(desk.view);
@@ -127,11 +185,14 @@
       const active = a === selected;
       $(a.dataset.view).hidden = !active || summary;
       if (active) a.setAttribute('aria-current','page'); else a.removeAttribute('aria-current');
-      a.href = a.dataset.view === 'overview' ? '#overview' : `#${a.dataset.view}/${desk.code}`;
+      a.href = a.dataset.view === 'overview' ? '#overview' : a.dataset.view === 'insights' ? '#insights' : `#${a.dataset.view}/${desk.code}`;
     }
-    if (first || desk.code !== prev) {
+    if (first || desk.code !== prev || (desk.view === 'overview' && !summary)) {
       stockHeader();
       overview();
+      trail();
+    }
+    if (first || desk.code !== prev) {
       document.dispatchEvent(new CustomEvent('desk:stock', {detail:desk.code}));
     }
     document.dispatchEvent(new CustomEvent('desk:view', {detail:desk.view}));
@@ -153,6 +214,11 @@
   function choose(code) {
     results.hidden = true;
     query.value = '';
+    if (desk.view === 'insights') {
+      const key = location.hash.split('/')[2];
+      location.hash = `#insights/${code}/${['trend','flow','fundamentals','cases','methods'].includes(key) ? key : 'trend'}`;
+      return;
+    }
     go(marketViews.includes(desk.view) ? 'overview' : desk.view, code);
   }
   query.addEventListener('input', search);

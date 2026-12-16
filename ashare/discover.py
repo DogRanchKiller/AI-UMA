@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 
 import numpy as np
 import pandas as pd
 
-from . import bars, board, horizons, paths, patterns, recommend, sources, trend
+from . import bars, board, exchange_calendar, flow_audit, horizons, paths, patterns, sources, trend
 
 WINDOW = 20
 CHART = 20
@@ -27,10 +28,25 @@ def _snapshot(day, summary, industries, errors):
     x = x[x.close.gt(0) & x.volume.gt(0) & x.pct.notna()].copy()
     if x.empty:
         raise ValueError('无有效报价')
+    x['industry'] = x.industry.replace(['', '-'], np.nan)
+    industries = industries.replace(['', '-'], np.nan)
     fallback = x.industry.isna() & x.index.isin(industries.dropna().index)
     x['industry'] = x.industry.fillna(industries).fillna('')
-    label, flows = recommend._flow_snapshot(day, summary)
-    x['net'] = x.index.map(flows)
+    # 个股以研究日有效样本核对；不能因其他股票停牌或此后上市而抹掉当日净额。
+    audit = flow_audit.inspect(day, len(x))
+    batch = audit.close
+    flow = batch.source if not batch.issue else ''
+    x['net'] = batch.rows.net_main.reindex(x.index) if flow else np.nan
+    morning = {}
+    if audit.split:
+        am = audit.noon.rows.reindex(x.index)
+        turnover = batch.rows.amount.reindex(x.index) - am.amount
+        invalid = sources.invalid_splits(batch.rows, audit.noon.rows)
+        morning = am.net_main[turnover.gt(0) & x.net.notna() & ~x.index.isin(invalid)].dropna().to_dict()
+    try:
+        label = sources.saved_source(path.parent, x)
+    except OSError:
+        label = ''
     # 连涨按交易所昨收和按分取整的涨停价算，不拿涨停池替代价格判断。
     limit = patterns.upper_limit(x.preclose).where(x.preclose.gt(0))
     x['rise'] = (x.close.gt(x.preclose) & x.close.lt(limit)).where(limit.notna())
@@ -46,7 +62,8 @@ def _snapshot(day, summary, industries, errors):
     x['vol_ratio'] = x.vol_ratio.where(x.vol_ratio.gt(0))
     fields = ['name', 'industry', 'pct', 'close', 'vol_ratio', 'net', 'rise']
     rows = x[fields].astype(object).where(x[fields].notna(), None).T.to_dict('list')
-    return dict(rows=rows, fallback=int(fallback.sum()), flow=sources.FLOW_NAMES.get(sources.source_kind(label), ''),
+    return dict(rows=rows, fallback=int(fallback.sum()), flow=flow, morning=morning,
+                splitNote='' if morning else audit.reason or '缺有效同源分段',
                 quote='腾讯' if '腾讯' in label else '东财' if sources.source_kind(label) == '东财' else '本机收盘快照')
 
 
@@ -55,10 +72,18 @@ def _archive(day, summary):
     result = {'zt': None, 'lists': {}, 'complete': False}
     pool = folder / 'zt.csv'
     if pool.is_file() and 'zt' not in (summary.get('pool_missing') or []):
-        codes = pd.read_csv(pool, usecols=['code'], dtype={'code': str}).code
+        frame = pd.read_csv(pool, dtype={'code': str})
+        codes = frame['code']
         confirmed = len(codes) or pool.with_suffix('.empty').is_file()
         if confirmed and codes.fillna('').map(board.is_main).all() and codes.is_unique and len(codes) == summary.get('zt'):
             result['zt'] = codes.tolist()
+            # 只用当日池的行业，不能拿当前 info 分类或次日重建池回推龙头。
+            if not summary.get('source') and {'boards', 'industry'} <= set(frame):
+                levels = pd.to_numeric(frame.boards, errors='coerce')
+                sectors = frame.industry.fillna('').astype(str).str.strip()
+                if (levels.ge(1) & levels.mod(1).eq(0) & ~sectors.isin(['', '-'])).all():
+                    top = levels.groupby(sectors).transform('max')
+                    result['ladder'] = {c: [s, int(n), int(t)] for c, s, n, t in zip(codes, sectors, levels, top)}
     if (folder / 'picks.csv').is_file():
         picks = pd.read_csv(folder / 'picks.csv', usecols=['list', 'code'], dtype={'code': str})
         if (picks['list'].isin(patterns.PATTERNS).all() and picks.code.fillna('').map(board.is_main).all()
@@ -109,6 +134,13 @@ def build(info, *, through=None):
         calendar.update(s.get('missing_bar_days') or [])
         if s.get('previous_day'):
             calendar.add(s['previous_day'])
+    # 即使整日行情和摘要同时缺失，也保留对应交易日的空位。
+    cursor = date.fromisoformat(min(summaries))
+    while str(cursor) < last:
+        cursor = exchange_calendar.next_session(cursor)
+        if not cursor:
+            break
+        calendar.add(str(cursor))
     dates = sorted(d for d in calendar if d <= last)[-(WINDOW + CHART - 1):]
     industries = info.set_index('code').industry
     market, codes = {}, set()
@@ -124,6 +156,9 @@ def build(info, *, through=None):
         try:
             snap = _snapshot(day, summary, industries, errors)
             if snap:
+                previous = summary.get('previous_day')
+                if previous in dates and previous < day and str(exchange_calendar.next_session(date.fromisoformat(previous))) == day:
+                    snap['previous'] = previous
                 market[day].update(snap)
                 codes.update(snap['rows'])
         except (OSError, KeyError, ValueError):

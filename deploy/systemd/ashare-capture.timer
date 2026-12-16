@@ -1,0 +1,14 @@
+[Unit]
+Description=A-share minute sampling (242 slots per trading day)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 09:30..59:15 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 10:*:15 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 11:00..30:15 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 13,14:*:15 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 15:00:15 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

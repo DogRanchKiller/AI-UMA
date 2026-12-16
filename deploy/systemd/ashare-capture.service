@@ -1,0 +1,11 @@
+[Unit]
+Description=A-share minute snapshot
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/ashare/app
+Environment="ASHARE_HOME=%h/ashare/state" TZ=Asia/Shanghai
+UMask=0077
+ExecStart=%h/ashare/venv/bin/python -X utf8 -m ashare.minute capture
+TimeoutStartSec=55s
+TimeoutStopSec=3s

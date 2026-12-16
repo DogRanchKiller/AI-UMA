@@ -139,6 +139,15 @@ def test_touch_coverage_note_reports_five_four_five_days_by_tier(days):
     assert note in report.relay_section(rel)
     assert note in web.relay_section(rel)
 
+    # 补齐昨二板缺的当日快照后，三档都可核五天，两个版本都只显示短句。
+    market = pd.read_csv(paths.day_dir(D) / 'market.csv', dtype={'code': str})
+    missing = _market(('sh600032', '乙', 2.))
+    days(D, 'market', market.to_dict('records') + missing)
+    rel = relay.build(E, cal, traded)
+    assert [tier['touch_days'] for tier in rel['window']] == [5, 5, 5]
+    for text in (report.relay_section(rel), web.relay_section(rel)):
+        assert '各档实际可核天数均为 5 天。' in text and '各档实际可核天数为首板' not in text
+
 
 def test_broken_top_lists_day_before_yesterday_leaders_that_broke(days):
     days(E, 'summary', {'day': E, 'ladder': {'5': 1, '2': 3}, 'pool_source': {'zt': '东财'}})

@@ -33,11 +33,15 @@
 
   function account() {
     const a = d.account();
-    if (!a) return `<p class="note"><a href="#journal">我的持仓</a>　${d.read('journal',[])?.length ? '账本未能核算，请检查成交归因。' : '本机暂无成交记录'}</p>`;
+    if (!a) return `<p class="note"><a href="#journal">我的持仓</a>　${d.ledgerError ? '账本未能核算，请检查成交归因。' : '本机暂无成交记录'}</p>`;
     if (!a.positions.length) return `<p><a href="#journal">我的账本</a>　现金 ${fmt(a.cash)} 元 · 空仓</p>`;
+    const heading = `<h3>我的持仓 <small><a href="#journal">持仓变化与组合风险</a></small></h3>`;
+    const summary = `<p>${new Set(a.positions.map(r=>r.code)).size} 只 · 现金 ${fmt(a.cash)} 元 · ${a.equity == null ? '总资产待核' : `持仓占总资产 ${percent(100*(a.equity-a.cash)/a.equity)}`}</p>`;
+    if (cfg === defaults || a.equity == null) return heading + summary +
+      `<p class="note">${a.equity == null ? '缺收盘价，请在账本补齐。' : '未设置个人试算情景。保存概览中的假设后，可对比持仓加减一手。'}</p>`;
     let result;
     try { result = d.accountRisk(a,cfg); }
-    catch (error) { return `<p><a href="#journal">持仓待核</a>　${esc(error.message)}</p>`; }
+    catch (error) { return heading + summary + `<p>试算待核：${esc(error.message)}</p>`; }
     const {rows,total,equity} = result;
     const line = rows.map(({before:p,add,cut}) => {
       const hit = p.value*10000 <= p.cost*(10000-Math.round(cfg.fall*100));
@@ -47,7 +51,7 @@
         <td>${money(p.stressLoss)}</td><td>${action(add)}${add.why.length?' · '+esc(add.why.join('、')):''}</td>
         <td>${cut ? `${cut.q} 股 · ${action(cut)}` : '无可卖股数'}</td></tr>`;
     });
-    return `<h3>我的持仓 <small><a href="#journal">本机成交账本</a></small></h3>
+    return `${heading}${summary}<p class="note">以下套用已保存的四榜假设：计划跌 ${cfg.fall}%，压力跌 ${cfg.gap}%，单股上限 ${fmt(cfg.cap)} 元。不是原始退出条件。</p>
       ${metrics([['持仓浮盈亏',money(total.value-total.cost)],['最大单股占净值',percent(100*Math.max(...rows.map(x=>x.before.value))/equity)],
         ['计划情景损失',money(total.plan)],['压力情景损失',money(total.stress)]])}
       <details><summary>${rows.length} 只持仓 · 资金、跌幅和加减仓对比</summary>

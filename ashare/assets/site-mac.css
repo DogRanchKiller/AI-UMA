@@ -6,7 +6,12 @@
 .views a[data-v="体检"]{--tile:#30b0c7}.views a[data-v="规则"]{--tile:#8e8e93}.views a[data-v="模拟"]{--tile:#bf5af2}
 .views a[data-v="因子"]{--tile:#0066cc}
 .views a[data-v="发现"]{--tile:#147992}
+.views a[data-v="个股分析"]{--tile:#7551bd}
 .views a[data-v="决策"]{--tile:#4260bd}
+.views a[data-v="行情问答"]{--tile:#147992}
+.views a[data-v="消息中心"]{--tile:#0066cc}
+.views a[data-v="盘中跟踪"]{--tile:#5e5ce6}
+.views a[data-v="自动运行"]{--tile:#018578}
 @media (min-width:641px) and (hover:hover) and (pointer:fine){
 html{scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.26) transparent}
 .tbl,.hchart,.site,.side-toc{scrollbar-width:thin}
@@ -96,7 +101,7 @@ html{scrollbar-color:rgba(0,0,0,.26) transparent}
 .more-views summary::before{font-size:17px;line-height:24px}
 .tool-list{top:auto;bottom:calc(100% + 8px);right:max(10px,env(safe-area-inset-right));max-height:calc(100dvh - 130px - env(safe-area-inset-bottom))}
 .site .side-toc a{padding-block:12px}}
-@media (min-width:1240px),(min-width:800px) and (hover:hover) and (pointer:fine){
+@media (min-width:800px){
 .site .brand{font-size:16px;margin:0 10px 16px}
 .site .views>a,.more-views summary,.site .tool-list a{justify-content:flex-start;min-height:36px;gap:10px;padding:7px 8px;font-size:14px}
 .more-views summary{border-radius:var(--r2)}
@@ -130,3 +135,18 @@ html{scrollbar-color:rgba(0,0,0,.26) transparent}
 .site .brand{font-size:15px}
 .site .views>a,.more-views summary{font-size:12px}
 html{scroll-padding-bottom:calc(var(--tab) + 8px + env(safe-area-inset-bottom,0px))}}
+.skip-content{position:fixed;z-index:1000;top:8px;left:12px;padding:10px 16px;background:var(--panel);color:var(--accent);border:1px solid var(--line2);border-radius:var(--r2);font:inherit}
+.skip-content:not(:focus){transform:translateY(-160%)}
+.wrap :is(.hist a,.note a),.hist-wrap p a,.wrap footer a,#rules a[data-v],.desk :is(p,td,li) a,dialog.card a{display:inline-flex;align-items:center;min-height:28px}
+.wrap .hist a{min-width:36px;justify-content:center}
+.wrap :is(th,td){font-variant-numeric:tabular-nums}
+.wrap .tbl[data-kb]{overscroll-behavior-inline:contain;scrollbar-color:var(--text3) transparent}
+.wrap .tbl[data-kb]:focus-visible{outline:2px solid var(--accent)}
+dialog.card{overscroll-behavior:contain;scroll-padding-block:74px 18px}
+dialog.card .card-top{position:sticky;top:0;z-index:4;background:var(--panel);padding-block:8px}
+@media (pointer:coarse){
+.site :is(.views>a,.tool-list a,.side-toc a,.more-views summary,.toc-btn),.wrap :is(.pick-hit,.stock-name,.all-columns,.check,.more,summary,.actions a,.hist a,.note a,footer a),.hist-wrap p a,#rules a[data-v],.desk :is(p,td,li) a,dialog.card :is(.more,a,.x){min-height:44px}
+.wrap :is(.pick-hit,.hist a),dialog.card .x{min-width:44px}
+.wrap :is(.all-columns,.check){align-items:center}
+.wrap :is(input[type=search],input[type=number],input[type=text],textarea,select){font-size:16px}
+}

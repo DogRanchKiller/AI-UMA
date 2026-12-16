@@ -1,16 +1,26 @@
 import json
+from datetime import datetime
 
 import pytest
 import requests
 
-from ashare import decision_feed as feed
+from ashare import decision_feed as feed, strategy_review, daily, discover
 
 
 DAY = '2026-12-11'
 CODE = 'sh600356'
 
 
+class Clock(datetime):
+    stamp = DAY+'T20:50'
+
+    @classmethod
+    def now(cls, tz=None):
+        return datetime.fromisoformat(cls.stamp).replace(tzinfo=tz)
+
+
 def test_backup_snapshot_and_isolation(tmp_path, monkeypatch):
+    monkeypatch.setattr(feed, 'datetime', Clock)
     monkeypatch.setattr(feed.paths, 'DATA', tmp_path)
     monkeypatch.setattr(feed.time, 'sleep', lambda _: None)
     monkeypatch.setattr(feed.sources, 'qq_lines', lambda _: [(CODE, [''] * 20)])
@@ -52,6 +62,37 @@ def test_backup_snapshot_and_isolation(tmp_path, monkeypatch):
     path = tmp_path / 'decision' / (DAY + '.json')
     path.write_text(json.dumps(dict(result, day='2026-12-14')), encoding='utf-8')
     assert not feed.read(DAY)['reports']
+
+
+def test_late_feed_and_repeated_sealed_run_preserve_evidence(tmp_path, monkeypatch):
+    monkeypatch.setattr(feed.paths, 'DATA', tmp_path)
+    monkeypatch.setattr(feed, 'datetime', Clock)
+    monkeypatch.setattr(feed.allocation, 'build', lambda day: {'funds':[]})
+    monkeypatch.setattr(feed.net, 'get_json', lambda *a,**kw:{'stockList':[]})
+    data = dict(desk=dict(day=DAY,stocks={}),market={DAY:dict(lists={})},dates=[DAY])
+    log=[]
+    batch=feed.refresh(data,log.append)
+    plan=dict(day=DAY,rows=[],sealed=DAY+'T20:51',dataTime=batch['updated'])
+    folder=tmp_path/'decision'
+    path=folder/'D1/plans/2026-12-14.json'
+    daily._write_text(json.dumps(plan),path)
+    study=dict(autoResearch=dict(day=DAY,source=batch['updated'],groups={'观察':['原始']}),fallback=False,simulation=dict(plan=plan))
+    strategy_review.save(study)
+    before={p:p.read_bytes() for p in [folder/f'{DAY}.json',folder/f'research/{DAY}.json',path]}
+    for stamp in (DAY+'T21:15','2026-12-14T21:18'):
+        monkeypatch.setattr(Clock,'stamp',stamp)
+        assert feed.refresh(data,log.append) is None
+        study['autoResearch']['groups']={}
+        strategy_review.save(study)
+    assert {p:p.read_bytes() for p in before}==before
+    assert {json.loads(p.read_bytes())['updated'] for p in (folder/'supplements'/DAY).glob('*.json')}=={DAY+'T21:15','2026-12-14T21:18'}
+    monkeypatch.setattr(daily, 'log', log.append)
+    monkeypatch.setattr(daily, 'load_info', lambda:None)
+    monkeypatch.setattr(discover, 'build', lambda _:data)
+    monkeypatch.setattr(feed.sys, 'argv', ['decision_feed'])
+    monkeypatch.setattr(feed, 'refresh', lambda *_:pytest.fail('无今日行情不能重采历史'))
+    with pytest.raises(ValueError,match='跳过旧日'):
+        feed.main()
 
 
 def test_wrong_codes_and_partial_bulletins(monkeypatch):

@@ -3,7 +3,7 @@ import json
 from collections import Counter
 from html import escape
 
-from . import daily, decision_auto, paths
+from . import daily, decision_auto, decision_feed, paths
 
 
 METHODS = ('短线接力', '波段趋势', '均值回归', '事件驱动', '成长投资', '价值投资', '红利投资', '指数配置')
@@ -77,6 +77,15 @@ def save(study):
     if not result or not result['source'] or study['fallback']:
         return
     path = paths.DATA / 'decision' / 'research' / f"{result['day']}.json"
+    at = decision_feed.batch_time(result['source'])
+    plan = study.get('simulation', {}).get('plan', {})
+    if not at or str(at.date()) != result['day']:
+        return
+    if plan.get('sealed'):
+        if result['source'] != plan.get('dataTime'):
+            return
+        if path.is_file() and json.loads(path.read_bytes()).get('source') == result['source']:
+            return
     try:
         daily._write_text(json.dumps(result, ensure_ascii=False, allow_nan=False), path)
     except (OSError, ValueError) as exc:

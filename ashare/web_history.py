@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from datetime import datetime
+import json
+import re
 
 from . import duel, paths, report, sources, user_picks, viz
 
@@ -155,8 +157,26 @@ def _mine(m: dict | None) -> str:
 
 def shared(page):
     """线上打包和外部复制共用；已揭晓的独立名单只留本机。"""
-    before, marker, tail = page.partition(LOCAL_START)
-    return before + tail.partition(LOCAL_END)[2] if marker else page
+    parts = page.split(LOCAL_START)
+    return parts[0] + ''.join(part.partition(LOCAL_END)[2] for part in parts[1:])
+
+
+def stable_shared(page):
+    """只在核对批次时忽略打包后回写的两项结果及生成时间。"""
+    page = re.sub(r'<p class="meta">生成于 \d\d-\d\d \d\d:\d\d</p>', '', page, count=1)
+    page = re.sub(r'<tr><td class="name">(?:线上页推送|数据备份)<small>.*?</tr>', '', page, flags=re.S)
+    marker = '<script type="application/json" class="v3-data">'
+    links = page.partition('id="links-3d"')[2].partition(marker)[2].partition('</script>')[0]
+    if not links:
+        return page
+    model = json.loads(links)
+    label = '电脑端的数据链路：数据源、计划任务和结果，断了的标红'
+    original = viz.block('links-3d', model, label)
+    model.pop('generated',None)
+    for node in model['nodes']:
+        if node['id'] in ('online','backup'):
+            node.update(state='idle',detail='')
+    return page.replace(original, viz.block('links-3d', model, label), 1)
 
 
 def _return(v):
@@ -350,7 +370,8 @@ def history_page(rows: list[dict], status: dict, generated: datetime, themes_ok:
                  slots: dict | None = None, mine: dict | None = None, match: dict | None = None) -> str:
     """复盘/历史.html：数据链路、运行状态、我的挑选、每天的情绪和涨停跌停、能打开的历史复盘。
     themes_ok：最近一次复盘那天的题材文件在不在（None = 不知道）；slots 见 run_status.day_slots，mine 见 user_picks.review。"""
-    from .web import _doc, _section, nav
+    from . import assets, plan_review
+    from .web import _doc, _json, _section, nav
 
     span = f'{rows[0]["day"]} 到 {rows[-1]["day"]}，{len(rows)} 个交易日' if rows else '还没有'
     last = rows[-1] if rows else {}
@@ -370,13 +391,20 @@ def history_page(rows: list[dict], status: dict, generated: datetime, themes_ok:
     research = ('<p><a class="local" href="因子研究.html">因子研究中心</a>　'
                 '<span class="note">同日对照 · 市场环境 · 人机归因</span></p>'
                 if (paths.REPORTS / '因子研究.html').is_file() else '')
+    review = ''
+    if rows and paths.HOME == paths.ROOT:
+        batches = plan_review.recent([r['day'] for r in rows], generated)
+        if batches:
+            review = ('<div id="plan-history" class="plan-review"></div>'
+                      f'<style>{assets.text("plan-review.css")}</style>'
+                      f'<script>{assets.text("plan-review.js")}\nplanReview.history({_json(batches)});</script>')
     body = [f'<header class="top"><div><h1>历史复盘</h1><p>{span}</p></div>'
             f'<p class="meta">生成于 {generated:%m-%d %H:%M}</p></header>',
             _section('days', '每天的情绪', _hist_chart(rows) + _hist_table(rows)
                      + '<details class="history-3d"><summary>查看立体走势</summary>'
                      + viz.block('days-3d', viz.bars(rows), '每天涨停、炸板、跌停家数，立体柱子') + '</details>' if rows else
                      '<p class="empty">还没有整理过的交易日。</p>'),
-            _section('mine', '我的挑选', _mine(mine), '晚上锁定的票后来怎么样'),
+            _section('mine', '我的挑选', LOCAL_START + review + _mine(mine) + LOCAL_END, '晚上锁定的票后来怎么样'),
             LOCAL_START + _section('duel', '人机选股', research + _duel(match), '次日开盘至第 2 天收盘 · 已扣费') + LOCAL_END,
             _section('links', '数据链路', viz.block('links-3d', links, '电脑端的数据链路：数据源、计划任务和结果，断了的标红'),
                      '蓝为正常，黄为注意，红为断线，灰为未使用'),

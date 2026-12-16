@@ -17,6 +17,10 @@
 .sim-summary>p{color:var(--text2);font-size:14px;line-height:1.6}
 .sim-summary>p.note{padding:8px 0}
 .sim-stock{margin-bottom:14px}
+#desk-trail{margin:0 0 14px;padding:0;border-block:1px solid var(--line);line-height:1.6;font-variant-numeric:tabular-nums}
+#desk-trail summary{min-height:44px}
+#desk-trail p a{display:inline-block;line-height:30px}
+#desk-trail[open]{padding-bottom:8px}
 .desk .sim-stock details{margin:0;padding-top:0;border:0;border-bottom:1px solid var(--line)}
 .desk .sim-row summary>span{display:inline-flex;width:calc(100% - 22px);align-items:baseline;gap:8px;font-size:15px}
 .desk .sim-row small{font-size:12px;font-weight:400;color:var(--text3)}
@@ -97,7 +101,13 @@
 #lab .panel+.panel{margin-top:20px}
 #lab p{font-size:14px;color:var(--text2);line-height:1.65;margin:9px 0}
 #lab :is(.note,details p){font-size:13px}
-#lab summary{min-height:44px;line-height:1.7}
+#lab summary{min-height:44px;line-height:1.6;padding:11px 0;cursor:pointer}
+#lab details{margin:0;border-top:1px solid var(--line);padding:0}
+#lab details[open]>summary{color:var(--accent);font-weight:600}
+#lab details[open]{padding-bottom:10px}
+#lab .lab-lead>p{color:var(--text);text-wrap:pretty}
+#lab .panel.pad{padding:16px}
+#lab .tbl[data-kb] tr>:first-child{position:sticky;left:0;background:var(--panel);max-width:38vw;white-space:normal;z-index:1}
 #lab .lab-brief :is(td,th){padding:9px 6px}
 #lab .lab-brief th:first-child{text-align:left}
 #lab .lab-brief tbody th{color:var(--text);font-weight:500;background:none;position:static}
@@ -147,6 +157,14 @@
 .desk details summary::marker{color:var(--text3)}
 .desk details[open]>summary{margin-bottom:6px}
 .desk details>p{margin:6px 0;color:var(--text2);font-size:13px}
+.desk .sim-execution{font-variant-numeric:tabular-nums}
+.desk .sim-execution summary{min-height:44px;line-height:1.65}
+.sim-execution>summary span{display:inline-block;max-width:100%}
+.desk .sim-execution>p{font-size:14px;line-height:1.65;margin:9px 0}
+.sim-execution>p b{color:var(--text)}
+.desk .sim-execution>p:last-of-type{font-size:13px}
+.desk .sim-execution>details{margin-top:4px;padding:0;border:0}
+.desk .sim-execution>details summary{color:var(--accent)}
 .desk .note,.desk footer{font-size:13px;line-height:1.65}
 .desk footer.note{border-top:1px solid var(--line);padding-top:14px;margin-top:30px}
 .desk-plot{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);align-items:center;gap:22px;border-radius:var(--r);background:var(--panel);padding:20px 22px;border:1px solid var(--line)}

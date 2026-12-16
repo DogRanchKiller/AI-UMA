@@ -2,6 +2,7 @@
 // —— 线上版：data.json 用密码加密（online.seal），这里一步步对着解开 ——
 const UTF8 = new TextEncoder(), KEY_STORE = 'ashare-live-key';
 function b64(s) {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(s);
   const text = atob(s), bytes = new Uint8Array(text.length);
   for (let i = 0; i < bytes.length; i++) bytes[i] = text.charCodeAt(i);
   return bytes;
@@ -282,7 +283,7 @@ async function route() {
     msg.innerHTML = esc(text) + ' <button type="button" class="btn" id="view-retry">再试一次</button>';
   };
   // 有旧内容时先留着，取到新版再换；没有才显示「正在取」
-  if (S.view !== v) { frame(false); msg.textContent = '正在取「' + v + '」…'; }
+  if (S.view !== v) { frame(false); msg.textContent = `正在打开${v}…` + (['发现','个股分析'].includes(v) ? ' 首次需下载并解密全市场行情，可先切换栏目。' : ''); }
   const key = S.key, version = S.data?.pages_v;
   const current = () => S.ready && key === S.key && viewName() === v && version === S.data?.pages_v;
   let pages;
@@ -291,7 +292,7 @@ async function route() {
   } catch (e) {
     if (!current()) return;
     if (e.message === 'old' && !S.dataBusy) await reloadData();
-    if (current()) fail(pagesWhy(e) + '。');
+    if (current()) fail(window.navigator?.onLine === false ? '网络已断开，恢复连接后会自动重试。' : pagesWhy(e) + '。');
     return;
   }
   if (!current()) return;
@@ -323,6 +324,11 @@ if (CFG.online) {
     }
   });
   addEventListener('hashchange', () => { if (S.ready) route(); });
+  addEventListener('online', async () => {
+    if (!S.ready || !$('view-retry')) return;
+    await reloadData();
+    if ($('view-retry') && S.ready) route();
+  });
   $('view').addEventListener('click', e => {
     if (e.target.id === 'view-retry') { S.pagesStale = true; route(); }
   });

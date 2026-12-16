@@ -46,7 +46,8 @@ def md_html(md: str) -> tuple[str, str, list[tuple[str, str]]]:
             head = ''.join(f'<th scope="col"{" class=name" if i == 0 else ""}>{_inline(c)}</th>' for i, c in enumerate(cells[0]))
             trs = ''.join('<tr>' + ''.join(f'<td{" class=name" if i == 0 else ""}>{_md_cell(c)}</td>'
                                            for i, c in enumerate(r)) + '</tr>' for r in body)
-            out.append(f'<div class="tbl"><table><thead><tr>{head}</tr></thead><tbody>{trs}</tbody></table></div>')
+            kind = ' audit-checks' if cells[0] == ['模块','结果','明细'] else ''
+            out.append(f'<div class="tbl{kind}"><table><thead><tr>{head}</tr></thead><tbody>{trs}</tbody></table></div>')
             table.clear()
 
     for line in md.splitlines():
@@ -92,6 +93,8 @@ def doc_page(kind: str, md: str, generated: datetime) -> str:
     """复盘/体检.html、复盘/规则.html：checkup 写的 Markdown 换成网页，内容一字不改；二级标题进侧边栏的「本页」。"""
     from .web import _doc, _e, nav
 
+    if kind == '自动运行':
+        md = md.replace('\n### ', '\n## ')
     title, html, toc = md_html(md)
     title = title or kind
     if kind == '体检' and toc:

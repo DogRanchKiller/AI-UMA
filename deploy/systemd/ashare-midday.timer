@@ -1,0 +1,10 @@
+[Unit]
+Description=A-share midday snapshot
+
+[Timer]
+Unit=ashare@midday.service
+OnCalendar=Mon..Fri *-*-* 11:35:00 Asia/Shanghai
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

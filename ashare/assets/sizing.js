@@ -11,11 +11,7 @@
   const name = c => c === 'demo' ? '假设个股' : (stock(c).name || c);
   const minPrice = (p, bp) => Math.max(1, Math.round(p * (10000 - bp) / 10000));
 
-  // 金额内部一律为分。各费项分别四舍五入；合并卖出只算一单。
-  function fee(amount, sell = false) {
-    return amount ? Math.max(500, Math.round(amount / 4000)) + Math.round(amount / 100000)
-      + (sell ? Math.round(amount / 2000) : 0) : 0;
-  }
+  const fee = tradeFee;
   function number(v, label, {whole = false, positive = false, optional = false, max = Infinity} = {}) {
     if (optional && empty(v)) return null;
     const x = Number(v), n = whole ? x : Math.round(x * 100);
@@ -225,10 +221,14 @@
     const basket = canTop && top.every(c => rows.has(c)) ? aggregate(top.map(c => rows.get(c).one)) : null;
     return {rows, cap, cash, basket};
   };
+  function accountCopy(acc) {
+    const by = Object.fromEntries(Object.entries(acc.marks || {}).map(([code,mark]) => [code,{mark}]));
+    return {...blank(), by, cash:acc.cash, peak:acc.peak, pending:acc.pending, sourceEquity:acc.equity,
+      rows:acc.positions.map(r => ({...r,type:'lot'}))};
+  }
   d.accountRisk = (acc, cfg) => {
     if (!acc.positions.length) return null;
-    const state = {...blank(), cash:acc.cash, pending:acc.pending, fall:cfg.fall, gap:cfg.gap,
-      rows:acc.positions.map(r=>({...r,type:'lot'}))};
+    const state = {...accountCopy(acc), fall:cfg.fall, gap:cfg.gap};
     const b = book(state, state.rows[0].code);
     if (acc.equity == null || Math.round(acc.equity * 100) !== b.equity) throw Error('账本净值和行情估值未对齐，请核对收盘价。');
     const rows = b.all.map(p => {
@@ -424,6 +424,77 @@
     return {summary, detail:html};
   }
 
+  function portfolioStress(rows, equity, ledger = false) {
+    const value = sum(rows, r => r.value);
+    const scenarios = [];
+    function shock(title, loss) {
+      const drop = Math.round(loss);
+      scenarios.push([title, money(drop), pct(drop,equity), money(equity==null?null:equity-drop)]);
+    }
+    shock('全仓跳空 −5%', value*.05);
+    shock('全仓下跌 10%', value*.10);
+    for (const [key,label] of [['sector','行业'],['theme','驱动']]) {
+      const largest = groups(rows,key).find(g => g.label);
+      if (largest) shock(`${label} · ${largest.label} 累计跌 15%`, largest.value*.15);
+    }
+    shock('最大持仓两日各跌 10%', Math.max(...rows.map(r => r.value))*.19);
+    const locked = sum(rows, r => r.blocked ? r.value : r.value-r.px*(r.qty-r.locked-r.frozen));
+    const dates = d.dates || [], obs = [];
+    const length = Math.min(60, Math.max(0,dates.length-1));
+    for (let i=dates.length-length; equity>0 && i<dates.length; i++) {
+      let change=0;
+      for (const r of rows) {
+        const p = stock(r.code).series || [];
+        if (!(p[i]>0 && p[i-1]>0)) { change=null; break; }
+        change += r.value*(p[i]/p[i-1]-1);
+      }
+      if (change != null) obs.push({date:dates[i],r:change/equity});
+    }
+    const worst = obs.reduce((w,x) => !w || x.r<w.r ? x : w,null);
+    const n = obs.length, mean = n ? sum(obs,x=>x.r)/n : null;
+    const sd = n>=10 ? Math.sqrt(sum(obs,x=>(x.r-mean)**2)/(n-1)) : null;
+    return `<details><summary>组合波动与压力情景 · ${n}/${length} 个可比日</summary>` +
+      metrics([['组合日波动',pct(sd,1)],['最差单日',worst ? pct(worst.r,1) : '—'],
+        ['下跌日',n ? `${obs.filter(x=>x.r<0).length} / ${n}` : '—'],['市值占净值',pct(value,equity)]]) +
+      note(`按${ledger ? '账本收盘' : '试算后'}各股市值占当前净值的比例，回看最近 ${length} 个市场日，现金收益按零。任一股缺相邻复权收盘即跳过，日波动为至少 10 日的样本标准差。${worst ? '最差日 '+worst.date+'。' : ''}不代表实际持仓收益。`) +
+      table(['价格情景','市值减少 · 元','占净值','余下净值 · 元'],scenarios) +
+      note(`${ledger ? '只计账本余股，待卖仍承担风险' : '假设试算及待买已成交'}，其他股票不动，未计额外卖费。各行独立，未知行业或驱动不参与分组。${ledger ? '' : '不可交易、'}当日锁定及待卖冻结合计约 ${money(Math.round(locked))} 元，流动性受限时可能无法按情景价退出。`) + '</details>';
+  }
+
+  function linkage(rows, equity) {
+    const linked = [];
+    for (let i=0; i<rows.length; i++) for (const other of rows.slice(i+1)) {
+      const r = rows[i], z = pair(r.code,other.code), w = z.worst;
+      linked.push({corr:z.corr, cells:[`${name(r.code)} / ${name(other.code)}`, z.n, z.corr?.toFixed(2) ?? '—',
+        z.n ? z.days : '—', pct(equity == null ? null : r.value + other.value, equity),
+        w ? `${w[2]} · ${pct(w[0],1)} / ${pct(w[1],1)}` : '—']});
+    }
+    if (!linked.length) return {summary:'单股无配对', html:''};
+    linked.sort((a,b) => (b.corr ?? -2) - (a.corr ?? -2));
+    const high = linked.filter(x => x.corr >= 0.7).length, gaps = linked.filter(x => x.corr == null).length;
+    return {summary:gaps === linked.length ? `联动待核 · ${gaps} 对` : `${high} 对高联动${gaps ? `，${gaps} 对待核` : ''}`,
+      html:`<details><summary>持仓联动 · ${linked.length} 对</summary>` +
+        table(['持仓对','同日样本','相关系数','同跌天数','合占净值','平均跌幅最深的同跌日'],linked.map(x => x.cells)) +
+        note('最近 20 个市场日按相邻复权收盘涨跌幅同日配对。缺日不跨越，少于 10 对或无波动不算相关系数。高联动指未取整相关系数 ≥ 0.70，仅作共振提示，不代表未来。各对可能重叠。') + '</details>'};
+  }
+
+  // 账本的股数和估值已经逐批核对，直接使用其手填优先的收盘价，不读取试算草稿。
+  d.ledgerRisk = (rows, equity) => {
+    const linked = linkage(rows, equity), grouped = [];
+    let leader = '';
+    for (const [key,title] of [['sector','行业'],['theme','驱动']]) {
+      for (const g of groups(rows,key)) {
+        if (key === 'sector' && g.label && !leader && equity > 0) leader = `${g.label} ${pct(g.value,equity)}`;
+        const members = rows.filter(r => r[key] === g.label).map(r => name(r.code));
+        grouped.push([`${title} · ${g.label || '未核'}`,members.join('、'),equity == null ? '—' : money(g.value),pct(g.value,equity)]);
+      }
+    }
+    return {summary:[leader || (equity == null ? '组合估值待核' : '行业待核'),linked.summary].join(' · '),
+      html:table(['集中度','持仓','市值 · 元','占净值'],grouped) +
+        note('按当前行业和买入所关联研究中的同名变量分别归组。余股各批变量缺失或不一致时驱动未核；同名不代表影响方向相同。未核合列，不表示已分散。') +
+        linked.html + (equity == null ? note('缺持仓收盘价，组合权重和压力情景待核。') : portfolioStress(rows,equity,true))};
+  };
+
   function accountView(b, a) {
     const {prior, total, rows} = a, equity = b.equity;
     const current = b.all.filter(r => r.qty || r.pending || r.sold);
@@ -444,6 +515,7 @@
     if (current.length) html += table(['实际与委托 · 试算前','持股','当日锁定','待卖','可再卖','待买','买单冻结','已售净损益'],current.map(r =>
       [name(r.code),r.qty,r.locked,r.frozen,r.free,r.pending,money(r.reserve),money(r.realized)]));
     if (!rows.length) return html;
+    html += portfolioStress(rows,equity);
     html += table(['试算后 · 含待买','股数','市值占比','计划退出','计划损失','压力退出','压力损失','两跌停损失'],rows.map(r =>
       [name(r.code),r.shares,pct(r.value,equity),money(r.plan),money(r.planLoss),money(r.stress),money(r.stressLoss),money(r.limitLoss)]));
     const grouped = [];
@@ -454,17 +526,7 @@
     html += `<h3>集中度 <small>前三大占净值 ${pct(sum(rows.slice(0,3),r => r.value),equity)}</small></h3>`;
     html += table(['行业 / 共同驱动','只数','市值占比','计划损失','压力损失','计划剩余额度'],grouped);
     html += note('驱动按手填同名归组；未核仅合列，不能当成已分散。每只股票在行业和驱动各计一次，两组不相加。');
-    if (rows.length > 1) {
-      const linked = [];
-      for (let i=0; i<rows.length; i++) for (const other of rows.slice(i+1)) {
-        const r = rows[i], z = pair(r.code,other.code), w = z.worst;
-        linked.push([`${name(r.code)} / ${name(other.code)}`,z.n,z.corr?.toFixed(2) ?? '—',z.days,
-          w ? `${w[2]} · ${pct(w[0],1)} / ${pct(w[1],1)}` : '—']);
-      }
-      html += `<details><summary>持仓联动 · ${linked.length} 对</summary>${table(['持仓对','同日样本','相关系数','同跌天数','平均跌幅最深的同跌日'],linked)}
-        ${note('截至复盘日最近 20 个市场日，按相邻市场日复权收盘涨跌幅同日配对。缺日不跨越，少于 10 对或无波动不算相关系数。历史联动不代表未来。')}</details>`;
-    }
-    return html;
+    return html + linkage(rows,equity).html;
   }
 
   function refresh() {
@@ -511,7 +573,8 @@
       const acc = d.account?.();
       if (!acc) { notice = '尚无可读取的成交账户，请先在成交页录入并核对。'; refresh(); return; }
       mode = '成交持仓副本';
-      s = {...blank(), cash:acc.cash, peak:acc.peak, pending:acc.pending, sourceEquity:acc.equity, rows:acc.positions.map(r => ({...r, type:'lot'}))};
+      s = accountCopy(acc);
+      notice = '按账本收盘价、现金和余股试算，手填收盘优先。修改只在副本有效。';
     } else {
       const t = setting(code);
       if (action === 'renew') s.day = d.day;
@@ -536,6 +599,12 @@
       list.open = true;
       list.querySelector(`[data-scope="${s.rows.length-1}"][data-key="qty"]`).focus();
     }
+  });
+  document.addEventListener('desk:ledger', () => {
+    if (mode !== '成交持仓副本') return;
+    s = draft;
+    mode = '';
+    notice = '账本已变更，旧副本已关闭。请重新读取成交持仓。';
   });
   document.addEventListener('desk:stock', () => {
     if (mode && mode !== '成交持仓副本') { s = draft; mode = ''; }

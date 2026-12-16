@@ -7,7 +7,7 @@ import math
 import re
 import sys
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import requests
 
@@ -15,6 +15,7 @@ from . import allocation, net, paths, sources
 
 
 CN = 'https://www.cninfo.com.cn'
+BJ = timezone(timedelta(hours=8))
 ERRORS = (requests.RequestException, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError)
 
 
@@ -198,7 +199,7 @@ def _announcements(codes, start, day, ids=None):
     return result
 
 
-def _fund(fund, start, day, attempt):
+def _fund(fund, start, day, attempt, openings=None):
     c = fund['code']
     index = fund['benchmark'].split()[0]
 
@@ -215,15 +216,27 @@ def _fund(fund, start, day, attempt):
             raise ValueError('ETF 尚缺当日数据')
         return values
 
+    def prices(rows):
+        close = series((d, price) for d, _, price in rows)
+        if openings is not None:
+            raw = next(o for d, o, _ in rows if d == day)
+            try:
+                value = _number(raw)
+            except (ValueError, TypeError):
+                value = None
+            if value and value > 0:
+                openings[c] = dict(open=value, close=close[day])
+        return close
+
     def qq():
         r = net.get_json('https://web.ifzq.gtimg.cn/appstock/app/fqkline/get',
                          {'param': f'{c},day,{start},{day},60,'}, retries=1)
-        return series((x[0], x[2]) for x in r['data'][c]['day'])
+        return prices([(x[0], x[1], x[2]) for x in r['data'][c]['day']])
 
     def sina():
         rows = net.get_json('https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData',
                             dict(symbol=c, scale=240, ma='no', datalen=60), retries=1)
-        return series((x['day'], x['close']) for x in rows)
+        return prices([(x['day'], x.get('open'), x['close']) for x in rows])
 
     def nav():
         r = net.get_json('https://stock.finance.sina.com.cn/fundInfo/api/openapi.php/CaihuiFundInfoService.getNav',
@@ -263,6 +276,16 @@ def extend_funds(funds, snapshots):
         if latest and latest[:3] == fund['rows'][-1][1:4]:
             fund['latestSource'] = latest[3]
             fund['navSource'] = latest[4] if len(latest) > 4 else '新浪'
+
+
+def batch_time(stamp):
+    if not isinstance(stamp, str) or len(stamp) < 16:
+        return None
+    try:
+        at = datetime.fromisoformat(stamp)
+        return at.astimezone(BJ) if at.tzinfo else at.replace(tzinfo=BJ)
+    except (ValueError, OverflowError):
+        return None
 
 
 def refresh(data, log):
@@ -306,8 +329,9 @@ def refresh(data, log):
         time.sleep(.6)
     if missing:
         cache['news'].update(attempt('东财公告', _announcements, missing, start, day) or {})
+    openings = {}
     for fund in allocation.build(day)['funds']:
-        rows = _fund(fund, str(date.fromisoformat(day) - timedelta(days=45)), day, attempt)
+        rows = _fund(fund, str(date.fromisoformat(day) - timedelta(days=45)), day, attempt, openings)
         stored = cache['funds'].setdefault(fund['code'], {})
         for d, values in rows.items():
             prior = stored.get(d)
@@ -335,11 +359,27 @@ def refresh(data, log):
         for code, report in (attempt('东财财报', _em_reports, missing, day) or {}).items():
             if report['period'] > cache['reports'].get(code, {}).get('period', ''):
                 cache['reports'][code] = report
-    cache.update(updated=datetime.now().isoformat(timespec='minutes'), start=start, failures=failures)
+    now = datetime.now(BJ)
+    cache.update(updated=now.replace(tzinfo=None).isoformat(timespec='minutes'), start=start, failures=failures)
     target = folder / f'{day}.json'
+    # 以采集结束时间为准，跨午夜或预案已封存的批次不能再流入事前研究。
+    late = str(now.date()) != day or decision_sim.sealed_extra(day, ()) is not None
+    if late:
+        target = folder / 'supplements' / day / f'{now:%Y%m%dT%H%M%S%f}.json'
+        target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.with_suffix('.tmp')
     tmp.write_text(json.dumps(cache, ensure_ascii=False, allow_nan=False), encoding='utf-8')
     tmp.replace(target)
+    if late:
+        log(f'决策 {day} 跨日或已封存，仅另存补查 {target.name}，未更新原档及预案')
+        return None
+    research = paths.DATA/'income-forward'
+    if (research/'registration.json').is_file() and openings:
+        from . import income_forward
+        try:
+            income_forward.save_funds(day, openings, cache['funds'])
+        except (OSError,ValueError) as exc:
+            log(f'长期 ETF 开盘存档未更新：{exc}')
     log(f"决策 {day} 四榜 {len(listed)}，另核 {len(codes)-len(listed)}，财报 {len(cache['reports'])}，行情估值 {len(cache['quotes'])}，"
         f"公告核对 {len(cache['news'])}，ETF 当日 {sum(day in rows for rows in cache['funds'].values())}，"
         f"异常 {len(failures)}：{'、'.join(failures[:5])}")
@@ -349,8 +389,8 @@ def refresh(data, log):
 def main():
     from . import daily, discover, method_study, web_decision
 
-    if paths.HOME != paths.ROOT:
-        raise RuntimeError('决策补数只在本机执行')
+    if not paths.private_jobs():
+        raise RuntimeError('此目录未启用决策补数')
     try:
         if sys.argv[1:] == ['weekly']:
             method_study.main()
@@ -361,7 +401,10 @@ def main():
         if sys.argv[1:] == []:
             if data['desk']['day'] != data['dates'][-1]:
                 raise ValueError('本次行情已回退，不补旧截面')
-            refresh(data, daily.log)
+            if str(datetime.now(BJ).date()) != data['desk']['day']:
+                raise ValueError('尚无今天的收盘截面，跳过旧日补数')
+            if refresh(data, daily.log) is None:
+                return
         study = web_decision.build(data, update=sys.argv[1:] in ([], ['settle']))
         sim = study['simulation']
         plan = sim['plan']
@@ -369,6 +412,8 @@ def main():
                   f"预案 {sum(bool(r['qty']) for r in plan['rows'])} 笔，已结算 {sim['sessions']} 日")
         daily._write_text(web_decision.page(study), paths.REPORTS / '决策.html')
         daily._write_text(web_decision.markdown(study), paths.REPORTS / '决策.md')
+        if study['stocks']:
+            daily.write_stock_page(data, daily.log, study)
         if sys.argv[1:] in ([], ['settle']):
             from . import strategy_review
             strategy_review.save(study)
@@ -385,8 +430,13 @@ def main():
             daily.log(f'模型研究未更新：{type(exc).__name__} {str(exc)[:120]}')
         else:
             daily.log(result)
+            if paths.private_jobs():
+                from . import dialogue
+                dialogue.refresh()
             try:
+                web_decision.refresh_insights(data, study, ('validation',))
                 daily._write_text(web_decision.page(study), paths.REPORTS / '决策.html')
+                daily._write_text(web_decision.markdown(study), paths.REPORTS / '决策.md')
             except Exception as exc:
                 daily.log(f'模型研究已生成，决策页未刷新：{type(exc).__name__} {str(exc)[:120]}')
 

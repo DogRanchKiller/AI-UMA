@@ -1,5 +1,6 @@
 from datetime import datetime
 import json
+import os
 
 import pytest
 
@@ -14,6 +15,160 @@ def local(tmp_path,monkeypatch):
                          ('PAPER',tmp_path/'paper'),('NOTES',tmp_path/'notes.json'),('LOG',tmp_path/'run.log')]:
         monkeypatch.setattr(paths,name,folder)
     return tmp_path
+
+
+def test_same_date_does_not_approve_wrong_equity_and_early_plan(local):
+    day = '2026-12-15'
+    root = local/'decision'/'D1'
+    plan = dict(day=day, target='2026-12-16', sealed=day+'T09:00:00+08:00', version=2, rows=[])
+    book = dict(day=day, account=dict(cash=2000000, positions={}), equity=2010000, realized=0)
+    ledger = dict(account=dict(id='A1',capital=20000), last_settled=day, days=[day], blocked=None,
+                  code_changed=False, agent=dict(equity=[20100]), verdict=dict(account=dict(n=1,equity=20000,vs_capital=0)))
+    def inspect():
+        daily._write_text(json.dumps(plan), root/'plans'/'2026-12-16.json')
+        daily._write_text(json.dumps(book), root/'book'/f'{day}.json')
+        daily._write_text(json.dumps(ledger), local/'paper'/'ledger.json')
+        checks = auto.inspect_day(day)
+        return [checks[k]['ok'] for k in ('D1预案','D1结算','A1结算')]
+    assert inspect() == [False,False,False]
+    plan.update(sealed=day+'T21:00:00+08:00')
+    book.update(equity=2000000)
+    ledger['agent']['equity'] = [20000]
+    assert inspect() == [True,True,True]
+
+
+def test_review_rejects_missing_registered_batch_even_without_returns(local):
+    from ashare.lab import __main__ as lab
+    day = '2026-12-15'
+    key = lab.version()
+    root = local/'research'/'model-lab'
+    reg = dict(registered='2026-12-04',history={},years=1,wins=0)
+    stages = {'9':dict(gate=dict(**reg,pending=1)), '8':dict(metrics=dict(gate={}))}
+    for stage in stages.values():
+        stage.update(title='测试',summary='摘要',lines=['正文'])
+    report = dict(day=day,start=day,version=key,stages=stages,verified=[],days=1,rows=1,coverage={})
+    daily._write_text(json.dumps(report),root/'latest.json')
+    daily._write_text(lab.markdown(report),paths.REPORTS/'模型研究.md')
+    for file in ('three-day','registry'):
+        daily._write_text(json.dumps({'versions':{key:dict(**reg,pending={})}}),root/'versions'/f'{file}.json')
+    checks = {'模型研究':dict(ok=True)}
+    text = auto.sim_review.write(day,checks)
+    assert not checks['模型研究']['ok'] and '前向批次或登记基准' in text
+
+
+def test_local_pages_detect_stale_content_and_restore_without_faking_quotes(local,monkeypatch):
+    from ashare import web_radar, web_stock
+    day = '2026-12-15'
+    feed = dict(day=day,updated=day+'T21:45',reports={},news={})
+    base = dict(day=day,updated='21:45',stocks={'sh600000':{}},disclosureVersion=web_stock.disclosure_version(feed))
+    daily._write_text(json.dumps(base),local/'dialogue/close.json')
+    daily._write_text(f'<script id="stock-data">{json.dumps(base)}</script>',paths.REPORTS/'个股分析.html')
+    stock = dict(outside=True,valid=0,expected=1,events=[],at='15:00',issue='缺档')
+    row = dict(day=day,through='15:00',prior='2026-12-14',reconstructed=False,missing=['15:00 轮巡'],stocks={'sh600000':stock})
+    raw = local/'minute'/day/'radar.json'
+    daily._write_text(json.dumps(row),raw)
+    monkeypatch.setattr(paths,'private_jobs',lambda:True)
+    def issues():
+        bad = []
+        auto._local_pages(day,feed,lambda name,ok,detail:bad.append(name) if not ok else None)
+        return set(bad)
+    web_radar.write(raw.parent.parent)
+    assert issues() == {'名单外轮巡'}
+    for name in ('消息中心','行情问答','盘中跟踪','个股分析'):
+        page = paths.REPORTS/f'{name}.html'
+        text = page.read_text(encoding='utf8')
+        page.unlink()
+        assert issues() == {'名单外轮巡',name+'页'}
+        daily._write_text(text.replace(day,'2026-12-14'),page)
+        assert issues() == {'名单外轮巡',name+'页'}
+        daily._write_text(text,page)
+    row['missing'].append('14:59 轮巡')
+    daily._write_text(json.dumps(row),raw)
+    assert issues() == {'名单外轮巡','消息中心页','盘中跟踪页'}
+    web_radar.write(raw.parent.parent)
+    assert issues() == {'名单外轮巡'} and json.loads(raw.read_bytes()) == row
+    tomorrow = raw.parent.parent/'2026-12-16/radar.json'
+    daily._write_text(json.dumps(dict(row,day='2026-12-16',through='10:36')),tomorrow)
+    assert {'盘中跟踪页','消息中心页'} <= issues()
+    web_radar.write(raw.parent.parent)
+    assert issues() == {'名单外轮巡'}
+    raw.unlink()
+    web_radar.write(raw.parent.parent)
+    assert {'名单外轮巡','盘中跟踪页','消息中心页'} <= issues()
+    daily._write_text(json.dumps(row),raw)
+    web_radar.write(raw.parent.parent)
+    feed['reports']['sh600000'] = {'period':'2026-09-30'}
+    assert issues() == {'名单外轮巡','个股分析页','行情问答页'}
+
+
+def test_factor_page_follows_archive_not_registration(local):
+    file = paths.REPORTS/'因子研究.html'
+    for through,end,ok in [('2026-12-11','2026-12-14',True), ('2026-12-14','2026-12-11',False)]:
+        payload = json.dumps(dict(through=through,archive=dict(end=end)))
+        daily._write_text(f'<script id="factor-data">{payload}</script>',file)
+        assert auto._page_ok('因子研究','2026-12-14','') is ok
+
+
+def test_recap_pair_with_next_auction_and_missing_template(local):
+    day = '2026-12-11'
+    folder = paths.REPORTS
+    html = '<script type="application/json" id="universe">{"day":"2026-12-11"}</script>' + auto.web.AUCTION_SLOT + '<main>正文</main>'
+    md = '# 12月11日（周五） 主板复盘\n\n正文\n'
+    for name in ('最新',day):
+        daily._write_text(html,folder/f'{name}.html')
+        daily._write_text(md,folder/f'{name}.md')
+    assert auto._page_ok('最新',day,'')
+    section = '<section id="auction" class="auction" data-day="2026-12-14">竞价</section>'
+    daily._write_text(html.replace(auto.web.AUCTION_SLOT,section),folder/'最新.html')
+    assert not auto._page_ok('最新',day,'')
+    daily._write_text(md.replace('正文','## 今早竞价（12月14日（周一） 9:25，昨晚名单）\n\n正文'),folder/'最新.md')
+    assert auto._page_ok('最新',day,'')
+    (folder/f'{day}.md').unlink()
+    assert not auto._page_ok('最新',day,'')
+
+
+def test_decision_audit_matches_codes_funds_and_method_names(local):
+    day = '2026-12-11'
+    decision = local/'decision'
+    plan = dict(day=day,target='2026-12-14',sealed=day+'T21:00:02+08:00',dataTime=day+'T21:00',rows=[dict(code='sh600000')])
+    feed = dict(day=day,updated=plan['dataTime'],news={'sh600000':dict(rows=[])},reports={'sh600000':dict(roe=0)},
+                quotes={'sh600000':dict(pb=1)},funds={c:{day:[1]} for c in ('sh510300','sh510880')})
+    groups = {k:[] for k in strategy_review.METHODS}
+    research = dict(day=day,count=1,checked=1,source=feed['updated'],groups=groups)
+    daily._write_text(json.dumps(plan),decision/'D1'/'plans'/'2026-12-14.json')
+    def check():
+        daily._write_text(json.dumps(feed),decision/f'{day}.json')
+        daily._write_text(json.dumps(research),decision/'research'/f'{day}.json')
+        result = auto.inspect_day(day)
+        return result['决策补数']['ok'], result['八类自动研究']['ok']
+    assert check() == (True,True)
+    feed['updated']=research['source']='2026-12-11T16:10:00Z'
+    assert check() == (False,False)
+    feed['updated']=research['source']=day+'T21:01'
+    assert not check()[0]
+    feed['updated']=research['source']=plan['dataTime']
+    feed['quotes']['sh600001'] = feed['quotes'].pop('sh600000')
+    assert not check()[0]
+    feed['quotes']['sh600000'] = dict(pb=1)
+    feed['funds']['sh510500'] = feed['funds'].pop('sh510300')
+    groups['其他'] = groups.pop('红利投资')
+    assert check() == (False,False)
+
+
+def test_tracking_requires_every_list_entry_even_before_settlement(local):
+    day='2026-12-11'
+    folder=paths.day_dir(day)
+    daily._write_text('{}',folder/'summary.json')
+    daily._write_text('list,code\nfirst,sh600000\nbreakout,sh600000\n',folder/'picks.csv')
+    daily._write_text(f'date,list,code\n{day},first,sh600000\n{day},breakout,sh600000\n',local/'picks.csv')
+    header='date,list,code,day1,d2,d3,exit\n'
+    first=f'{day},first,sh600000,,,,\n'
+    other=f'{day},breakout,sh600000,,,,\n'
+    daily._write_text(header+first+other,local/'track.csv')
+    assert auto.inspect_day(day)['名单跟踪']['ok']
+    daily._write_text(header+first+first,local/'track.csv')
+    result=auto.inspect_day(day)['名单跟踪']
+    assert not result['ok'] and '缺 1 条' in result['detail'] and '重复 1 条' in result['detail']
 
 
 def test_missed_windows_and_repeated_notes(local,monkeypatch):
@@ -60,13 +215,25 @@ def test_window_waits_for_original_task_and_never_fetches_after_open(local,monke
     monkeypatch.setattr(auto,'_call',lambda *args:calls.append(args))
     monkeypatch.setattr(auto,'_running',lambda name:True)
     for when in ('09:28','11:43','15:55','18:05'):
-        auto.run('window',datetime.fromisoformat('2026-12-14 '+when))
+        status,detail=auto.run('window',datetime.fromisoformat('2026-12-14 '+when))
+        assert status=='skip' and '原任务' in detail
     monkeypatch.setattr(auto,'_running',lambda name:False)
     with pytest.raises(ValueError,match='已过采集时间'):
         auto.run('window',datetime.fromisoformat('2026-12-14 09:33'))
     for when in ('2026-12-13 09:28','2026-12-14 13:00','2026-12-14 19:00'):
         auto.run('window',datetime.fromisoformat(when))
     assert calls==[]
+
+
+def test_window_late_records_missing_without_fake_completion(local,monkeypatch):
+    logs=[]
+    monkeypatch.setattr(daily,'log',logs.append)
+    monkeypatch.setattr(auto,'_call',lambda *args:pytest.fail('超窗不能补采'))
+    for when in ('09:49','21:15'):
+        status,detail=auto.run('window',datetime.fromisoformat('2026-12-15 '+when))
+        assert status=='skip' and '跳过' in detail and '缺档' in detail and '竞价' in detail
+        assert '完成' not in logs[-1] and detail in logs[-1]
+    assert 'A1' in detail and 'A2' in detail and '午间' in detail
 
 
 def test_window_only_repairs_missing_artifacts(local,monkeypatch):
@@ -155,6 +322,28 @@ def test_blind_rejects_cross_day_and_invalid_json_independently(local):
     assert auto._blind(day,stage)=='1/3'
 
 
+def test_missed_cutoffs_distinguish_upstream_from_missing_submissions(local):
+    day = '2026-12-15'
+    folder = local/'research'/'model-lab'/'blind'/day
+    missing = auto.inspect_day(day)
+    assert '上游题包未就绪' in missing['匿名盲评']['detail']
+    assert '上游复盘未就绪' in missing['A2模拟单']['detail']
+    packets = review._packets({'a'*16:dict(date=day,horizon=3,facts={})})
+    for role, hour in [('analyst',16), ('challenge',21)]:
+        target = folder/f'{role}.json'
+        daily._write_text(json.dumps(packets[role]),target)
+        stamp = datetime(2026,12,15,hour,47,tzinfo=auto.decision_feed.BJ).timestamp()
+        os.utime(target,(stamp,stamp))
+    result = auto.inspect_day(day)
+    text = result['匿名盲评']['detail']
+    assert not result['匿名盲评']['ok'] and 'Birch 有题未交' in text and 'Maple 缺答卷' in text
+    assert '截止后 12-15 21:47' in text and '已过 21:38' in text
+    assert '已过 19:00' in result['A1模拟单']['detail']
+    for role in ('analyst','challenge'):
+        daily._write_text(json.dumps(review._packets({})[role]),folder/f'{role}.json')
+    assert auto.inspect_day(day)['匿名盲评'] == {'ok':True,'detail':'无题'}
+
+
 def test_source_coverage_and_calendar_gaps(local):
     day = '2026-12-11'
     folder = paths.day_dir(day)
@@ -217,7 +406,7 @@ def test_prior_research_keeps_missing_prices_out_of_mean_and_isolates_bad_archiv
               candidates=[],extra=[],simulation=dict(plan=dict(rows=[])),allocation=dict(funds=[]))
     groups={name:[] for name in strategy_review.METHODS}
     groups['波段趋势']=[dict(code='sh600000'),dict(code='sz000001')]
-    study=dict(autoResearch=dict(day=prior,groups=groups,source=prior),fallback=False)
+    study=dict(autoResearch=dict(day=prior,groups=groups,source=prior+'T20:45'),fallback=False)
     strategy_review.save(study)
     assert strategy_review.build(data)['review']['波段趋势']==dict(total=2,same=0,valid=1,mean=4)
     daily._write_text('{',local/'decision'/'research'/f'{prior}.json')
@@ -232,5 +421,7 @@ def test_audit_recomputes_missing_lab_with_expected_day(local,monkeypatch):
     monkeypatch.setattr(auto,'_ready',lambda day:True)
     monkeypatch.setattr(auto,'_call',lambda *args:calls.append(args))
     monkeypatch.setattr(lab,'refresh',lambda *,expected_day:calls.append(expected_day))
+    monkeypatch.setattr(auto.sim_review,'_research',lambda day: ['隔离研究报告 '+day])
     assert auto._audit('2026-12-14',True)==[]
+    assert '隔离研究报告 2026-12-14' in (paths.REPORTS/'模拟与归因.md').read_text(encoding='utf8')
     assert calls==['2026-12-14',('ashare.decision_feed','offline')]

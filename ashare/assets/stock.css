@@ -1,0 +1,72 @@
+.stock-page{max-width:1130px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.stock-page #stock-search,.stock-inputs,.stock-head,.flow-day,.volume-bin{display:flex;align-items:center;gap:10px}
+.stock-page #stock-search{width:min(100%,340px)}
+.stock-page #query{flex:1;width:0}
+.stock-page .more,.stock-page h2,.stock-page h3,.stock-page #candle-period{margin:0}
+.stock-page .more{min-height:36px}
+.stock-page #matches:not(:empty){padding-top:22px;color:var(--text2)}
+.stock-page .stock-lead{margin-top:20px;padding:18px 20px}
+.stock-page .stock-lead>a{display:inline-flex;align-items:center;min-height:44px}
+.stock-head{justify-content:space-between;flex-wrap:wrap}
+.stock-head h2{font-size:22px;letter-spacing:.01em}
+.stock-head small{font-size:13px;color:var(--text2)}
+.stock-price{font-size:17px;white-space:nowrap}
+.stock-price b{font-size:24px;margin-right:5px}
+.stock-page #analysis{font-size:14px;line-height:1.65}
+.stock-page h3{font-size:17px}
+.stock-page #analysis p{margin:7px 0 0}
+.stock-alert{color:var(--mid)}
+.stock-page #peer-view{margin:4px 0 0;padding:0;border:0;scroll-margin-top:60px}
+.stock-page #peer-view summary{color:var(--accent);padding:10px 0;min-height:44px}
+.stock-page #peer-view th:not(:first-child),.stock-page #peer-view td{white-space:nowrap;text-align:right}
+.stock-page #peer-view th small{display:block;font-weight:400;color:var(--text2)}
+.stock-page #peer-view th[scope=row]{font-weight:500;color:var(--text2)}
+.stock-page #peer-view td:first-of-type{font-weight:600}
+.stock-page #peer-view .tbl{scroll-snap-type:x proximity}
+.stock-page #peer-view table{--lead:86px}
+.stock-layout{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:0 30px}
+.stock-layout section{padding-top:16px;border-top:1px solid var(--line2);min-width:0}
+.stock-layout>.stock-chart,.stock-layout>div>section:first-child{border:0;padding-top:0}
+.stock-page #candlesticks output,.stock-page #stock-risk{font-size:14px;margin-top:8px}
+.stock-inputs{margin:12px 0}
+.stock-inputs label{flex:1;min-width:0}
+.stock-inputs input{display:block;width:100%;margin-top:4px}
+#entry-panel{padding:12px 0 18px;border-block:1px solid var(--line2)}
+#entry-panel details{margin:0;padding:0;border:0}
+#entry-panel summary{padding:10px 0;min-height:44px}
+#entry-panel summary span{float:right;font-weight:400;color:var(--text2)}
+#entry-panel details[open]{padding-bottom:12px}
+#entry-panel #entry-trial{margin-top:10px;border-top:1px solid var(--line2)}
+#entry-trial summary{color:var(--accent)}
+#entry-trial a{display:inline-block;padding:10px 0}
+#entry-panel .stock-inputs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr))}
+#entry-result{font-variant-numeric:tabular-nums}
+.stock-values{display:grid;grid-template-columns:1fr 1fr;gap:7px 12px;margin:12px 0 0}
+.stock-values dt{font-size:13px;color:var(--text2)}
+.stock-values dd{margin:0;font-size:16px;font-weight:600}
+.flow-day{padding:5px 0;border-bottom:1px solid var(--line)}
+.flow-day span+span{color:var(--text2)}
+.flow-day b{margin-left:auto}
+.volume-bin{font-size:13px;margin-top:6px}
+.volume-bin span:first-child{min-width:8em}
+.volume-bin span:last-child{min-width:4em;text-align:right}
+.volume-bin meter{flex:1;min-width:0;height:12px;border:0;background:transparent}
+.volume-bin meter::-webkit-meter-bar{background:var(--fill);border:0}
+.volume-bin meter::-webkit-meter-optimum-value{background:var(--accent)}
+.stock-page ul{list-style:none;margin:8px 0 0;padding:0}
+.stock-page li a{display:block;padding:6px 0}
+.stock-page .actions a{padding-block:7px}
+@media(max-width:980px){
+ #entry-panel .stock-inputs{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .stock-layout{display:block}
+ .stock-layout>div>section:first-child{border-top:1px solid var(--line2);padding-top:16px}
+}
+@media(max-width:640px){
+ .stock-page #stock-search,.stock-page #candle-period{width:100%}
+ .stock-page .more{min-height:44px}
+ .stock-page .stock-lead{padding:14px;margin-top:16px}
+ .stock-head h2{font-size:19px}
+ .stock-price b{font-size:21px}
+ .stock-page .price-line text{font-size:21px}
+ .stock-page #analysis{font-size:15px}
+}

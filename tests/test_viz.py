@@ -150,15 +150,18 @@ const vm = require('node:vm');
 let shown = null;
 const els = {};
 const box = {querySelector: () => ({textContent: MODEL})};
+let now = Date.parse('2026-12-04T10:00:00+08:00');
+class Clock extends Date { static now() { return now; } }
 const document = {hidden: false, getElementById: id => id === 'links-3d' ? box : (els[id] ??= {addEventListener() {}}),
                   querySelectorAll: () => [], addEventListener() {}};
-const ctx = vm.createContext({document, window: {addEventListener() {}, V3: {show: (b, m) => { shown = m; }}},
+const ctx = vm.createContext({Date: Clock, document, window: {addEventListener() {}, V3: {show: (b, m) => { shown = m; }}},
   location: {hash: ''}, AbortController, TextDecoder, TextEncoder, setTimeout: () => 1, clearTimeout() {},
   setInterval: () => 1, CFG: {online: false, main: [], back: 10}, LISTS: []});
 vm.runInContext(SRC, ctx);
 vm.runInContext("S.data = {day: '2026-12-04', lists: [{code: 'sh600001', list: 'first'}], days: []};" +
   "S.flow.error = '连不上东财'; S.pools.at = Date.now(); S.pools.day = '2026-12-04'; linksBox('');", ctx);
 const a = Object.fromEntries(shown.nodes.map(n => [n.id, n.state]));
+now = Date.parse('2026-12-07T16:30:00+08:00');
 vm.runInContext("linksBox('12-07 收盘后的复盘还没生成');", ctx);
 const b = Object.fromEntries(shown.nodes.map(n => [n.id, n.state]));
 console.log(JSON.stringify({a, b}));
@@ -173,6 +176,7 @@ def test_live_page_turns_failed_source_red(tmp_path):
     out = _node(LIVE_PROBE.replace('SRC', json.dumps(src)).replace('MODEL', model), tmp_path)
     assert out['a'] == {'page': 'ok', 'flow': 'err', 'pools': 'ok', 'quotes': 'idle', 'list': 'ok'}
     assert out['b']['list'] == 'err'
+    assert out['b']['pools'] == 'warn'
 
 
 # 11-16 到 12-10 这 19 个交易日的涨停、炸板、跌停家数（11-27、11-30 是全市场大涨）

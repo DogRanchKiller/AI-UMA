@@ -1,5 +1,6 @@
 import json
 import sys
+from datetime import datetime
 
 import pandas as pd
 import pytest
@@ -10,7 +11,7 @@ from helpers import make_bars
 
 
 def test_feed_after_success_runs_offline_stages_and_isolates_research_failure(tmp_path, monkeypatch):
-    days = pd.bdate_range('2026-10-12', periods=70).strftime('%Y-%m-%d').tolist()
+    days = pd.bdate_range(end='2026-12-16', periods=70).strftime('%Y-%m-%d').tolist()
     day = days[-1]
     data = tmp_path / 'data'
     reports = tmp_path / 'reports'
@@ -24,8 +25,14 @@ def test_feed_after_success_runs_offline_stages_and_isolates_research_failure(tm
     monkeypatch.setattr(daily, 'log', log.append)
     monkeypatch.setattr(daily, 'load_info', lambda: None)
     monkeypatch.setattr(discover, 'build', lambda _: {'desk': {'day': day}, 'dates': days})
-    monkeypatch.setattr(decision_feed, 'refresh', lambda data, log: None)
-    plan = {'day': day, 'target': '2027-01-18', 'rows': []}
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(day+'T21:00').replace(tzinfo=tz)
+    monkeypatch.setattr(decision_feed, 'datetime', Clock)
+    monkeypatch.setattr(lab.paper, '_now', lambda: datetime.fromisoformat(day+'T16:35:00+08:00'))
+    monkeypatch.setattr(decision_feed, 'refresh', lambda data, log: {})
+    plan = {'day': day, 'target': '2026-12-17', 'rows': []}
     monkeypatch.setattr(web_decision, 'build', lambda data, update: {'day': day, 'stocks': {},
         'simulation': {'plan': plan, 'issue': '', 'sessions': 0}})
     monkeypatch.setattr(web_decision, 'markdown', lambda _: '决策已生成')

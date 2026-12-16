@@ -11,7 +11,7 @@ import sys
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 
-from . import bars, board, minute_review, paths, report, sources, user_picks
+from . import bars, board, minute_review, paths, radar, report, sources, user_picks
 from .daily import _write_text
 
 BJ = timezone(timedelta(hours=8))
@@ -140,13 +140,13 @@ def _plan(day, *, scheduled=None):
         browser = _browser_watch(folder.parent, scheduled)
         tracked = [c for c in browser['codes'] if c not in names or board.tradable_name(names[c] or '')]
         extra.update(tracked)
-        if paths.HOME == paths.ROOT:
+        if paths.private_jobs():
             from . import decision_sim
             extra.update(c for c in decision_sim.watch(day) if c not in names or board.tradable_name(names[c] or ''))
     plan = dict(day=str(day), source=source, codes=sorted(extra) + sorted(codes - extra), extra=len(extra - codes),
                 reconstructed=closing)
     if not closing:
-        if not plan['codes'] or (not evidence and not _calendar_open(scheduled)):
+        if (not plan['codes'] and not (paths.private_jobs() and radar.universe())) or (not evidence and not _calendar_open(scheduled)):
             return None
         if browser['version']:
             plan['browser'] = tracked
@@ -205,12 +205,12 @@ def _quote(code, lines, received, scheduled):
         issues.append('价量额无效')
     # 盘口缺值不影响报价核对，也不能把缺失的卖单当作零。
     row['name'] = board.clean_name(v[1])
-    for key, i in (('preclose', 4), ('ask', 19), ('ask_volume', 20), ('limit_up', 47)):
+    for key, i in (('preclose', 4), ('ask', 19), ('ask_volume', 20), ('limit_up', 47), ('low', 34)):
         try:
             value = float(v[i])
         except ValueError:
             continue
-        if math.isfinite(value) and value >= 0:
+        if math.isfinite(value) and value >= 0 and (key != 'low' or 0 < value <= row.get('price', 0)):
             row[key] = value
     return row
 
@@ -228,10 +228,32 @@ def capture(*, clock=None):
     plan = _plan(day, scheduled=scheduled)
     if not plan:
         return f'跳过：{day} 本机未确认开市或没有可采代码'
-    rows = {}
     codes = plan['codes']
+    rows = _collect(codes, scheduled, clock)
+    slot = dict(day=str(day), minute=hm, source='腾讯', rows=rows)
+    _write_text(json.dumps(slot, ensure_ascii=False, allow_nan=False, separators=(',', ':')), target)
+    if paths.private_jobs() and (paths.DATA / 'info.csv').is_file():
+        try:
+            folder = target.parent.parent
+            i = SLOTS.index(hm)
+            base = radar.prepare(folder, codes, i, BATCH)
+            if base and base['day'] == str(day):
+                if hm >= '13:00':
+                    radar.noon(folder, clock)
+                extra = _collect(radar.rotation(base, i), scheduled, clock, rotating=True)
+                radar._save(dict(day=str(day), minute=hm, source='腾讯', rows=extra), folder/'radar'/target.name)
+                radar.update(folder, plan, base, SLOTS[:i+1])
+        except Exception as exc:
+            _error(scheduled, f'主板轮巡或回放失败：{type(exc).__name__} {exc}')
+    return f'{day} {hm} 已采集 {len(rows)}/{len(codes)} 只（含异常）'
+
+
+def _collect(codes, scheduled, clock, *, rotating=False):
+    rows = {}
+    hm = scheduled.strftime('%H:%M')
     for start in range(0, len(codes), BATCH):
-        if clock().astimezone(BJ).replace(second=0, microsecond=0) != scheduled:
+        now = clock().astimezone(BJ)
+        if now.replace(second=0, microsecond=0) != scheduled or (rotating and now.second >= 42):
             break
         batch = codes[start:start + BATCH]
         try:
@@ -244,6 +266,8 @@ def capture(*, clock=None):
             for code in batch:
                 rows[code] = dict(collected_at=received.isoformat(timespec='seconds'), issues=[reason],
                                   error=type(exc).__name__)
+            if rotating:
+                break
             continue
         received = clock().astimezone(BJ)
         groups = defaultdict(list)
@@ -251,9 +275,7 @@ def capture(*, clock=None):
             groups[code].append(fields)
         for code in batch:
             rows[code] = _quote(code, groups[code], received, scheduled)
-    slot = dict(day=str(day), minute=hm, source='腾讯', rows=rows)
-    _write_text(json.dumps(slot, ensure_ascii=False, allow_nan=False, separators=(',', ':')), target)
-    return f'{day} {hm} 已采集 {len(rows)}/{len(codes)} 只（含异常）'
+    return rows
 
 
 def _closes(day):
@@ -477,6 +499,8 @@ def check(day=None, *, now=None):
     if str(day) == calendar[-1]:
         _write_text(_report(result), paths.REPORTS / '分钟核对.md')
     minute_review.update(folder.parent, history, [d for d in calendar if d >= first])
+    if paths.private_jobs():
+        radar.review(folder, plan, SLOTS, history, calendar)
     return result
 
 

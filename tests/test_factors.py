@@ -4,10 +4,30 @@ from datetime import datetime
 import pandas as pd
 import pytest
 
-from ashare import bars, daily, duel, factor_data, factors, paths, sources, web_history
+from ashare import bars, daily, duel, factor_data, factors, paths, sources, web_factors, web_history
 from helpers import make_bars, trading_days
 from test_duel import _at, _collect, _seal, _submit
 from test_user_picks import A, B, C, D, DAYS, inbox, store  # noqa: F401
+
+
+def test_long_direction_requires_same_window_and_finite_net(tmp_path,monkeypatch):
+    monkeypatch.setattr(paths,'DATA',tmp_path)
+    folder=tmp_path/'research'/'factor-study'/'income'
+    folder.mkdir(parents=True)
+    rows = [dict(signal='2020-03-31',first='2020-04-01',last='2023-03-31',method=name,stress=stress,net=net)
+            for name,net in [('红利加低波',.2),('上证红利ETF',.1)] for stress in [1,2]]
+    data = pd.DataFrame(rows)
+    data.assign(period='全期',last='2026-12-11').to_csv(folder/'returns.csv',index=False)
+    data.to_csv(folder/'rolling.csv',index=False)
+    assert '1 个不同月份' in web_factors.direction()
+    assert not web_factors.direction('2026-12-10')
+    for key,value in [('last','2023-03-30'),('signal','2020-03-30'),('net',float('inf'))]:
+        bad = data.copy()
+        bad.loc[0,key] = value
+        bad.to_csv(folder/'rolling.csv',index=False)
+        assert not web_factors.direction()
+    data.assign(last='2027-03-31').to_csv(folder/'rolling.csv',index=False)
+    assert not web_factors.direction()
 
 
 def sample(**kw):
@@ -172,3 +192,11 @@ def test_research_shared_without_private_duel_and_refresh_failure_preserves_page
     errors = []
     assert not daily.write_factor_page(errors.append) and '测试中断' in errors[0]
     assert page.read_text(encoding='utf-8') == '已验证'
+
+
+def test_shared_page_excludes_personal_attribution(store):
+    paths.REPORTS.mkdir(parents=True, exist_ok=True)
+    page = paths.REPORTS / '因子研究.html'
+    page.write_text('<script id="factor-data" type="application/json">{"match":{"mine":"私有对照"},"archive":{"end":"2026-12-14"}}</script>', encoding='utf8')
+    public = daily._pages()['因子']
+    assert '私有对照' not in public and '2026-12-14' in public and '私有对照' in page.read_text('utf8')

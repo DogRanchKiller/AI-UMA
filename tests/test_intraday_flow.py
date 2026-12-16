@@ -47,6 +47,17 @@ def test_decreasing_amount_blocks_stock_and_total_but_equal_keeps_negative_flow(
     assert (legacy['amount'], legacy['net_am'], legacy['net_pm']) == (None, 1.4, -1.1)
 
 
+def test_impossible_split_does_not_discard_valid_close(market, snap):
+    mid = snap.assign(amount=2.9e8)
+    mid.loc[:1, 'net_main'] = [-6e6, -5e6]
+    snap.loc[:1, 'net_main'] = [5e6, 5e6]
+    result = recap.build(DAYS[-1], market, {}, snap, mid.iloc[::-1])
+    rows = result['lists']['first'].set_index('code')
+    assert rows.loc[CODES[0], ['net_am','net_pm']].isna().all()
+    assert rows.loc[CODES[1], 'net_pm'] == 1e7
+    assert result['summary']['net_pm'] is None and result['summary']['net_main'] == .1
+
+
 def test_noon_quote_missing_flow_does_not_move_whole_day_into_afternoon(market, snap):
     mid = snap.copy()
     mid.loc[0, 'net_main'] = np.nan

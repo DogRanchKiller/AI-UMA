@@ -1,0 +1,8 @@
+.plan-review{font-size:14px;line-height:1.55;overflow-wrap:anywhere;padding:6px 0 12px;border-top:1px solid var(--line)}
+.plan-review p{margin:6px 0;color:var(--text2);font-size:13px}
+.plan-review b{color:var(--text);font-weight:600}
+.plan-review summary{cursor:pointer;color:var(--accent);padding:10px 0;min-height:40px}
+.plan-review details details{margin-left:12px;border-top:1px solid var(--line)}
+.plan-review details[open]{padding-bottom:6px}
+.plan-review a{display:inline-block;padding:4px 0}
+@media(max-width:640px){.plan-review summary{min-height:44px}.plan-review details details{margin-left:6px}}

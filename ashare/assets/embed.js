@@ -5,6 +5,7 @@ if (window.top !== window) {
     if (!a || !document.documentElement.classList.contains('embed')) return;
     if (a.dataset.v) {
       e.preventDefault();
+      if (a.dataset.stock && window.frameElement) window.frameElement.dataset.stock = a.dataset.stock;
       parent.location.hash = '#v=' + encodeURIComponent(a.dataset.v);
       return;
     }

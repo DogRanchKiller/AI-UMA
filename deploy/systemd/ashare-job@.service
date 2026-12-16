@@ -1,0 +1,10 @@
+[Unit]
+Description=Ashare scheduled work %i
+
+[Service]
+Type=oneshot
+Environment=TZ=Asia/Shanghai ASHARE_HOME=%h/ashare/state
+WorkingDirectory=%h/ashare/app
+UMask=0077
+ExecStart=%h/ashare/venv/bin/python -X utf8 -m ashare.duty run %i
+TimeoutStartSec=95min

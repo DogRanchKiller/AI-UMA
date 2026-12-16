@@ -21,12 +21,12 @@ def wire(monkeypatch):
         clock[0] += seconds
 
     def session(trust_env):
-        def get(url, params=None, timeout=None):
+        def get(url, params=None, timeout=None, allow_redirects=True):
             calls.append((url, trust_env, round(clock[0], 3)))
             clock[0] += 0.2
             if url in fail:
                 raise requests.ConnectionError('Remote end closed connection without response')
-            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: {'rc': 0})
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: {'rc': 0})
         return SimpleNamespace(get=get)
 
     monkeypatch.setattr(net, '_session', session)
@@ -44,6 +44,19 @@ def test_eastmoney_requests_at_least_a_second_apart(wire):
         assert net.get_json(url) == {'rc': 0}
     assert wire.waits == [net.EM_GAP, net.EM_GAP]          # 每个请求 0.2 秒，上一个结束后再等满 1 秒
     assert [t for *_, t in wire.calls] == [0, 1.2, 2.4]
+
+
+def test_delay_redirect_never_followed_or_retried(wire, monkeypatch):
+    def redirect(url, **kw):
+        wire.calls.append((url, kw['allow_redirects']))
+        return SimpleNamespace(status_code=302)
+
+    monkeypatch.setattr(net, '_session', lambda trust_env: SimpleNamespace(get=redirect))
+    with pytest.raises(net.MarketRedirect, match='HTTP 302'):
+        net.get_json(ULIST)
+    with pytest.raises(requests.ConnectionError, match='不再请求'):
+        net.get_json(ULIST)
+    assert wire.calls == [(ULIST, False)]
 
 
 def test_refused_endpoint_not_requested_again_this_run(wire):

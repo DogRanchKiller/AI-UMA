@@ -1,6 +1,6 @@
 
 // 同步副本只带部分栏目，正文快捷入口跟随当前页面实际提供的导航。
-for (const link of document.querySelectorAll('.recap-research [data-shortcut]')) {
+for (const link of document.querySelectorAll('#mood [data-shortcut]')) {
   const page = document.querySelector(`.views a[data-v="${link.dataset.shortcut}"]`);
   if (!page) continue;
   link.href = page.getAttribute('href');
@@ -78,6 +78,13 @@ function applyLists() {
     t.tabIndex = active ? 0 : -1;
   });
   LT.querySelector('[data-f=reset]').hidden = !on;
+  const clear = LT.querySelector('.industry-clear');
+  clear.hidden = !F.ind;
+  clear.textContent = F.ind + ' ×';
+  clear.setAttribute('aria-label', '清除行业筛选 ' + F.ind);
+  document.querySelectorAll('.focus-industries button').forEach(b => {
+    b.setAttribute('aria-pressed', String(F.ind === b.dataset.ind));
+  });
   document.getElementById('lt-cnt').textContent = on ? '符合条件的 ' + shown + ' 只，这张名单一共 ' + total + ' 只' : '';
   const sorted = document.querySelector('#l-' + F.tab + ' th:is([aria-sort=ascending],[aria-sort=descending])');
   document.getElementById('lt-sort').textContent = sorted
@@ -552,6 +559,10 @@ function setFilter(k, v) {
 
 if (LT) {
   LT.addEventListener('click', e => {
+    if (e.target.closest('.industry-clear')) {
+      setFilter('ind', '');
+      document.getElementById('t-' + F.tab).focus({preventScroll:true});
+    }
     const t = e.target.closest('[data-tab]');
     if (t) { F.tab = t.dataset.tab; applyLists(); }
     if (e.target.closest('[data-f=reset]')) {
@@ -616,7 +627,10 @@ document.addEventListener('click', e => {
   const ind = e.target.closest('button[data-ind]');
   if (ind && LT) {
     F.tab = 'all';
-    setFilter('ind', ind.dataset.ind);
+    if (ind.closest('.focus-industries')) {
+      for (const key of ['flow','q']) LT.querySelector('[data-f=' + key + ']').value = F[key] = '';
+    }
+    setFilter('ind', ind.getAttribute('aria-pressed') === 'true' ? '' : ind.dataset.ind);
     document.getElementById('t-all').focus({preventScroll: true});
     document.getElementById('lists').scrollIntoView({block: 'start'});
     return;

@@ -10,6 +10,7 @@
 .discover select{cursor:pointer}
 .discover .fields select,.discover .fields input{width:100%;display:block;margin-top:4px}
 .discover .actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin:14px 0}
+.discover .actions a{display:inline-flex;align-items:center;min-height:28px}
 .discover .actions input[type=search]{width:18em}
 .discover #search{width:min(100%,26em)}
 .discover .check{display:inline-flex;align-items:center;gap:6px;min-height:36px;cursor:pointer}
@@ -63,6 +64,10 @@
 .discover details.levels{margin:0;border:0;padding:0}
 .discover .levels summary{color:var(--accent);line-height:30px}
 .discover .levels+figure{margin-top:10px}
+.discover .setup-detail{margin-bottom:16px}
+.discover .setup-detail h3{margin-top:12px}
+.discover .setup-detail b{color:var(--text)}
+.discover #results .setup-labels{min-width:8em;white-space:nowrap}
 .discover #candle-period{margin-top:10px}
 .discover #candlesticks .price-line{cursor:crosshair}
 .discover #candlesticks .price-line :is(.up,.down,.flat) line{stroke:currentColor;stroke-width:1.5}
@@ -81,6 +86,11 @@
 .discover #width-panel>summary,.discover #refine>summary{font-size:14px;line-height:1.5;min-height:44px;padding:11px 0;color:var(--accent)}
 .discover #width-panel #width{margin:0}
 .discover #refine[open]{width:100%}
+.discover #refine:not([open])>:not(summary){display:none}
+.discover .find-within{margin:12px 0 0}
+.discover .find-within input[type=search]{flex:1;max-width:28em}
+.discover #results .tbl{margin-top:4px}
+.discover #results .tbl[data-kb] th:first-child{background:var(--bg)}
 .discover #finder{margin-top:6px}
 .discover #found .metrics{margin-top:12px}
 .discover #storage:not(:empty){color:var(--mid);font-size:13px;margin-top:14px}
@@ -105,7 +115,10 @@
 .discover .tbl th:not(:first-child){scroll-snap-align:end}
 .discover .company small,.discover #cases td:last-child{word-break:keep-all}
 .discover td span{white-space:nowrap}}
-@container (max-width:339px){.discover table{--fit:2}}
+@container (max-width:339px){
+.discover table{--fit:2}
+.discover #results table:has(.setup-labels){--lead:96px}
+.discover #results .setup-labels{min-width:calc((100cqi - var(--lead))/2);white-space:normal;overflow-wrap:anywhere}}
 @container (min-width:432px){.discover table{--fit:4}}
 @container (min-width:512px){.discover table{--fit:5}}
 @container (min-width:600px){.discover #sectors table{--fit:6}}

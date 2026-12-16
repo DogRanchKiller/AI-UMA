@@ -15,6 +15,36 @@ def _market(frame, dates):
                           for r in frame[frame.date == d].itertuples()}, lists={}, complete=True) for d in dates}
 
 
+def test_completed_returns_skip_open_period_and_require_all_sessions(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, 'DATA', tmp_path)
+    days = pd.bdate_range('2026-08-31', '2026-10-09').strftime('%Y-%m-%d').tolist()
+    days = [d for d in days if d != '2026-09-25' and not '2026-10-01' <= d <= '2026-10-07']
+    a, b = 'sh600001', 'sh600002'
+    prices = {'2026-08-31': 10, '2026-09-18': 11, '2026-09-24': 12, '2026-09-30': 6.6,
+              '2026-10-08': 5, '2026-10-09': 9}
+    frame = make_bars(a, [prices.get(d, 10) for d in days], days=days)
+    frame.loc[frame.date >= '2026-09-30', 'adj'] = 2.
+    frame = pd.concat([frame, frame[frame.date != '2026-09-29'].assign(code=b)])
+    market = _market(frame, days[-4:])
+    data = horizons.build(frame, days, market, [a, b])
+    def move(day, code, period):
+        return market[day]['rows'][code][7 + data['horizons'].index(period)]
+    assert move('2026-09-29', a, 'week') == pytest.approx(9.090909)
+    assert market['2026-09-30']['periodEnd'] == {'week': True, 'month': True}
+    assert market['2026-10-08']['closed'] == {'week': '2026-09-30', 'month': '2026-09-30'}
+    assert move('2026-10-08', a, 'week') == 10
+    assert move('2026-10-08', a, 'month') == 32
+    assert move('2026-10-08', b, 'week') is None and move('2026-10-08', b, 'month') is None
+    # 上周末是节前 9 月 30 日收盘 6.60，本周收盘 9.00。
+    assert move('2026-10-09', a, 'week') == pytest.approx(36.363636)
+    past = _market(frame, ['2026-10-08'])
+    horizons.build(frame, days, past, [a, b])
+    assert past['2026-10-08'] == market['2026-10-08']
+    missing = _market(frame, ['2026-09-30'])
+    horizons.build(frame, set(days) - {'2026-09-28'}, missing, [a,b])
+    assert not missing['2026-09-30']['closed']
+
+
 def test_overhead_uses_adjusted_prior_volume_and_stops_at_missing_sessions():
     grid = np.ones((7, 122, 1))
     grid[3, :, 0] = [90.] + [11.]*20 + [9.]*100 + [10.]

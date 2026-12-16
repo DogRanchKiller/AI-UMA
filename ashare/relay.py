@@ -18,6 +18,7 @@ TIERS = (('首板', 1, 1), ('2 板', 2, 2), ('3 板及以上', 3, 99))
 WINDOW = 5
 MD_TITLE = '## 接力：昨天的板今天怎样'
 SLOT = '<!--晚间补充-->'
+MARKET_SLOT = '<!--市场诊断-->'
 POOL_OK = ('东财', '同花顺')
 NOTE = ('只数是昨天这一档的非 ST 主板股里、今天有成交的（停牌、缺行情和今天戴帽的不算）。摸到涨停 = 今天收盘封住、在炸板池里，或收盘快照的最高价等于涨停价'
         '（炸板后又跌停的、碰到涨停价但东财没算封过板的都算摸到过）。「封住 / 只数」和「封住 / 摸到」回答的是两件事，近 5 日是把股票数加起来再除，'
@@ -288,6 +289,10 @@ def ratio(a, b) -> str:
 
 def insert_md(text: str, extra: str) -> str:
     """把补充段插在「昨天涨停的今天去哪了」（没有就「连板梯队」）那一节后面；都没有就放在「说明」前面。"""
+    if extra.startswith('## 市场诊断：') and '\n## 近几个交易日' in text:
+        readout, title, rest = extra.partition(MD_TITLE)
+        text = text.replace('\n## 近几个交易日', '\n' + readout + '## 近几个交易日', 1)
+        extra = title + rest
     if not extra:
         return text
     for anchor in ('\n## 昨天涨停的今天去哪了', '\n## 连板梯队'):
@@ -303,4 +308,7 @@ def insert_md(text: str, extra: str) -> str:
 
 
 def insert_html(page: str, extra: str) -> str:
+    if MARKET_SLOT in extra:
+        readout, _, extra = extra.partition(MARKET_SLOT)
+        page = page.replace(MARKET_SLOT, readout, 1)
     return page.replace(SLOT, extra, 1) if extra and page.count(SLOT) == 1 else page

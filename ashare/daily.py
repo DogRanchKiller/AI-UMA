@@ -17,9 +17,9 @@ from datetime import date, datetime, time, timedelta
 import pandas as pd
 
 from . import (advice, bars, board, duel, frozen, live, online, paths, patterns, recap, recommend, regime, relay, report, rules,
-               run_status, sources, themes, track, trend, user_picks, web, web_history, web_recommend)
+               industry_flow, market_read, run_status, sources, themes, track, trend, user_picks, web, web_history, web_recommend)
 from .run_status import status
-from .net import repair_deadline
+from .net import MarketRedirect, repair_deadline
 from .sources import SOURCE_PENDING, saved_source as _saved_source, source_kind as _source_kind
 
 INFO = paths.DATA / 'info.csv'      # 代码 → 名称、行业，取自最近的快照
@@ -171,7 +171,8 @@ def take_snapshot(today: date | None = None, with_flow: bool = True, qq_window=N
         else:
             log(f'东财快照日期或覆盖不足（{len(snap)} 只，平时约 {typical} 只），核对腾讯')
     except Exception as exc:
-        log(f'东财快照失败（{type(exc).__name__}），改用腾讯')
+        detail = str(exc) if isinstance(exc, MarketRedirect) else type(exc).__name__
+        log(f'东财快照失败（{detail}），改用腾讯')
     if check_qq:
         codes = info['code'].tolist() or sorted(bars.load()['code'].unique())
         token = sources.snapshot_request.set((window, as_of))
@@ -488,18 +489,23 @@ def _cached_pool(directory, kind):
 
 
 def industry_days(day, n=5) -> dict:
+    return _industry_review(day, n)[0]
+
+
+def _industry_review(day, n=5):
     day = str(day)
     if n < 1:
-        return {'days': [], 'rows': []}
+        return {'days': [], 'rows': []}, {'verified': [], 'cooled': []}
     prior = sorted(p.name for p in paths.DAILY.glob('????-??-??') if p.name < day and
                    any((p / name).is_file() for name in ('summary.json', 'zt.csv', 'picks.csv')))
     days = (prior + [day])[-min(n, 5):]
     meta = load_info().set_index('code')
     directory = paths.day_dir(day)
     picks = _industry_frame(_read_csv(directory / 'picks.csv'), meta)
-    counts = []
+    counts, verified = [], []
     for d in days:
         pool = _cached_pool(paths.day_dir(d), 'zt')
+        verified.append(pool is not None)
         if pool is None:   # 缺池那天的首板和连板已由 recap 按日线整理
             historical = picks if d == day else _industry_frame(_read_csv(paths.day_dir(d) / 'picks.csv'), meta)
             sealed = historical[historical['list'].isin(['first', 'ladder'])]
@@ -530,7 +536,11 @@ def industry_days(day, n=5) -> dict:
              'zb': int(broken.get(ind, 0)) if broken_pool is not None else None,
              'top': None if ind in unknown else int(top.get(ind, 0)),
              'net': recap._yi(net.get(ind)), 'picks': int(selected.get(ind, 0))} for ind in ranking.index[:12]]
-    return {'days': days, 'rows': rows}
+    cooled = []
+    if len(days) >= 2 and all(verified[-2:]):
+        faded = moves[(moves.iloc[:, -2] >= 2) & (moves.iloc[:, -1] < 2)]
+        cooled = [f'{name} {a} → {b}' for name, a, b in faded.iloc[:, -2:].itertuples(name=None)]
+    return {'days': days, 'rows': rows}, {'verified': verified, 'cooled': cooled}
 
 
 def theme_days(day, n=5, *, b=None) -> dict:
@@ -671,11 +681,18 @@ def publish(day: date, r: dict, f: pd.DataFrame, b=None) -> str:
         t = track.evaluate(picks, f)
         track.save_track(t)
     recent = [r['summary'] if row['day'] == str(day) else row for row in _summaries(str(day))]
-    review = track.review_summary(t, f, load_info())
+    info = load_info()
+    review = track.review_summary(t, f, info)
     args = (r['summary'], recent, r['lists'], review, datetime.now())
-    kw = dict(history=_read_csv(CHECKUP_TOTAL), ind5=industry_days(day), fate=r['fate'],
+    ind5, rotation = _industry_review(day)
+    kw = dict(history=_read_csv(CHECKUP_TOTAL), ind5=ind5, fate=r['fate'],
               theme5=theme_days(day, b=b if b is not None else f))
     zt = _cached_pool(paths.day_dir(day), 'zt')
+    try:
+        diagnosis = market_read.build(r['summary'], recent, feat, info.set_index('code').industry, ind5 | rotation, zt)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log(f'收盘诊断未生成：{exc}')
+        diagnosis = ('市场诊断待核', [('资料不足', '请查看市场概况。')])
     prior = recent[-2] if len(recent) > 1 else None
     try:
         previous = _read_csv(paths.day_dir(prior['day']) / 'picks.csv') if prior else None
@@ -713,7 +730,7 @@ def publish(day: date, r: dict, f: pd.DataFrame, b=None) -> str:
     _write_text(text, paths.REPORTS / f'{day}.md')
     _write_text(page, paths.REPORTS / f'{day}.html')
     write_doc_pages(args[-1])
-    extra_md, extra_html = _write_extra(day, calendar, traded)
+    extra_md, extra_html = _write_extra(day, calendar, traded, diagnosis, info, r['summary'], r['lists'], b)
     if latest:
         _write_next(day, r, cards, review, t, args[-1], sorted(set(f['date'])))
         _latest(relay.insert_md(text, extra_md), relay.insert_html(page, extra_html))
@@ -794,6 +811,24 @@ def write_factor_page(log) -> bool:
         return False
 
 
+def write_stock_page(data, log, study=None) -> bool:
+    try:
+        from . import web_stock
+        report = web_stock.build(data, study)
+        _write_text(web_stock.page(data, report=report), paths.REPORTS / '个股分析.html')
+    except Exception as exc:
+        log(f'个股分析页更新失败：{type(exc).__name__}: {exc}')
+        return False
+    if paths.private_jobs():
+        try:
+            from . import dialogue
+            dialogue.write(data=data, report=report)
+        except Exception as exc:
+            log(f'行情问答更新失败：{type(exc).__name__}: {exc}')
+            return False
+    return True
+
+
 def write_discover_page(log) -> bool:
     """只从本机存档生成，失败时保留上次可用的页面。"""
     try:
@@ -803,7 +838,8 @@ def write_discover_page(log) -> bool:
     except Exception as exc:
         log(f'主板发现页更新失败：{type(exc).__name__}: {exc}')
         return False
-    if paths.HOME == paths.ROOT:
+    study = None
+    if paths.private_jobs():
         try:
             from . import web_decision
             study = web_decision.build(data)
@@ -812,8 +848,9 @@ def write_discover_page(log) -> bool:
             _write_text(brief, paths.REPORTS / '决策.md')
         except Exception as exc:
             log(f'发现页已更新，决策页更新失败：{type(exc).__name__}: {exc}')
+            write_stock_page(data, log)
             return False
-    return True
+    return write_stock_page(data, log, study)
 
 
 def write_history_page(packing=False, *, local_only=False) -> None:
@@ -844,13 +881,21 @@ def write_history_page(packing=False, *, local_only=False) -> None:
         _copy_out(*(f"{r['day']}.html" for r in rows if r['page']), '历史.html')
 
 
-def _write_extra(day: date, calendar=(), traded=None) -> tuple[str, str]:
-    """晚间补充段（接力）：只进最新版，存一份给 9:26 从日期版重出最新版时插回去。
+def _write_extra(day: date, calendar, traded, diagnosis, info, summary, lists, b) -> tuple[str, str]:
+    """晚间补充段（市场诊断、行业资金和接力）：只进最新版，存一份给 9:26 从日期版重出最新版时插回去。
     这段算不出来或存不下都不影响复盘本身发布：记日志，两份一起留空（最新版就和日期版一样）。"""
     d = paths.day_dir(day)
     try:
         rel = relay.build(str(day), calendar, traded)
-        extra = report.relay_section(rel), web.relay_section(rel)
+        try:
+            md, html = industry_flow.sections(str(day), info.set_index('code').industry,
+                                              summary.get('hot', []), publishing=summary,
+                                              picks=web._merged(lists), bars=b)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            log(f'行业资金未生成：{exc}')
+            md, html = '行业涨跌与五日资金待核。\n\n', '<p>行业涨跌与五日资金待核。</p>'
+        extra = (report.market_section(*diagnosis) + md + report.relay_section(rel),
+                 web.market_section(*diagnosis) + html + relay.MARKET_SLOT + web.relay_section(rel))
         _write_text(extra[0], d / 'extra.md')
         _write_text(extra[1], d / 'extra.html')
         return extra
@@ -904,13 +949,19 @@ def _request_refresh():
 
 
 def _pages():
+    from . import web_factors
+
     pages = {}
     for kind, name in (('复盘', '最新'), ('历史', '历史'), ('体检', '体检'), ('规则', '规则'), ('模拟', '模拟'),
-                       ('因子', '因子研究'), ('发现', '发现')):
+                       ('因子', '因子研究'), ('发现', '发现'), ('个股分析', '个股分析')):
         path = paths.REPORTS / f'{name}.html'
         if path.is_file():
             text = path.read_text(encoding='utf-8')
-            pages[kind] = web_history.shared(text) if kind == '历史' else text
+            if kind == '历史':
+                text = web_history.shared(text)
+            elif kind == '因子':
+                text = web_factors.shared(text)
+            pages[kind] = text
     return pages
 
 
@@ -935,8 +986,16 @@ def _live_batch():
 
 def write_local_live(data: dict) -> None:
     """盘中才知道浏览器选了谁，本机页预带主板的昨低折算依据。"""
+    from . import plan_review
+
     base = {}
+    plans = None
     if data['day']:
+        try:
+            plans = plan_review.batch(data['day'])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            log(f'盘中计划核验缺档：{exc}')
+            plans = dict(day=data['day'], issue='原计划或行情档无法读取')
         market = sources.saved_table(paths.day_dir(data['day']) / 'market.csv', require_date=True)
         if market is not None and {'low', 'close', 'volume', 'name'} <= set(market):
             for col in ('low', 'close', 'volume'):
@@ -944,7 +1003,7 @@ def write_local_live(data: dict) -> None:
             base = {r.code: [r.low, r.close, r.name] for r in market.itertuples()
                     if 0 < r.low <= r.close < math.inf and r.volume > 0
                     and isinstance(r.name, str) and board.tradable_name(r.name)}
-    _write_text(live.page({**data, 'watchBase': base}), paths.REPORTS / '盘中.html')
+    _write_text(live.page({**data, 'watchBase': base, 'planReview': plans}), paths.REPORTS / '盘中.html')
 
 
 def _live_payload():
@@ -1438,6 +1497,11 @@ def midday(now: datetime | None = None, *, clock=datetime.now) -> date:
     full = bool(expected) and len(snap) >= .95 * expected   # 没有资料表就不知道平常多少只，不报合计
     amount = f'{net.sum() / 1e8:+.1f} 亿' if src == '东财' and full and len(net) and net.notna().all() else '—'
     log(f'午间快照 {day}：{len(snap)} 只（{label}），主板主力净额 {amount}')
+    if paths.private_jobs() and (paths.REPORTS / '盘中.html').is_file():
+        try:
+            write_local_live(live_data())
+        except Exception as exc:
+            log(f'午间计划核验刷新失败：{exc}')
     return day
 
 

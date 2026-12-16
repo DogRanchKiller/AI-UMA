@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import json
 from collections import Counter, defaultdict
+from datetime import datetime
 from statistics import fmean
 
+from ashare import decision_sim
 from ashare.patterns import COST, PATTERNS
 
 
@@ -39,11 +41,21 @@ def _records(data, day):
         signal, target = plan['day'], plan['target']
         if signal > day:
             continue
-        if target != path.stem or not signal <= plan.get('sealed', '')[:10] < target:
+        try:
+            decision_sim._seal_target(plan, datetime.fromisoformat(plan['sealed']), path.stem)
+        except (ValueError, KeyError, TypeError):
             invalid.append('plans/' + path.name)
             continue
         book = books.get(target)
         matched = book and book['planned']
+        if matched:
+            orders = Counter((r['code'], r['action'], r['qty'], r['method'], r['reason'])
+                             for r in plan['rows'] if r['qty'])
+            executed = Counter((t['code'], t['action'], t.get('qty'), t.get('method'), t.get('trigger'))
+                               for t in book['trades'])
+            if orders != executed:
+                invalid.append('委托与结算不符/' + path.name)
+                continue
         if not matched:
             pending.append(dict(target=target, sealed=plan['sealed'], version=plan['version'],
                                 status='未到目标日' if target > day else '缺结算',
@@ -208,7 +220,7 @@ def run(ctx: dict) -> dict:
         counts = '、'.join(f'{k} {v}' for k, v in p['actions'].items())
         lines.append(f"{p['target']}（v{p['version']}，{p['status']}）：{counts}。")
     if d1['invalid']:
-        lines.append('封存或账本日期不符，已排除：' + '、'.join(d1['invalid']))
+        lines.append('封存或账本未通过核对，已排除相关归因：' + '、'.join(d1['invalid']))
     for action in ('等待', '待核'):
         if action in d1['reasons']:
             top = list(d1['reasons'][action].items())[:3]

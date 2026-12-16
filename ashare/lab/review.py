@@ -45,6 +45,9 @@ def _packets(cases):
         'is_limit 表示收盘涨停，null 表示缺数。仅返回填好的 answers 数组，保留题号、日期、期限和角色。'
         'reviewer 填唯一代号（1–40 个中英文字、数字、点、下划线或短横线）；evidence 引用题中指标，'
         'risk 写最强反例或数据缺口，invalidate 写可核对的失效条件，三项各 1–500 字。'
+        '另填 check 对象，必须与 invalidate 一致，仅检验次交易日收盘时的一项指标（按题包同口径保留三位小数）。'
+        'field 选 r1、vx、gap_ma5 或 gap_ma20，op 选 < 或 >，value 填有限数字。例：次日跌破5日线，'
+        'check={"field":"gap_ma5","op":"<","value":0}。'
     )
     packets = {'instructions': '把 analyst 单独交给至少两个互不可见的 AI，challenge 单独给另一位反方。'
                '各自用不同代号，收齐后合并 answers 为一个 JSON 数组导入。不要发送本地对照表或旧答卷。'}
@@ -56,7 +59,7 @@ def _packets(cases):
             'prompt': common + prompt,
             'facts': {key: case['facts'] for key, case in cases.items()},
             'answers': [dict(case_id=key, date=c['date'], horizon=c['horizon'], role=role,
-                             reviewer='', p_net_positive=None, evidence='', risk='', invalidate='')
+                             reviewer='', p_net_positive=None, evidence='', risk='', invalidate='', check=None)
                         for key, c in cases.items()],
         }
     return packets
@@ -95,19 +98,23 @@ def submitted(path):
     day, name = folder.name, path.stem
     role = ROLES[name]
     packet = json.loads((folder / f'{role}.json').read_text(encoding='utf-8-sig'))
+    return validate_submission(packet, day, name, read_answers(path) if packet['answers'] else [])
+
+
+def validate_submission(packet, day, name, rows):
+    role = ROLES[name]
     expected = {(r['case_id'], r['horizon']) for r in packet['answers']}
-    if any(r['date'] != day or r['role'] != role for r in packet['answers']):
+    if len(expected) != len(packet['answers']) or any(r['date'] != day or r['role'] != role for r in packet['answers']):
         raise ValueError('题包错日或角色不符')
     if not expected:
         return []
-    rows = read_answers(path)
-    if (len(rows) != len(expected) or not all(_valid(r, day) and r['date'] == day and r['role'] == role
+    if (not isinstance(rows, list) or len(rows) != len(expected) or not all(_valid(r, day) and r['date'] == day and r['role'] == role
             and r['reviewer'] == name for r in rows) or {(r['case_id'], r['horizon']) for r in rows} != expected):
         raise ValueError('答卷与题包不符')
     return rows
 
 
-def _match(panel, day, cases, reviews):
+def _match(panel, day, cases, reviews, archive=None):
     valid = [r for r in reviews if _valid(r, day)]
     rejected = Counter(invalid=len(reviews) - len(valid), duplicate=0)
     counts = Counter((r['case_id'], r['reviewer'].casefold()) for r in valid)
@@ -130,7 +137,7 @@ def _match(panel, day, cases, reviews):
             if key not in pending or (when == day and key not in cases):
                 continue
             net = None
-            if when < day:
+            if when < day and (archive is None or _snapshot(panel.loc[i]) == archive[when]['facts'][key]):
                 end = panel.at[i, f'end{h}']
                 if pd.notna(end) and when < end <= day:
                     value = panel.at[i, f'y{h}']
@@ -153,7 +160,7 @@ def _audit(matched):
                 estimates.append(p)
                 if net is not None:
                     errors[r['reviewer']].append((p - int(net > 0)) ** 2)
-            answers.append({k: r[k] for k in ('reviewer', 'role', 'p_net_positive', 'evidence', 'risk', 'invalidate')})
+            answers.append({k: r.get(k) for k in ('reviewer', 'role', 'p_net_positive', 'evidence', 'risk', 'invalidate', 'check')})
         comparable = len(estimates) >= 2
         checks.append({
             'case_id': key, 'date': rows[0]['date'], 'code': code, 'horizon': rows[0]['horizon'],
@@ -184,8 +191,14 @@ def run(ctx: dict) -> dict:
             cases[key]['strategies'].append(c['strategy'])
 
     reviews = ctx.get('reviews', [])
-    matched, rejected = _match(panel, day, cases, reviews)
-    checks, scores = _audit(matched)
+    archive = ctx.get('archive', {}).get(day)
+    matched, rejected = _match(panel, day, archive['facts'] if archive else cases, reviews, ctx.get('archive'))
+    if 'archive' in ctx:
+        from .blind import START
+        checks, _ = _audit(matched)
+        _, scores = _audit([item for item in matched if item[3][0]['date'] < START])
+    else:
+        checks, scores = _audit(matched)
     comparable = [c for c in checks if c['spread'] is not None]
     opposed = [c for c in comparable if c['opposed']]
     n = sum(s['n'] for s in scores.values())
@@ -193,7 +206,7 @@ def run(ctx: dict) -> dict:
     challenged = sum(c['has_challenge'] for c in checks)
     lines = [
         f'阶段 3 共 {len(candidates)} 项，缺当日数据或期限不支持 {missing} 项；按原顺序取前 {_LIMIT} 个不同的股票和期限组合。'
-        '由本机 Camber 分发匿名包，两份分析和一份反方分别作答。核对依据、反例和失效条件，投票不参与排序。',
+        '两份分析和一份反方分别作答。核对依据、反例和失效条件，投票不参与排序。',
         f'导入 {len(reviews)} 份，格式或日期无效 {rejected["invalid"]}，同人同题重复剔除 {rejected["duplicate"]}，'
         f'无法对齐 {rejected["unmatched"]}。共 {len(checks)} 题有回填，{challenged} 题有反方；'
         f'{len(comparable)} 题有至少两份有效估计，其中 {len(opposed)} 题分处 0.5 两侧。反方与弃评不参与评分。',
@@ -202,7 +215,7 @@ def run(ctx: dict) -> dict:
         lines.append('分歧最大的题（估计极差）：' + '；'.join(
             f"{c['date']} {c['code']} / {c['horizon']} 日 {c['spread']:.1%}"
             for c in sorted(comparable, key=lambda c: -c['spread'])[:_LIMIT]))
-    lines.append('导入记录不是事前封存，无法验证独立性、历史入选或是否看过结果。只按截至研究日已知的净收益是否严格为正评分，'
+    lines.append('以下只回顾旧卷或手动导入。导入记录不是事前封存，无法验证独立性、历史入选或是否看过结果。只按截至研究日已知的净收益是否严格为正评分，'
                  '未到期、缺数或无法成交不计。Brier 为估计与实际 0/1 的均方误差，越低越好，恒填 0.5 为 0.25；样本可能不同，不排名。')
     if scores:
         lines.append('|审阅代号|可评份数|Brier|\n|---|---:|---:|\n' + '\n'.join(

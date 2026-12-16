@@ -2,6 +2,17 @@
 .fac h1,.fac h2,.fac th{letter-spacing:0}
 .fac #compare{margin-top:26px}
 .fac .note{font-size:13px;margin:9px 0;color:var(--text2)}
+.fac #direction{padding:16px 18px;margin-top:16px;border:1px solid var(--line)}
+.fac-heading{display:flex;justify-content:space-between;gap:4px 12px;flex-wrap:wrap;font-size:13px;color:var(--text2)}
+.fac #direction h2{margin:5px 0;font-size:23px;line-height:1.4}
+.fac #direction p{margin:4px 0}
+.fac #direction .fac-evidence{margin-top:12px}
+.fac :is(#direction,#fac-detail) summary{color:var(--accent);cursor:pointer;font-size:14px;line-height:44px}
+.fac #direction details:not([open]){margin-bottom:-10px}
+.fac #compare h2{margin-bottom:12px}
+.fac #compare .fac-filters{margin:12px 0}
+.fac #compare .fac-scores{margin:12px 0;padding:12px 0}
+.fac #compare .fac-alert{margin:10px 0 0}
 .fac .fac-modes{display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:10px}
 .fac .seg label{flex:1;text-align:center}
 .fac .seg span{padding:7px 13px}
@@ -37,7 +48,7 @@
 .fac .fac-catalog td small{display:block;font-size:12px;color:var(--text3)}
 .fac .fac-catalog summary{font-size:12px;color:var(--text2);padding:5px 0;min-height:26px}
 .fac .fac-catalog details p{font-size:13px;margin:5px 0;font-weight:400}
-.fac summary{cursor:pointer}
+.fac summary{cursor:pointer;min-height:28px}
 .fac #method details{padding:12px 0;border-top:1px solid var(--line)}
 .fac #method p{font-size:14px;color:var(--text2)}
 .fac #match a{display:inline-flex;align-items:center;min-height:30px}

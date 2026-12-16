@@ -1,8 +1,9 @@
 (() => {
   const $ = id => document.getElementById(id);
-  const R = research(JSON.parse($('discover-data').textContent));
+  const R = research({...JSON.parse($('discover-data').textContent), changes:{}});
   $('discover-data').textContent = '';
   const {market, days, dates, changes} = R;
+  $('setup-options').innerHTML = Object.entries(R.setups).map(([key, [title]]) => `<option value="${key}">${title}</option>`).join('');
   const esc = s => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
   const pct = (v, n = 2, unit = '%') => v == null ? '—' : `<span class="${v > 0 ? 'up' : v < 0 ? 'down' : ''}">${v > 0 ? '+' : ''}${v.toFixed(n)}${unit}</span>`;
   const flow = v => v == null ? '—' : Math.abs(v) >= 1e8 ? pct(v / 1e8, 2, '亿') : pct(v / 1e4, 1, '万');
@@ -14,7 +15,7 @@
   const table = (heads, rows) => `<div class="tbl"><table><thead><tr>${heads.map(h => `<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
   const name = (r, day) => `<button class="link company" data-stock="${esc(r.code)}" data-day="${day}">${esc(r.name)}<small>${r.code.slice(2)}${r.ind ? ' · ' + esc(r.ind) : ''}</small></button>`;
   let saved = [], watch = [], held = [], mode = 'finder', active = '', back = null;
-  let day, rows, groups, screened, review, sort = 'five', desc = true, limit = 30, caseLimit = 30;
+  let day, rows, groups, screened, review, sort, lastPreset, desc = true, limit = 30, caseLimit = 30;
   const fields = ['preset', 'list', 'ind', 'min', 'ratio', 'flow'];
   const filters = () => Object.fromEntries(fields.map(id => [id, $(id).value]));
   const storageError = '浏览器存储不可用或空间不足，本次更改只在当前页面有效。';
@@ -67,6 +68,9 @@
     day = $('day').value = d;
     rows = R.snapshot(day);
     groups = R.breadth(day);
+    const eligible = rows.filter(r => r.list === '' && r.aligned != null);
+    $('outside').innerHTML = eligible.length ? `<button class="link" data-preset="aligned" data-list="out">榜外日周月同涨 · ${eligible.filter(r => r.aligned).length} 只</button>` :
+      `<span class="note">榜外同涨待核 · ${market[day].complete ? '缺可比样本' : '四榜不全'}</span>`;
     const chosen = $('ind').value;
     $('ind').innerHTML = '<option value="">全部行业</option>' + [...groups.keys()].sort((a, b) => a.localeCompare(b, 'zh')).map(option).join('');
     if (chosen && !groups.has(chosen)) $('ind').add(new Option(chosen));
@@ -117,6 +121,7 @@
     if (view === 'review') reverse();
   }
   function apply(f) {
+    $('within').value = '';
     for (const field of fields) $(field).value = f[field] || '';
     if (f.ind && !$('ind').value) $('ind').add(new Option(f.ind, f.ind, true, true));
     limit = 30;
@@ -124,6 +129,12 @@
   }
   function finder() {
     const f = filters();
+    const opportunity = R.opportunity(f.preset);
+    if (f.preset !== lastPreset) {
+      sort = opportunity ? 'rising' : 'five';
+      desc = true;
+      lastPreset = f.preset;
+    }
     const active = fields.slice(1).filter(k => f[k]).length;
     $('refine').querySelector('summary').textContent = active ? `筛选与保存 · 已选 ${active} 项` : '筛选与保存';
     screened = R.screen(rows, f, groups);
@@ -131,35 +142,86 @@
     const unseen = yes.filter(r => r.seen === false).length;
     const count = unknown === yes.length && yes.length ? '—' : unseen;
     const info = R.conditions[f.preset] ? [R.conditions[f.preset]] : [];
+    if (opportunity) {
+      const setup = R.setups[f.preset];
+      if (setup) info.push(setup[1], setup[2]);
+      else info.push('五类独立筛选，同股只列一次。四榜是复盘名单，D1 仅对部分股票补充财报、估值和公告。');
+      if ((f.preset === 'setups' || f.preset === 'returnIn') && rows.every(r => r.yesterday == null)) {
+        const prev = market[day].previous;
+        info.push(`前一交易日${market[prev]?.flow || '来源待核'}，当日${market[day].flow || '来源待核'}，缺相邻两日东财净额，回流待核。`);
+      }
+      if ((f.preset === 'setups' || f.preset === 'flatIn') && market[day].flow === '新浪') info.push('新浪只看当日。');
+      if (['leader','setups'].includes(f.preset) && !market[day].ladder) info.push('当日涨停池或行业板数不全。');
+    }
+    if (['aligned','diverged'].includes(f.preset)) {
+      if (f.list === 'out') info.push('限当日四榜之外');
+      info.push(cycleDates(market[day].closed, market[day].periodEnd));
+    }
     if (unknown) info.push(`${unknown} 只的五日名单不全`);
     if (f.preset === 'streak' && missing.length === rows.length) info.push('连续五日快照不足，可切换「全部主板」');
     if (f.flow && !market[day].flow) info.push('当日资金来源未核实');
     if (['counter','stronger'].includes(f.preset) || f.ind) info.push(industrySource());
-    $('found').innerHTML = stats([['符合条件', yes.length], ['近五日均未上榜', count], ['当日上榜', market[day].complete ? yes.filter(r => r.list).length : '—'], ['缺少条件数据', missing.length]]) +
-      (info.length ? `<p class="note">${info.join(' · ')}</p>` : '');
+    const enough = missing.length < rows.length;
+    $('found').innerHTML = stats(opportunity ? [['符合条件', enough ? yes.length : '—'], ['其中明显上行', enough ? yes.filter(r => r.rising).length : '—'],
+      ['多类重叠', enough ? yes.filter(r => r.hits.length > 1).length : '—'], ['资料不足', missing.length]] :
+      [['符合条件', yes.length], ['近五日均未上榜', count], ['当日上榜', market[day].complete ? yes.filter(r => r.list).length : '—'], ['缺少条件数据', missing.length]]) +
+      (info.length ? `<p class="note">${info.join(opportunity ? '' : ' · ')}</p>` : '');
     $('save').disabled = !yes.length;
     renderRows();
     tracking();
   }
   function renderRows() {
-    const data = screened.yes;
+    const query = $('within').value.trim().toLowerCase();
+    const data = query ? screened.yes.filter(r => r.code.includes(query) || r.name.toLowerCase().includes(query)) : screened.yes;
+    $('visible-count').textContent = query ? `匹配 ${data.length} 只 · 保存时仍按全部筛选结果` : '';
+    const opportunity = R.opportunity($('preset').value);
     if (!data.length) {
-      $('results').innerHTML = empty('没有可列出的股票。');
+      $('results').innerHTML = query ? '<button class="link" id="clear-query">未匹配，清除搜索</button>' :
+        empty(opportunity && screened.missing.length === rows.length ? '资料不足，暂不能判断。' : '没有可列出的股票。');
       return;
     }
     const heads = [['code', '股票'], ['pct', '当日涨幅'], ['five', '五日涨幅'], ['r20','20 日'], ['r60','60 日'],
       ['peer20','20 日对同行'], ['market20','20 日对主板'], ['r120','120 日'], ['r250','250 日'], ['ratio', '量比'], ['net', '主力净额'], ['list', '当日四榜']];
-    const title = heads.map(([k, t]) => `<button class="sort" data-by="${k}">${t}${sort === k ? desc ? ' ↓' : ' ↑' : ''}</button>`);
+    const cycles = ['aligned','diverged'].includes($('preset').value);
+    if (opportunity) heads.splice(1, 0, [null, '符合条件'], ['rising', '趋势']);
+    if (cycles) heads.splice(2, 0, ['week', '周涨幅'], ['month', '月涨幅']);
+    if (!heads.some(([key]) => key === sort)) { sort = 'five'; desc = true; }
+    const title = heads.map(([k, t]) => k ? `<button class="sort" data-by="${k}">${t}${sort === k ? desc ? ' ↓' : ' ↑' : ''}</button>` : t);
     data.sort((a, b) => {
       const x = a[sort], y = b[sort];
       if (x == null || y == null) return Number(x == null) - Number(y == null);
-      return (desc ? -1 : 1) * (typeof x === 'string' ? x.localeCompare(y, 'zh') : x - y);
+      return (desc ? -1 : 1) * (typeof x === 'string' ? x.localeCompare(y, 'zh') : x - y) || a.code.localeCompare(b.code);
     });
-    $('results').innerHTML = table(title, data.slice(0, limit).map(r => `<tr><td>${name(r, day)}</td><td>${pct(r.pct)}</td>
+    $('results').innerHTML = table(title, data.slice(0, limit).map(r => `<tr><td>${name(r, day)}</td>
+      ${opportunity ? `<td class="setup-labels">${r.hits.map(k => R.setups[k][0]).join('<br>')}</td><td>${trendLabel(r)}</td>` : ''}<td>${pct(r.pct)}</td>
+      ${cycles ? `<td>${pct(r.week)}</td><td>${pct(r.month)}</td>` : ''}
       <td>${pct(r.five)}</td><td>${pct(r.r20)}</td><td>${pct(r.r60)}</td><td>${pct(r.peer20,2,' 点')}</td><td>${pct(r.market20,2,' 点')}</td>
       <td>${pct(r.r120)}</td><td>${pct(r.r250)}</td><td>${ratio(r.ratio)}</td><td>${flow(r.net)}</td><td>${label(r.list)}</td></tr>`)) +
       (limit < data.length ? `<button class="more" id="next">更多股票 · ${limit} / ${data.length}</button>` : '');
     $('results').querySelector(`[data-by="${sort}"]`).parentElement.setAttribute('aria-sort', desc ? 'descending' : 'ascending');
+  }
+  const trendLabel = r => r.rising == null ? '待核' : r.rising ? '明显上行' : '未确认';
+  function setupDetail(r) {
+    const m = market[day], prior = dates[dates.indexOf(day) - 1];
+    const mid = `20 日 ${pct(r.r20)}，收盘 ${ratio(r.close)}，20 日线 ${ratio(r.ma20)}（较 5 日前 ${pct(r.slope20)}）`;
+    const money = `${day.slice(5)} ${m.flow || '来源待核'} ${flow(r.net)}`;
+    const pair = r.yesterday == null ? `${prior?.slice(5) || '上日'} ${market[prior]?.flow || '来源待核'}、${day.slice(5)} ${m.flow || '来源待核'}，缺可比的相邻交易日东财净额` :
+      `${prior.slice(5)} 东财 ${flow(r.yesterday)} → ${money}`;
+    const evidence = {
+      leader: r.ladder ? `涨停池 · ${esc(r.ladder[0])}，${r.ladder[1]} 板，同行最高 ${r.ladder[2]} 板` :
+        r.sealed === false ? '不在当日涨停池' : '缺当日涨停池、行业或板数',
+      steady: `近 5 日上涨 ${r.up5 ?? '—'} 天，累计 ${pct(r.r5)}，${mid}`,
+      flatIn: `近 5 日 ${pct(r.r5)}，收盘区间幅度 ${r.range5 == null ? '—' : ratio(r.range5) + '%'}，${money}`,
+      returnIn: `昨日较前高 ${pct(r.dip)}，今日 ${pct(r.pct)}，${mid}。${pair}`,
+      platform: `收盘 ${ratio(r.close)}，前 20 日高点 ${ratio(r.high20)}，成交量为前 5 日均量的 ${ratio(r.vx)} 倍`
+    };
+    const hits = r.hits.map(k => R.setups[k][0]);
+    return `<div class="setup-detail"><h3>${hits.join(' · ') || '五类机会'}<small>${trendLabel(r)}</small></h3>
+      ${r.hits.length ? `<p class="note">${r.hits.map(k => R.setups[k][2]).join('')}</p>` : ''}
+      <details class="levels"><summary>逐项核对五类机会</summary>
+      <p>明显上行：5 日、20 日涨幅均超过 1%，收盘高于上行的 20 日线。${!r.seasoned ? '有效日线不足 30 天。' : m.sessions < 24 ? '交易日历不连续或窗口不足。' : ''}</p>
+      ${Object.entries(R.setups).map(([k,[title,rule]]) => `<p><b>${title} · ${r.checks[k] == null ? '资料不足' : r.checks[k] ? '成立' : '不成立'}</b><br>${evidence[k]}。<br>${rule}</p>`).join('')}
+      </details></div>`;
   }
   function followTable(s) {
     const lines = ['yes', 'no'].map((k, i) => {
@@ -207,6 +269,12 @@
   $('saved-link').onclick = showSaved;
   $('tracking').ontoggle = tracking;
   $('clear').onclick = () => apply({preset: 'all'});
+  $('within').oninput = () => { limit = 30; renderRows(); };
+  $('within').onkeydown = e => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    e.preventDefault();  // 避免同一次回车再触发详情中刚获得焦点的关注按钮。
+    $('results').querySelector('[data-stock]')?.click();
+  };
   $('conditions').oninput = () => { limit = 30; finder(); };
   function industrySource() {
     return market[day].fallback ? `${market[day].fallback} 只行业来自本机映射` : '按当日行业归类';
@@ -223,6 +291,19 @@
     }
     data.sort((a, b) => (b[rank] ?? -Infinity) - (a[rank] ?? -Infinity) || b.n - a.n);
     const cell = v => v == null ? '—' : `<span class="breadth">${v.toFixed(1)}%<svg viewBox="0 0 100 4" aria-hidden="true"><rect width="100" height="4" rx="2"/><rect width="${v}" height="4" rx="2"/></svg></span>`;
+    if (rank === 'inRate') {
+      const m = market[day];
+      $('industry-note').textContent = `${data.length} 个行业 · 当日净入家数 / 有值家数，按占比排序。${industrySource()}${exclude ? ' · 逐日剔除涨停' : ''}。` +
+        (m.splitNote ? `${m.splitNote}，不拆上下午。` : '上午、午后只比同股同源且分段成交额可核的样本。') + '各日独立，家数不代表金额。';
+      const count = g => g?.covered ? `${g.inflow} / ${g.covered}` : '—';
+      const heads = ['行业','净入占比','有值 / 样本','上午净入','午后净入', ...recent.map(d => `${d.slice(5)}<small>${market[d]?.flow || '待核'}</small>`)];
+      $('sectors').innerHTML = data.length ? table(heads, data.map(g => `<tr>
+        <td><button class="link" data-sector="${esc(g.ind)}">${esc(g.ind)}</button></td><td>${cell(g.inRate)}</td>
+        <td>${g.covered} / ${g.eligible}</td><td>${g.pairs ? `${g.amIn} / ${g.pairs}` : '—'}</td>
+        <td>${g.pairs ? `${g.pmIn} / ${g.pairs}` : '—'}</td>${trend.map(t => `<td>${count(t.get(g.ind))}</td>`).join('')}</tr>`)) :
+        empty(exclude && !m.zt ? '当日涨停池没取到，无法核实剔除后的成分。' : '没有匹配的行业。');
+      return;
+    }
     $('industry-note').textContent = `${data.length} 个行业 · ${range}涨幅与上涨占比，右侧按近五个交易日逐日回看 · ${industrySource()}${exclude ? ' · 各日剔除当日涨停池' : ''}`;
     const heads = ['行业', '上涨 / 样本', `${range}中位`, '当日涨停', '较上日', '相对主板', ...recent.map(d => d.slice(5))];
     $('sectors').innerHTML = data.length ? table(heads, data.map(g => `<tr>
@@ -231,7 +312,11 @@
       <td>${pct(g.delta, 1, ' 点')}</td><td>${pct(g.diff, 2, ' 点')}</td>${trend.map(m => `<td>${cell(m.get(g.ind)?.rate)}</td>`).join('')}</tr>`)) :
       empty(exclude && !market[day].zt ? '当日涨停池没取到，无法核实剔除后的成分。' : '没有匹配的行业。');
   }
-  $('sector').oninput = $('exclude').onchange = $('rank').onchange = $('period').onchange = rotation;
+  $('sector').oninput = $('exclude').onchange = $('period').onchange = rotation;
+  $('rank').onchange = () => {
+    $('period').disabled = $('rank').value === 'inRate';
+    rotation();
+  };
 
   function fallbackGraph(r) {
     const series = R.chart(r.code, day), last = series.at(-1).price;
@@ -318,12 +403,13 @@
     });
     const controls = [['day','日 K'],['week','周 K'],['month','月 K']].map(([k,t]) =>
       `<label><input type="radio" name="candles" value="${k}"${chartPeriod === k ? ' checked' : ''}><span>${t}</span></label>`).join('');
-    return `${trendSummary(r, trend)}<details class="levels"><summary>判断依据与原始指标</summary>
+    return `${trendSummary(r, trend)}<p>${cycleSummary(r)} · 日 ${pct(r.pct)} / 周 ${pct(r.week)} / 月 ${pct(r.month)}</p>
+      <p class="note">${cycleDates(market[day].closed, market[day].periodEnd)}</p><details class="levels"><summary>判断依据与原始指标</summary>
       <p>${breakout} · ${cross}。前 60 日最高收盘 ${ratio(r.top60)} 元${move}。此前 20 日盘中低点 / 高点：${ratio(r.low20)} / ${ratio(r.high20)} 元。</p>
       <p>ATR14 ${r.atr == null ? '—' : r.atr.toFixed(4)+' 元（收盘的 '+(100*r.atr/r.close).toFixed(2)+'%）'} · 当日量 / 前 5 日均量 ${r.vx == null ? '—' : r.vx.toFixed(3)+' 倍'} · ${label(r.list)}</p>
       <p>各周期上涨且收盘高于同周期均线，记为上行；下跌且收盘低于均线，记为下行。其余为震荡，缺日待核。短线力度比较相邻两个 5 日涨跌幅。</p>
       <p>先看收盘是否越过此前 20 日盘中高低点，再看昨日突破或跌破收盘区间后，今天是否回踩守住或收复，最后比较短中期方向。收盘下方或等价的区间端点作支撑，上方或等价的作压力，只是历史参考。</p>
-      <p>当日量达到此前 5 日均量的 1.5 倍算放量，不超过 0.8 倍算缩量。背离指当日涨跌和主力净额方向相反，连续两日只比较相邻交易日同一来源。以上描述截至研究日的走势，不代表后续收益。</p></details>
+      <p>当日量达到此前 5 日均量的 1.5 倍算放量，不超过 0.8 倍算缩量。背离指当日涨跌和主力净额方向相反，连续两日只比较相邻交易日的东财净额。新浪仅看当日。以上描述截至研究日的走势，不代表后续收益。</p></details>
       <figure><figcaption>截至 ${day} · 复权价格与成交量（手）</figcaption>
         <div class="seg" id="candle-period" role="group" aria-label="K 线周期" hidden>${controls}</div>
         <div id="candlesticks">正在展开日线…</div></figure>
@@ -340,6 +426,12 @@
       empty('研究日没有匹配的有效主板行情。');
   }
   function stock() {
+    if ($('detail-changes')) {
+      Object.assign(changes, JSON.parse($('detail-changes').textContent));
+      R.candles = JSON.parse($('detail-candles').textContent);
+      $('detail-changes').remove();
+      $('detail-candles').remove();
+    }
     matches();
     $('return').hidden = !back;
     $('return').textContent = back?.view === 'review' ? '返回反向复盘' : '返回筛选结果';
@@ -366,9 +458,10 @@
         <td>${flow(a?.[5])}<small>${a?.[5] != null ? m.flow : ''}</small></td><td>${ratio(a?.[4])}</td><td>${a?.[3].toFixed(2) ?? '—'}</td></tr>`;
     });
     $('profile').innerHTML = `<div class="actions"><h2>${esc(r.name)}<small>${r.code.slice(2)} · ${esc(r.ind || '行业不明')}</small></h2>${toggle}
-      <a class="local" href="决策.html#overview/${r.code}">打开决策分析</a>${day !== days.at(-1) ? '<span class="local">决策页使用最新行情</span>' : ''}</div>
+      <a href="个股分析.html#${r.code}" data-v="个股分析" data-stock="${r.code}">个股分析</a>
+      <a class="local" href="决策.html#overview/${r.code}">打开决策分析</a>${day !== days.at(-1) ? '<span>分析页使用最新行情</span>' : ''}</div>
       ${stats([['收盘', r.close.toFixed(2)], ['当日涨幅', pct(r.pct)], ['五日涨幅', pct(trend?.recent)], ['主力净额', flow(r.net)]])}
-      ${horizons(r, trend)}
+      ${setupDetail(r)}${horizons(r, trend)}
       ${industry ? `<p class="note">${esc(r.ind)} · ${industry.up}/${industry.n} 家上涨，行业中位数（含本股）${pct(industry.mid)} · ${industrySource()}</p>` : ''}
       <details><summary>短期均线和量价变化</summary>${changeDetail(changes[day]?.[r.code], esc)}</details>
       <h3>逐日记录<small>截至 ${day} · ${records.length} 个复盘日</small></h3>
@@ -434,14 +527,18 @@
     const b = e.target.closest('button');
     if (!b) return;
     const d = b.dataset;
-    if (d.by) {
+    if (b.id === 'clear-query') {
+      $('within').value = '';
+      $('within').oninput();
+      $('within').focus();
+    } else if (d.by) {
       desc = d.by === sort ? !desc : d.by !== 'code';
       sort = d.by;
       renderRows();
       document.querySelector(`[data-by="${sort}"]`).focus({preventScroll: true});
     } else if (d.preset) {
       apply({preset:d.preset, list:d.list});
-      $('finder').scrollIntoView({block:'start'});
+      if (!b.closest('#outside')) $('finder').scrollIntoView({block:'start'});
       $('preset').focus({preventScroll:true});
     } else if (b.id === 'next') { limit += 50; renderRows(); }
     else if (d.sector) {

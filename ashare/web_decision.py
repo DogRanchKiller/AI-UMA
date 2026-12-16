@@ -1,14 +1,70 @@
 """本机决策页。跨页只传股票代码，个人计划和账户不会写进静态文件。"""
 from __future__ import annotations
 
+import base64
+import gzip
 import json
+import logging
 from html import escape
 
 from . import assets, paths, strategy_review, web, web_lab
+from . import lens_attribution, lens_cases, lens_flow, lens_fundamentals, lens_market, lens_methods, lens_trend, lens_validation
 
-VIEWS = (('overview', '概览'), ('company', '公司与估值'), ('plans', '研究记录'), ('risk', '仓位风险'),
+VIEWS = (('overview', '概览'), ('insights', '综合研究'), ('company', '公司与估值'), ('plans', '研究记录'), ('risk', '仓位风险'),
          ('journal', '成交归因'), ('study', '方法验证'), ('lab', '模型研究'), ('allocation', '指数配置'))
-PANELS = ('company', 'journal', 'sizing', 'method-study', 'allocation')
+PANELS = ('company', 'sizing', 'journal', 'method-study', 'allocation', 'insights')
+LENSES = {'market': ('市场环境', lens_market), 'flow': ('资金行为', lens_flow),
+          'trend': ('走势阶段', lens_trend), 'methods': ('策略与进出', lens_methods),
+          'fundamentals': ('企业质量', lens_fundamentals), 'cases': ('正反案例', lens_cases),
+          'attribution': ('决策归因', lens_attribution), 'validation': ('验证进度', lens_validation)}
+
+
+def refresh_insights(data, desk, keys=LENSES):
+    # 各项研究独立出结果。坏档不能让已算出的其他研究和模拟账本一起消失。
+    insights = desk.setdefault('insights', {})
+    for key in keys:
+        label, module = LENSES[key]
+        try:
+            report = module.build(data, desk)
+            json.dumps(report, allow_nan=False, ensure_ascii=False)
+            insights[key] = dict(report, label=label)
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, ArithmeticError):
+            logging.getLogger(__name__).exception('%s研究未生成', label)
+            insights[key] = dict(label=label, unavailable=True, title='资料待核', summary='本次研究未生成，请检查本机存档和运行日志。')
+
+
+def _tracking(days, codes):
+    """只带全市场可核的时点摘要。浏览器选择及代码交接文件不进入决策数据。"""
+    from . import plan_review, user_picks
+
+    result = []
+    for day in reversed(days[-5:]):
+        snapshots = plan_review._snapshots(day, codes)
+        quotes = user_picks._quotes(day, codes)
+        auction = {}
+        for code, row in snapshots.items():
+            if 'auction' not in row:
+                continue
+            a, q = row['auction'], quotes.get(code)
+            if not q or q['open'] != a['price'] or abs((a['price']/q['preclose']-1)*100-a['pct']) > .011:
+                auction[code] = None
+            else:
+                auction[code] = a['price']
+        item = dict(day=day, auction=auction, samples={})
+        result.append(item)
+        path = paths.DATA / 'minute' / day / 'radar.json'
+        if not path.is_file():
+            continue
+        try:
+            radar = json.loads(path.read_bytes())
+            if radar['day'] != day:
+                raise ValueError('跟踪日期不符')
+            samples = {c: [s['valid'], s['expected'], s['outside']] for c, s in radar['stocks'].items()
+                       if c in codes and s['expected']}
+            item.update(through=radar['through'], uncovered=radar.get('uncovered', 0), samples=samples)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            logging.getLogger(__name__).exception('%s 盘中跟踪摘要不可用', day)
+    return result
 
 
 def build(data, *, update=False):
@@ -48,7 +104,7 @@ def build(data, *, update=False):
                   recap={k: summary.get(k) for k in ('mood', 'zt', 'zb', 'dt')},
                   top=top, breadth=source['breadth'], candidates=candidates, extra=extra, feed=feed,
                   fallback=day != data['dates'][-1], errors=data['errors'], flows=flows,
-                  company=company.build(day), study=method_study.build(day), allocation=funds)
+                  company=company.build(day, stocks), study=method_study.build(day), allocation=funds)
     result['simulation'] = decision_sim.report(dict(result, overhead=source['overhead']), update=update)
     sim = result['simulation']
     if sim.get('trial'):
@@ -69,10 +125,19 @@ def build(data, *, update=False):
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
         from . import daily
         daily.log(f'自动研究记录未生成 {type(exc).__name__} {str(exc)[:120]}')
+    refresh_insights(data, result)
+    result['tracking'] = _tracking(source['bookDates'], stocks)
     return result
 
 
 def page(data):
+    # 全市场多期财报只供公司页使用，首开概览不解析它，也不修改共用的研究输入。
+    company = data.get('company', {})
+    if company.get('quality'):
+        company = company.copy()
+        raw = web._json(company.pop('quality')).encode('utf8')
+        company['packedQuality'] = base64.b64encode(gzip.compress(raw, compresslevel=5, mtime=0)).decode('ascii')
+        data = {**data, 'company': company}
     links = ''.join(f'<a href="#{key}" data-view="{key}">{name}</a>' for key, name in VIEWS)
     panels = {'lab': web_lab.panel(data['day'])}
     sections = ''.join(f'<section id="{key}" aria-label="{name}" hidden>{panels.get(key, "")}</section>'
@@ -87,12 +152,13 @@ def page(data):
     <nav class="desk-tabs" aria-label="决策工具">{links}
       <select id="desk-switch" aria-label="切换决策工具">{''.join(f'<option value="{key}">{name}</option>' for key, name in VIEWS)}</select>
     </nav>
+    <section id="desk-brief" aria-label="今日概览" hidden></section>
     <section id="daily-desk" aria-label="盘后自动计算" hidden></section>
     <section id="auto-research" hidden>{strategy_review.panel(data.get('autoResearch'))}</section>
     <div id="desk-stock"></div>{sections}
     <footer class="note">个人记录保存在当前浏览器。更换浏览器或清理网站数据前，请先导出记录。行情截至 {day}，行业缺失时采用本机归类。</footer>
     </main><script type="application/json" id="desk-data">{web._json(data)}</script>'''
-    scripts = ('daily-change', 'decision', 'research-plan', 'decision-sim', *PANELS, 'decision-summary')
+    scripts = ('daily-change', 'decision', 'research-plan', 'decision-sim', 'trade-cost', *PANELS, 'decision-summary')
     js = '\n;\n'.join(assets.text(f'{name}.js') for name in scripts)
     css = '\n'.join(assets.text(f'{name}.css') for name in ('decision', *PANELS)
                     if (assets.DIR / f'{name}.css').is_file())
@@ -104,6 +170,11 @@ def markdown(data):
     lines = [f"# 投资决策 · {data['day']} 收盘", '', '[打开本机交互页](决策.html) · [多周期行情](发现.html) · [候选证据](明日.html)', '',
               f"可查 {len(data['stocks']):,} 只主板股票。宽度统计按连续 61 个市场交易日有效的同一组股票计算。", '',
               '[模型研究与亏损复盘](决策.html#lab) · [完整研究报告](模型研究.md) · [自动运行核对](自动运行.md)', '']
+    if data.get('insights'):
+        lines += ['## 综合研究', '']
+        for key, report in data['insights'].items():
+            lines.append(f"- [{report['label']}](决策.html#insights//{key}) · {report['title']}。{report.get('summary', '')}")
+        lines.append('')
     if (sim := data.get('simulation')):
         p = sim['plan']
         status = sim['issue'] or sim.get('status') or (p['sealed'][:16].replace('T',' ') + ' 已封存' if p.get('sealed') else '预览，未封存')
@@ -160,7 +231,22 @@ def markdown(data):
                          + (f" {r['qty']} 股" if r['qty'] else '') + f"：{r['reason']}。{condition}")
         lines += ['', '买入超区间或开盘涨停放弃，卖出遇开盘跌停顺延。收盘按成交价下方 7% 检查止损，次日才可卖出。',
                   f"模拟净值 {equity}，现金 {sim['account']['cash']/100:,.2f} 元，已结算 {sim['sessions']} 日，"
-                  f"成交 {sim['fills']} 笔，费用 {sim['fees']/100:.2f} 元。盈亏与未成交对照见交互页。", '']
+                  f"成交 {sim['fills']} 笔，费用 {sim['fees']/100:.2f} 元。{sim['pnl']}。[逐笔复核与未成交原因](决策.html#journal)。", '']
+        if sim['history']:
+            h = sim['history'][0]
+            lines += [f"### {h['day']} 最近结算", '']
+            if not h['trades']:
+                lines += ['无模拟指令。', '']
+            for t in h['trades']:
+                r, q = h['original'].get(t['code']), h['review'][t['code']]
+                condition = '原预案缺档或与结算不符，仅看账本'
+                if r:
+                    condition = (f"开盘区间 {r['low']/100:.2f}–{r['high']/100:.2f} 元" if r['low'] else '开盘卖出，跌停不成交')
+                result = (f"模拟成交 {t['price']/100:.2f} 元，费用 {t['fee']/100:.2f} 元" if t.get('price') else '未成交：'+t['reason'])
+                lines += [f"- {t['name']} · {t['action']} {t['qty']} 股 · {condition}。{result}。",
+                          f"  - 四榜对照：{q['board']}。", f"  - {q['snapshots']}{q['close']}。{q['minutes']}。"]
+            if h['trades']:
+                lines += ['', '四榜条件不参与 D1 成交判定。采样间走势未知，缺档不补成交。', '']
     if b.get('n'):
         lines.extend(['| 连续样本 | 站上 MA20 | 其中 20 日仍跌 | 站上 MA60 | 收盘新高 / 新低 | 新高中榜外 |',
                       '|---:|---:|---:|---:|---:|---:|',

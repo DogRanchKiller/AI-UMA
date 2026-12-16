@@ -7,8 +7,9 @@
   extra.className = 'more-views';
   extra.innerHTML = '<summary>更多</summary><div class="tool-list"></div>';
   const tools = extra.lastElementChild;
-  const names = {明日:'明日候选', 决策:'投资决策', 模拟:'模拟账户', 体检:'名单体检', 规则:'规则实验', 因子:'因子研究'};
-  const wide = matchMedia('(min-width:1240px),(min-width:800px) and (hover:hover) and (pointer:fine)');
+  const names = {个股分析:'个股分析', 行情问答:'行情问答', 盘中跟踪:'盘中跟踪', 消息中心:'消息中心', 自动运行:'自动运行',
+    明日:'明日候选', 决策:'投资决策', 模拟:'模拟账户', 体检:'名单体检', 规则:'规则实验', 因子:'因子研究'};
+  const wide = matchMedia('(min-width:800px)');
   function group() {
     for (const link of views.querySelectorAll(':scope > a')) {
       const name = names[link.dataset.v];
@@ -39,13 +40,29 @@
     if (e.relatedTarget && !extra.contains(e.relatedTarget) && !wide.matches) extra.open = false;
   });
   const page = views.querySelector('[aria-current=page]')?.dataset.v;
+  const main = document.querySelector('main');
+  if (main) {
+    const skip = document.createElement('button');
+    skip.className = 'skip-content';
+    skip.textContent = '跳到正文';
+    skip.onclick = () => {
+      const content = main.hidden ? document.getElementById('view') : main;
+      content.tabIndex = -1;
+      content.focus();
+    };
+    nav.before(skip);
+  }
   // 手机上滚过标题后，顶栏仍能辨认当前栏目，尤其是从「更多」打开的页面。
   const brand = nav.querySelector('.brand'), phone = matchMedia('(max-width:640px)');
   if (brand && page) {
     const title = brand.textContent;
-    const label = () => { brand.textContent = phone.matches ? `${title} · ${names[page] || page}` : title; };
+    const label = () => {
+      const current = views.querySelector('[aria-current=page]')?.dataset.v || page;
+      brand.textContent = phone.matches ? `${title} · ${names[current] || current}` : title;
+    };
     label();
     phone.addEventListener('change', label);
+    new MutationObserver(label).observe(views, {subtree:true, attributes:true, attributeFilter:['aria-current']});
   }
   if (!box) return;
   const secondary = {

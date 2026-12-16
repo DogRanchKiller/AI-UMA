@@ -28,6 +28,7 @@ from . import live, paths, run_status
 REPO = 'https://github.com/DogRanchKiller/ashare-live.git'   # 可用环境变量 ASHARE_SITE_REPO 换一个
 ITER = 600_000
 MIN_LEN = 8
+CHANNELS = ('复盘', '历史', '体检', '规则', '模拟', '因子', '发现', '个股分析')
 
 
 def _b64(b: bytes) -> str:
@@ -219,13 +220,77 @@ def site_files(data: dict, pages: dict | None, key: bytes, salt: str, iterations
         # 旧外壳还会读整包。分栏不带全站版号，只有内容或密钥变化才换校验码。
         boxes['pages.json'] = box({'v': data['pages_v'], 'pages': pages}, compress=True)
         tags = {}
-        for name in ('复盘', '历史', '体检', '规则', '模拟', '因子', '发现'):
+        for name in CHANNELS:
             if name in pages:
                 part = box({'pages': {name: pages[name]}}, compress=True)
                 boxes[f'page-{name}.json'] = part
                 tags[name] = part['tag']
         boxes['pages-index.json'] = box({'v': data['pages_v'], 'tags': tags})
     return {'index.html': index, '.nojekyll': '', **{name: json.dumps(b) + '\n' for name, b in boxes.items()}}
+
+
+def _digest(text):
+    return hashlib.sha256(text.encode('utf8')).hexdigest()
+
+
+def _inputs(data, pages):
+    from . import web_history
+    raw = pages.get('个股分析','').partition('id="stock-data">')[2].partition('</script>')[0]
+    stock = json.loads(raw) if raw else {}
+    live_data = {k:v for k,v in data.items() if k != 'pages_v'}
+    return dict(day=data.get('day'), pages_v=data.get('pages_v'), stock_day=stock.get('day'),
+                updated=stock.get('updated'), disclosure=stock.get('disclosureVersion'),
+                pages={k:_digest(v) for k,v in pages.items()},
+                history=_digest(web_history.stable_shared(pages.get('历史',''))),
+                live=_digest(json.dumps(live_data,ensure_ascii=False,sort_keys=True,separators=(',',':'))))
+
+
+def _verify_files(commit, hashes):
+    # 直接读取最终提交的原始字节；Windows 变基后工作树可能已转成 CRLF。
+    objects = ''.join(f'{commit}:{name}\n' for name in hashes).encode('utf8')
+    raw = subprocess.run(['git','cat-file','--batch'],cwd=paths.SITE,input=objects,
+                         capture_output=True,timeout=60,check=True).stdout
+    pos = 0
+    for name, digest in hashes.items():
+        end = raw.index(b'\n',pos)
+        _, kind, size = raw[pos:end].split()
+        pos = end + 1 + int(size)
+        if kind != b'blob' or hashlib.sha256(memoryview(raw)[end+1:pos]).hexdigest() != digest:
+            raise ValueError(f'提交与本次打包不符：{name}')
+        pos += 1
+
+
+def check_receipt(day, feed):
+    from . import daily, decision_feed, web_stock
+    if (paths.DATA/'online_repack.pending').exists():
+        return False, '仍有待重打包批次'
+    try:
+        proof = json.loads((paths.DATA/'online_receipt.json').read_bytes())
+        data, pages = daily._live_payload()
+        if set(pages) != set(CHANNELS):
+            return False, '公开栏目不齐'
+        current = _inputs(data,pages)
+        stamp = decision_feed.batch_time(feed.get('updated'))
+        if (not stamp or str(stamp.date()) != day or current['day'] != day or current['stock_day'] != day
+                or current['updated'] != stamp.strftime('%H:%M') or current['disclosure'] != web_stock.disclosure_version(feed)):
+            return False, '个股分析未包含当日最终补数'
+        if any(proof.get(k) != current[k] for k in ('day','stock_day','updated','disclosure','live','history')):
+            return False, '盘中数据、补数或历史内容已变化'
+        if any(proof['pages'].get(k) != current['pages'][k] for k in CHANNELS if k != '历史'):
+            return False, '共享栏目已变化，需重打包'
+        if proof['pages'] == current['pages'] and proof['pages_v'] != data['pages_v']:
+            return False, '栏目版本不符'
+        files = {'.nojekyll','index.html','data.json','pages.json','pages-index.json',*(f'page-{k}.json' for k in CHANNELS)}
+        if set(proof['files']) != files or not proof['pages_v'] or set(proof['pages']) != set(CHANNELS):
+            return False, '回执不完整'
+        _check_remote(_git,_remote())
+        commit = proof['commit']
+        if _git('rev-parse','refs/heads/main','refs/remotes/origin/main').stdout.splitlines() != [commit,commit]:
+            return False, '本地或跟踪分支与推送回执不符'
+        _verify_files(commit,proof['files'])
+        return True, f"Git 已接收 {commit[:12]}，补数 {current['updated']}，{len(pages)} 栏；未核 Pages 加载"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, daily.Skip, subprocess.SubprocessError):
+        return False, '缺可核对的推送回执或批次文件'
 
 
 def publish(data: dict, log, pages: dict | None = None) -> bool:
@@ -256,8 +321,15 @@ def publish(data: dict, log, pages: dict | None = None) -> bool:
         _check_index(_git, files)
         if _git('diff', '--cached', '--quiet', check=False).returncode:
             _git('commit', '-q', '-m', f'更新 {datetime.now():%m-%d %H:%M}')
-        pending.unlink(missing_ok=True)  # 此后如推送失败，retry_pending 只需补推已有提交。
-        _push()
+        from .daily import _write_text
+        proof = _inputs(data,pages or {})
+        proof['files'] = {name:_digest(body) for name,body in files.items()}
+        _write_text(json.dumps(proof,ensure_ascii=False),pending)
+        commit = _push(receipt=True)
+        _verify_files(commit,proof['files'])
+        proof.update(commit=commit,at=datetime.now().isoformat(timespec='seconds'))
+        _write_text(json.dumps(proof,ensure_ascii=False),paths.DATA/'online_receipt.json')
+        pending.unlink(missing_ok=True)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         return _finished(log, 'error', f'线上页没更新成功：{exc}')
     return _finished(log, 'ok', '线上页已推送' + (f'：{url()}' if url() else ''))

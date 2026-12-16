@@ -1,18 +1,77 @@
 """因子研究中心，内嵌汇总，不带个股、锁定文件或机器输入。"""
 import json
-from datetime import datetime
+import math
+from datetime import date, datetime
 from html import escape
 
-from . import assets
+import pandas as pd
 
-TOC = (('compare', '因子表现'), ('monitor', '失效监测'), ('market', '市场环境'), ('library', '因子库'),
+from . import assets, paths
+
+TOC = (('direction', '长期方向'), ('compare', '短线对照'), ('monitor', '失效监测'), ('market', '市场环境'), ('library', '因子库'),
        ('combos', '因子组合'), ('attribution', '人机归因'), ('method', '研究口径'))
+
+
+def direction(day=None):
+    """只读离线研究的成对三年结果，日期版不提前展示后续研究。"""
+    folder = paths.DATA / 'research' / 'factor-study' / 'income'
+    try:
+        methods = ['红利加低波','上证红利ETF']
+        stats = pd.read_csv(folder / 'returns.csv', usecols=['period','method','stress','last'])
+        full = stats[(stats.period == '全期') & stats.method.isin(methods) & stats.stress.isin([1,2])]
+        if len(full[['method','stress']].drop_duplicates()) != 4 or full['last'].nunique(dropna=False) != 1:
+            return ''
+        end = date.fromisoformat(full['last'].iloc[0]).isoformat()
+        if day and day < end:
+            return ''
+        data = pd.read_csv(folder / 'rolling.csv', usecols=['method','stress','signal','first','last','net'])
+        data = data[data.method.isin(methods) & data.stress.isin([1,2])].copy()
+        for column in ('signal','first','last'):
+            data[column] = pd.to_datetime(data[column],format='%Y-%m-%d')
+        data['net'] = pd.to_numeric(data.net,errors='coerce')
+        # 同一起投日还要有同一信号日和估值日，避免拼接不同批次的三年收益。
+        valid = ((data.signal < data['first']) & (data['first'] < data['last']) & (data['last'] <= end)
+                 & (data.signal.dt.to_period('M') + 36 == data['last'].dt.to_period('M')) & data.net.map(math.isfinite))
+        pair = data[valid].pivot(index=['first','signal','last'],columns=['stress','method'],values='net').dropna()
+        if pair.empty or pair.index.get_level_values('first').has_duplicates:
+            return ''
+        diff = pair[1,'红利加低波'] - pair[1,'上证红利ETF']
+        stress = pair[2,'红利加低波'] - pair[2,'上证红利ETF']
+    except (OSError, ValueError, KeyError, TypeError):
+        return ''
+    title = '红利＋低波动'
+    if day:
+        return (f'<div class="long-view"><span>长期研究</span><b>{title}</b>'
+                '<a data-v="因子" data-shortcut="因子" hidden>查看依据</a></div>')
+    return (f'<section id="direction" class="panel pad"><div class="fac-heading">长期观察方向'
+            f'<span>回测截至 {escape(end)}</span></div><h2>{title}</h2>'
+            '<p>优先观察股息率较高、近 60 日波动较小的公司，分散到五个行业。</p>'
+            f'<p class="fac-evidence">本金 2 万元，持有三年。按 {len(pair)} 个不同月份分别起投，'
+            f'<b>{diff.gt(0).sum()} 次</b>跑赢上证红利 ETF，费用加倍后为 <b>{stress.gt(0).sum()} 次</b>。</p>'
+            f'<p class="note">三年收益差最低为 {diff.min()*100:+.2f} 个百分点。持有期重叠，仍需后续验证。</p>'
+            '<details><summary>选股和调仓方法</summary><p>按过去一年已除息的税前股息率和近 60 个交易日的低波动排名，各占一半。'
+            '只比较有正派息记录和已披露年报 ROE 的合格主板股票。依次选取五个不同行业各一只，每季调仓，次日开盘按整手交易。'
+            '股票权益用除权差额估算，财报可能经过修订。</p></details></section>')
 
 
 def _seg(name, title, items, default):
     choices = ''.join(f'<label><input type="radio" name="{name}" value="{key}"'
                       f'{" checked" if default == key else ""}><span>{label}</span></label>' for key, label in items)
     return f'<div class="seg" role="group" aria-label="{title}">{choices}</div>'
+
+
+def shared(page):
+    """从现有页剔除个人归因，不重算或重新登记因子。"""
+    head, marker, rest = page.partition('<script id="factor-data" type="application/json">')
+    if not marker:
+        if 'id="factor-data"' in page:
+            raise ValueError('因子数据格式不符，暂缓共享')
+        return page
+    raw, end, tail = rest.partition('</script>')
+    data = json.loads(raw)
+    data.pop('match', None)
+    payload = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(',', ':')).replace('<', '\\u003c')
+    return head + marker + payload + end + tail
 
 
 def page(data, generated=None):
@@ -24,15 +83,17 @@ def page(data, generated=None):
     horizon = _seg('horizon', '收益周期', [('day1', '次日'), ('d2', '第 2 天'), ('d3', '第 3 天')], 'd2')
     errors = ''.join(f'<p class="note">{escape(e)}</p>' for e in data['errors'])
     body = f'''<main class="wrap fac">
-    <header class="top"><div><h1>因子研究中心</h1><p>沪深主板 · 同日同名单对照 · 仅供研究</p></div>
+    <header class="top"><div><h1>因子研究</h1></div>
     <p class="meta"><a href="历史.html#duel" data-v="历史">返回历史</a>　{generated:%m-%d %H:%M} 更新</p></header>
     {errors}<noscript>需要启用 JavaScript 才能查看研究统计。</noscript>
-    <section id="compare" aria-label="因子表现">
+    {direction()}
+    <section id="compare" aria-label="因子表现"><h2>短线对照<small>同一天、同一张名单</small></h2>
     <div class="fac-modes">{sources}{horizon}</div>
     <p id="scope" class="note"></p>
     <div class="fac-filters"><label>研究条件<select id="factor"></select></label>
     <label>所属名单<select id="group"></select></label></div>
-    <div id="reading" aria-live="polite"></div><div id="distribution"></div></section>
+    <div id="reading" aria-live="polite"></div>
+    <details id="fac-detail"><summary>查看样本和收益分布</summary><div id="distribution"></div></details></section>
     <section id="monitor"><h2>失效监测<small id="trend-label"></small></h2><div id="trend-body"></div></section>
     <section id="market"><h2>市场环境<small>信号当天收盘情绪</small></h2><div id="moods"></div></section>
     <section id="library"><h2>因子库<small>单项条件 · 按研究顺序</small></h2><div id="singles"></div></section>

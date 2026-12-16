@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+import time
 import traceback
 from datetime import datetime
 from pathlib import Path
@@ -50,12 +52,16 @@ def main(argv=None) -> int:
         if operation == 'order':
             cmd.add_argument('file', type=Path)
     args = p.parse_args(argv)
+    if sys.platform == 'linux':
+        # 竞价、午间、冻结记账和文件时间都按同一个交易日解释，不改宿主机时区。
+        os.environ['TZ'] = 'Asia/Shanghai'
+        time.tzset()
     started = datetime.now()
 
     from . import backup, checkup, daily, duel, online, paths, run_status, user_picks
     from . import paper
     if args.cmd in ('password', 'live') and not paths.PUSH_ENABLED:
-        p.error('独立目录试跑未启用发布')
+        p.error('独立目录试跑未启用发布；离线检查请用 python -m ashare.cloud verify')
     if args.cmd == 'discover':
         if not daily.write_discover_page(print):
             return 1

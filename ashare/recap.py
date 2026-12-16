@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from . import board
-from .sources import SINA_SOURCE, flow_values, invalid_amounts
+from .sources import SINA_SOURCE, flow_values, invalid_splits
 
 LIST_COLS = ['code', 'name', 'industry', 'boards', 'first_seal', 'breaks', 'seal_fund', 'pct', 'close',
              'amount', 'turnover', 'net_main', 'net_am', 'net_pm', 'since_zt', 'drawdown', 'vol_x', 'ma10_gap', 'trigger_price', 'trigger_cut']
@@ -127,7 +127,7 @@ def build(day: str, f: pd.DataFrame, pools: dict, snap=None, mid=None, info=None
         morning = flow_values(mid, midday_source)
         if snap is not None:
             # 留着无效行，避免主板合计将它误当成上午停牌。
-            invalid = invalid_amounts(snap.set_index('code'), mid)
+            invalid = invalid_splits(snap.set_index('code'), mid)
             morning = morning.mask(morning.index.isin(invalid))
     # 日线不带名称；同一代码优先认当天快照，查不到名称时不因此剔除。
     zt, zb, dt, yzt = (pools.get(k) for k in ('zt', 'zb', 'dt', 'yzt'))

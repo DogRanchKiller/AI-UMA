@@ -1,12 +1,13 @@
 import json
 import shutil
 import subprocess
+from datetime import date
 
 import pandas as pd
 import pytest
 
 from ashare import __main__ as cli
-from ashare import assets, bars, daily, discover, live, paths, sources, web_discover
+from ashare import assets, bars, daily, discover, live, paths, sources, web_discover, web_stock
 from helpers import make_bars, trading_days
 
 
@@ -152,6 +153,13 @@ localStorage.setItem = ()=>{throw Error('只读')};
 assert.deepEqual(toggleFollow(joined.codes, b), {saved:false,codes:[a]});
 assert.equal(groups.get('电力').up, 3);
 assert.equal(groups.get('电力').n, 4);
+assert.equal(groups.get('电力').covered, 3);
+assert.equal(groups.get('电力').inRate, 0);
+assert.equal(groups.get('电力').pairs, 0);
+data.market[d].morning = {[a]:-25, [b]:20, [stop]:35};
+const money = r.breadth(d, false, 60).get('电力');
+assert.deepEqual([money.eligible, money.covered, money.pairs, money.amIn, money.pmIn], [4,3,2,1,1]);
+delete data.market[d].morning;
 const f = {preset:'streak', min:'', ratio:'', list:'absent'};
 assert.deepEqual(r.screen(rows, f, groups).yes.map(x=>x.code), [a, stop]);
 assert.deepEqual(r.screen(rows, {...f, flow:'in'}, groups).missing.map(x=>x.code), [b]);
@@ -197,7 +205,7 @@ const price = {a:[10,11,12,13,14,15,15,14,14,14,13,100]};
 const changes = {10:{a:{11:-1}}, 9:{a:{11:1}}};
 const horizons = ['r20','ma20','r60','ma60','low20','high20','cross'];
 const row = ['甲','电力',-7,13,1,50,true,30,12,-5,14,9,16,0];
-const market = {9:{flow:'新浪',rows:{a:['甲','电力',1,14,1,80]}},10:{flow:'新浪',rows:{a:row}}};
+const market = {9:{flow:'东财',rows:{a:['甲','电力',1,14,1,80]}},10:{flow:'东财',previous:'9',rows:{a:row}}};
 const r = research({dates, market, price, changes, horizons});
 const t = r.trend('10','a');
 assert.equal(t.stage,'中期上行，短线回调');
@@ -208,7 +216,9 @@ assert.equal(t.continuous,true);
 assert.deepEqual([t.support,t.resistance],[9,16]);
 price.a[11] = null;
 assert.deepEqual(r.trend('10','a'),t);
-market[9].flow='东财';
+market[9].flow='新浪';
+assert.equal(r.trend('10','a').continuous,false);
+market[10].flow='新浪';
 assert.equal(r.trend('10','a').continuous,false);
 row[5]=null;
 assert.equal(r.trend('10','a').divergence,false);
@@ -229,6 +239,67 @@ assert.equal(r.trend('10','a'),null);
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.skipif(not shutil.which('node'), reason='需要 Node 运行离线页计算脚本')
+def test_five_setups_independent_asof_and_audited_flows(archive):
+    _, info = archive
+    a, b, c, d = info.code
+    days = trading_days(36, date(2026, 7, 1))
+    day, previous, future = days[-2], days[-3], days[-1]
+    frames = []
+    for code, tail in [(a, [10, 10.1, 10.2, 10.3, 10.4, 11.44]), (b, [10]*6),
+                       (c, [12, 12, 12, 12, 11.52, 11.7]), (d, [11, 11, 10, 10, 10, 9.5])]:
+        frames.append(make_bars(code, [9]*29 + tail + [6], days=days, volumes=[1000]*34 + [1500, 8000]))
+    frame = pd.concat(frames, ignore_index=True)
+    bars.save(frame, paths.DATA / 'bars.csv.gz')
+    for i, when in enumerate((previous, day, future)):
+        folder = paths.day_dir(when)
+        folder.mkdir(parents=True)
+        snap = frame[frame.date == when].merge(info, on='code')
+        snap['trade_date'] = when
+        snap['pct'] = ((snap.close / snap.preclose - 1) * 100).round(2)
+        snap['net_main'] = [-100, 100, -100 if i == 0 else 100, 0]
+        snap.to_csv(folder/'market.csv', index=False)
+        (folder/'source.txt').write_text('东财', encoding='utf-8')
+        (folder/'summary.json').write_text(json.dumps(dict(day=when, zt=2, previous_day=days[days.index(when)-1])))
+        (folder/'zt.csv').write_text(f'code,boards,industry\n{a},3,电力\n{b},2,电力\n', encoding='utf-8')
+    data = discover.build(info)
+    assert data['market'][day] == discover.build(info, through=day)['market'][day]
+    assert data['market'][day]['ladder'][b] == ['电力', 2, 3]
+    script = assets.text('discover-research.js') + r'''
+const assert=require('node:assert/strict'), data=JSON.parse(require('fs').readFileSync(0,'utf8'));
+const R=research(data), day=R.days.at(-2), m=R.market[day], prev=R.market[m.previous];
+const [a,b,c,d]=Object.keys(m.rows), row=code=>R.snapshot(day).find(r=>r.code===code);
+const select=preset=>R.screen(R.snapshot(day),{preset,min:'',ratio:''},R.breadth(day));
+assert.deepEqual(row(a).hits,['leader','steady','platform']);
+assert.deepEqual(row(b).hits,['flatIn']);
+assert.deepEqual(row(c).hits,['returnIn']);
+assert.equal(row(c).dip,-4);
+assert.deepEqual(row(d).checks,{leader:false,steady:false,flatIn:false,returnIn:false,platform:false});
+assert.equal(row(a).rising,true); assert.equal(row(b).rising,false);
+assert.deepEqual(select('setups').yes.map(r=>r.code),[a,b,c]);
+assert.deepEqual(select('setups').no.map(r=>r.code),[d]);
+for(const k of Object.keys(R.setups)) assert.equal(select(k).yes.length,1);
+m.ladder[b][1]=3; assert.equal(row(b).checks.leader,true);
+m.zt=null; delete m.ladder; assert.equal(row(a).checks.leader,null);
+prev.flow='新浪'; assert.equal(row(c).checks.returnIn,null);
+m.flow='新浪'; assert.equal(row(c).checks.returnIn,null); assert.equal(row(b).checks.flatIn,true);
+m.flow=prev.flow='东财'; prev.rows[c][5]=0; assert.equal(row(c).checks.returnIn,false);
+prev.rows[c][5]=-100; delete m.previous; assert.equal(row(c).checks.returnIn,null);
+m.rows[b][5]=null; assert.equal(row(b).checks.flatIn,null);
+m.sessions=4; assert.equal(select('setups').missing.length,4);
+assert.deepEqual(row(a).checks,{leader:null,steady:null,flatIn:null,returnIn:null,platform:null});
+'''
+    result = subprocess.run(['node','-e',script], input=json.dumps(data), capture_output=True, encoding='utf-8')
+    assert result.returncode == 0, result.stderr
+    folder = paths.day_dir(day)
+    snap = pd.read_csv(folder/'market.csv')
+    snap.loc[1, 'net_main'] = snap.loc[1, 'amount'] + 1
+    snap.to_csv(folder/'market.csv', index=False)
+    assert discover._snapshot(day, {}, info.set_index('code').industry, [])['rows'][b][5] is None
+    (folder/'zt.csv').write_text(f'code,boards,industry\n{a},3,电力\n{b},,电力\n', encoding='utf-8')
+    assert 'ladder' not in discover._archive(day, {'zt': 2})
+
+
 def test_offline_page_navigation_and_failed_refresh(archive, monkeypatch):
     days, info = archive
     calls = []
@@ -238,8 +309,139 @@ def test_offline_page_navigation_and_failed_refresh(archive, monkeypatch):
     assert 'data-v="发现" aria-current=page' in page and 'id="discover-data"' in page
     shell = live.page(online=True)
     assert 'href="#v=发现"' in shell and 'id="discover-data"' not in shell
+    stock_page = daily._pages()['个股分析']
+    assert 'href="#v=个股分析"' in shell and 'id="stock-data"' not in shell
+    report = json.loads(stock_page.split('id="stock-data">')[1].split('</script>')[0])
+    assert report['day'] == days[-1] and set(report['stocks']) == set(info.code)
+    assert report['stocks']['sh600002']['nets'] == [None] * 5
+    assert report['stocks']['sh600001']['nets'] == [0] * 5
+    assert report['stocks']['sz000002']['nets'][-2] is None
+    assert report['stocks']['sz000002']['events'] is None
+    assert report['groups']['电力']['zt'] == 0 and report['groups']['电力']['n'] == 4
+    assert report['stocks']['sz000002']['rank'] == 1
+    assert not {'simulation', 'account', 'holdings', 'insights'} & report.keys()
     data = discover.build(info)
     data['market'][days[0]]['rows']['sh600001'][0] = '</script>甲'
     assert '</script>甲' not in web_discover.page(data)
     monkeypatch.setattr(paths, 'DAILY', paths.DATA / 'missing')
     assert cli.main(['discover']) == 1 and daily._pages()['发现'] == page
+
+
+@pytest.mark.skipif(not shutil.which('node'), reason='需要 Node 检验真实分组与筛选函数')
+def test_stock_comparison_ex_self_and_aligned_outside():
+    script = assets.text('stock-compare.js') + '\n' + assets.text('discover-research.js') + r'''
+const assert = require('node:assert/strict');
+const one = {industry:'酒', theme:{group:'g'}, nets:[0], close:10, high20:11,
+  earnings:{period:'2026-09-30',source:'甲',label:'净利润',yoy:77}};
+const stocks = {a:{...one,pct:99},b:{...one,pct:-1,earnings:{...one.earnings,yoy:0}},
+  c:{...one,pct:3,theme:{group:'h'},earnings:{...one.earnings,period:'2026-06-30'}},
+  d:{...one,pct:5,industry:null,nets:[null],earnings:{...one.earnings,label:'归母净利润'}}};
+const {rows,groups}=stockComparison(stocks,'a',new Set(['a','b','d','missing']));
+assert.deepEqual(groups.map(g=>g[1]),[['b','c'],['b','d'],['b','d']]);
+assert.deepEqual(rows[0].peers,[{n:2,mid:1},{n:2,mid:2},{n:2,mid:2}]);
+assert.deepEqual(rows.at(-1).peers[1],{n:1,mid:0});
+assert.deepEqual(rows.find(r=>r.unit==='money').peers[2],{n:1,mid:0});
+assert.deepEqual(stockComparison(stocks,'d',new Set(['d'])).rows[0].peers[2],{n:0,mid:null});
+const q=(w,m)=>['甲','酒',1,10,1,0,false,w,m];
+const m={complete:true,lists:{b:'首板'},rows:{a:q(1,2),b:q(3,4),c:q(-1,1),d:q(null,1)}};
+const R=research({dates:['d'],market:{d:m},horizons:['week','month'],volume:{},price:{}});
+const run=preset=>R.screen(R.snapshot('d'),{preset,list:'out',min:'',ratio:''},R.breadth('d'));
+assert.deepEqual(run('aligned').yes.map(r=>r.code),['a']);
+assert.deepEqual(run('diverged').yes.map(r=>r.code),['c']);
+assert.deepEqual(run('aligned').missing.map(r=>r.code),['d']);
+m.complete=false;
+assert.deepEqual(run('aligned').yes,[]);
+'''
+    result = subprocess.run(['node', '-e', script], capture_output=True, encoding='utf-8', timeout=15)
+    assert result.returncode == 0, result.stderr
+
+
+def test_decision_then_stock_keeps_original_quotes(archive):
+    from ashare import web_decision
+
+    days, info = archive
+    day, code = days[-1], 'sh600001'
+    feed = dict(day=day, updated=day+'T18:00', news={}, reports={}, funds={}, quotes={code:dict(pe=12.34,pb=1.5)})
+    folder = paths.DATA/'decision'
+    folder.mkdir(exist_ok=True)
+    (folder/f'{day}.json').write_text(json.dumps(feed),encoding='utf8')
+    data = discover.build(info)
+    report = web_stock.build(data, web_decision.build(data))
+    assert report['disclosureVersion'] == web_stock.disclosure_version(feed)
+    assert report['stocks'][code]['valuation'] == dict(pe=12.34,peSource='腾讯',pb=1.5,pbSource='腾讯')
+
+
+def test_stock_disclosure_cutoff_and_missing_pool(archive):
+    days, info = archive
+    day = days[-1]
+    (paths.day_dir(day) / 'zt.empty').unlink()
+    code = 'sh600001'
+    rows = [dict(day=d, title=t, url='') for d, t in [(day, '部分限售股上市流通'),
+            (days[-2], '股票交易异常波动公告'), ('2099-01-01', '业绩预亏')]]
+    feed = dict(day=day, updated=day+'T18:00', start=days[0],
+                news={code:dict(source='巨潮', rows=rows), 'sz000001':dict(source='巨潮', rows=[])},
+                reports={code:dict(period=days[0], published='2099-01-01', profit=100)})
+    report = web_stock.build(discover.build(info), dict(feed=feed, flows={}, simulation={'account':{}}))
+    q = report['stocks'][code]
+    assert q['earnings'] is None and q['profile'] is None
+    assert report['groups']['电力']['zt'] is None and q['lists'] is None
+    assert [r['tags'] for r in q['events']['rows']] == [['解禁'], ['异常波动']]
+    assert not q['events']['complete']
+    assert report['stocks']['sz000001']['events']['rows'] == []
+    assert report['stocks']['sz000002']['events'] is None
+
+
+def test_stock_asof_and_conflicting_evidence(archive):
+    days, info = archive
+    data = discover.build(info)
+    day, code = days[-1], 'sh600001'
+    folder = paths.DATA/'research/factor-study/quality'
+    folder.mkdir(parents=True)
+    pd.DataFrame([
+        [code,'2025-09-30','2025-10-31',80,.04], [code,'2025-09-30','2026-01-14',900,.09],
+        ['sh600002','2024-12-31','2025-04-10',0,0], ['sz000001','2025-09-30',day,30,.02],
+    ], columns=['code','period','published','net_profit','roe']).to_csv(folder/'visible.csv.gz', index=False)
+    report = dict(period='2025-09-30', published='2025-10-30', source='新浪', profit=-10, revenue=800, ocf=0)
+    feed = dict(day=day, updated=day+'T15:33:00Z', start='2026-01-07', reports={code:report}, quotes={code:dict(pe=-13.2)},
+                news={code:dict(source='巨潮',rows=[dict(day=day,title='业绩预亏',url='')]),
+                      'sz000001':dict(source='巨潮',rows=[])})
+    flow = dict(net=0, am=20, pm=-20, source='东财', amount=100, amAmount=40, ft=-10)
+    study = dict(day=day, feed=feed, flows={code:flow})
+    view = web_stock.build(data, study)
+    q = view['stocks'][code]
+    assert view['updated'] == '23:33' and q['events']['complete']
+    assert q['valuation'] == {'pe':-13.2,'peSource':'腾讯'}
+    assert view['disclosureVersion'] != web_stock.disclosure_version(dict(feed,quotes={}))
+    assert q['events']['rows'][0]['tags'] == ['业绩', '风险提示']
+    assert (q['am'], q['pm'], q['ft'], q['nets'][-1]) == (20, -20, -10, 0)
+    assert q['earnings']['profit'] == -10 and q['earnings']['ocf'] == 0
+    assert q['earnings']['consolidated'] == dict(published='2025-10-31',profit=80)
+    assert view['stocks']['sh600002']['earnings']['stale']
+    assert view['stocks']['sz000001']['earnings']['roe'] == 2
+    assert view['stocks']['sz000001']['events']['complete']
+    for stamp in (None, '2026-01-13T16:01:00Z', '2026-01-14T00:01', '2026-01-12T23:59'):
+        feed['updated'] = stamp
+        q = web_stock.build(data, study)['stocks'][code]
+        assert q['events'] is None and q['earnings']['profit'] == 80
+        assert not q['valuation']
+    feed.update(updated=day+'T17:00', day='2026-01-14')
+    assert web_stock.build(data, study)['stocks'][code]['events'] is None
+    feed.update(day=day, failures=['巨潮公告 ValueError'])
+    assert not web_stock.build(data, study)['stocks'][code]['events']['complete']
+    study['simulation'] = dict(trial=True)
+    assert web_stock.build(data, study)['stocks'][code]['events'] is None
+
+
+def test_stock_split_rejects_mismatch_and_impossible_amounts(archive):
+    days, info = archive
+    data = discover.build(info)
+    day, code = days[-1], 'sh600001'
+    data['market'][day]['previous'] = days[-3]
+    base = dict(net=0, source='东财', am=10, pm=-10, amount=100, amAmount=40)
+    for changed in [dict(source='新浪'),dict(net=-1),dict(am=50, pm=-50),dict(amAmount=91),
+                    dict(pm=10),dict(issue='成交额倒退'),dict(am=None)]:
+        study = dict(feed=dict(day=day), flows={code:{**base, **changed}})
+        view = web_stock.build(data, study)
+        q = view['stocks'][code]
+        assert not view['linked'][-1] and q['nets'][-1] == 0
+        assert q['am'] is q['pm'] is None and q['splitIssue']

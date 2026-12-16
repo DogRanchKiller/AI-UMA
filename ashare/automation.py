@@ -4,9 +4,10 @@ import json
 import re
 import subprocess
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
-from . import board, daily, deadlines, exchange_calendar, flow_audit, local_backup, online, paper, paths, run_status, sources, web_doc
+from . import (allocation, board, daily, deadlines, decision_feed, exchange_calendar, flow_audit, focus_forward, income_forward, local_backup, online,
+                p0_forward, paper, paths, relay, report, run_status, sim_review, sources, strategy_review, web, web_doc)
 
 MINUTE_START = '2026-12-14'  # 本机 12-13 注册，首个应采交易日；不能按首份成功文件推断。
 
@@ -64,6 +65,16 @@ def _call(*args):
 
 
 def _running(name):
+    if sys.platform == 'linux':
+        # Linux 主任务由调度器持有同名文件锁，补采前只探测，不等待。
+        import fcntl
+        job = {'竞价':'auction', '午间':'midday', '盘后':'close'}[name]
+        with (paths.HOME / f'{job}.lock').open('a') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
     # runs.jsonl 在推送前就会写入，原任务是否结束以 Windows 为准。
     cmd = (f"$task = Get-ScheduledTask -TaskPath '\\' -TaskName 'AI股市分析-{name}' -ErrorAction Stop\n"
            "if ($task.State -in 'Running','Queued') { 'busy' } else { 'idle' }")
@@ -75,10 +86,12 @@ def _running(name):
 def _auction_check(day, collect):
     folder = paths.day_dir(day)
     snap = sources.saved_table(folder/'auction.csv')
+    collected = False
     if not _auction_valid(snap):
         if not collect:
             raise ValueError('竞价快照缺失，已过采集时间')
         _call('ashare','auction')
+        collected = True
         snap = sources.saved_table(folder/'auction.csv')
         if not _auction_valid(snap):
             raise ValueError('竞价补采后仍无有效快照')
@@ -87,38 +100,62 @@ def _auction_check(day, collect):
     if (not (folder/'auction_picks.csv').is_file() or not page.is_file()
             or section not in page.read_text(encoding='utf8')):
         daily._publish_auction(date.fromisoformat(day), snap, '当日竞价存档')
-        if not daily.refresh_live():
+        if not daily.refresh_live() and paths.PUSH_ENABLED:
             raise ValueError('已从竞价存档恢复本机对照，手机页面待更新')
-        return
+        return 'ok', '已从当日存档恢复竞价页'
     record = _read(paths.DATA/'status.json').get('online',{})
     if record.get('at','') >= day+' 09:25' and record.get('result') == 'error':
         online.retry_pending(daily.log)
         if _read(paths.DATA/'status.json').get('online',{}).get('result') != 'ok':
             raise ValueError('本机竞价已出，手机页面补推未成功')
+        return 'ok', '竞价页已补推'
+    return ('ok', '竞价补采已核') if collected else ('skip', '已有竞价快照和对照页，无需补采')
 
 
 def _window(day, clock):
     if '09:28' <= clock < '09:35':
-        if not _running('竞价'):
-            _auction_check(day, clock < '09:30')
+        if _running('竞价'):
+            return 'skip', '竞价原任务仍在执行'
+        return _auction_check(day, clock < '09:30')
     elif '11:43' <= clock < '11:50' or '12:15' <= clock < '12:25':
         folder = paths.day_dir(day)
         typical = len(daily.load_info())
-        if not flow_audit.batch(folder, True, typical).ok and not _running('午间'):
-            _call('ashare','midday')
-            noon = flow_audit.batch(folder, True, typical)
-            if not noon.ok:
-                raise ValueError(f'午间补采后仍待核，{noon.detail}，13:00 截止')
+        if flow_audit.batch(folder, True, typical).ok:
+            return 'skip', '已有有效午间快照，无需补采'
+        if _running('午间'):
+            return 'skip', '午间原任务仍在执行'
+        _call('ashare','midday')
+        noon = flow_audit.batch(folder, True, typical)
+        if not noon.ok:
+            raise ValueError(f'午间补采后仍待核，{noon.detail}，13:00 截止')
+        return 'ok', '午间补采已核'
     elif '15:55' <= clock < '16:05' or '18:05' <= clock < '18:15':
-        if not _ready(day) and not _running('盘后'):
-            _call('ashare','close')
-            if not _ready(day):
-                raise ValueError('盘后补跑后仍缺当日发布或行情，模拟账户无法封包')
+        if _ready(day):
+            return 'skip', '已有盘后发布，无需补跑'
+        if _running('盘后'):
+            return 'skip', '盘后原任务仍在执行'
+        _call('ashare','close')
+        if not _ready(day):
+            raise ValueError('盘后补跑后仍缺当日发布或行情，模拟账户无法封包')
+        return 'ok', '盘后补跑已核'
     elif '18:25' <= clock < '19:00':
         accounts = ('A1',) if clock < '18:35' else ('A1','A2')
         issues = deadlines.paper_issues(day,accounts)
         if issues:
             raise ValueError('19:00 交单截止，' + '、'.join(issues))
+        return 'ok', '、'.join(accounts) + ' 模拟交单已核'
+    missing = []
+    folder = paths.day_dir(day)
+    if clock >= '09:35' and not _auction_valid(sources.saved_table(folder/'auction.csv')):
+        missing.append('竞价')
+    if clock >= '12:25' and not flow_audit.batch(folder, True, len(daily.load_info())).ok:
+        missing.append('午间')
+    if clock >= '18:15' and not _ready(day):
+        missing.append('盘后')
+    if clock >= '19:00':
+        missing.extend(deadlines.paper_issues(day, ('A1','A2')))
+    detail = '缺档或待核：' + '、'.join(missing) if missing else '已过窗口未发现缺档'
+    return 'skip', f'{clock} 不在补采窗口，跳过；{detail}'
 
 
 def _note(day, slot):
@@ -137,48 +174,185 @@ def _note(day, slot):
         raise ValueError('点评未写入')
 
 
-def _blind(day, stage):
-    from .lab import review
+def _blind(day, stage, *, details=None):
+    from .lab import blind, review
     folder = paths.DATA/'research'/'model-lab'/'blind'/day
+    source = None
+    if day >= blind.START:
+        try:
+            source = blind.packets(folder)
+        except blind.ERRORS:
+            return '0/3，题包缺失、超窗或封存不符'
     completed = empty = 0
     imported = {(item['case_id'],item['horizon'],answer['reviewer']):answer
                 for item in stage.get('checks',[]) if item['date'] == day for answer in item['answers']}
     pending = False
-    for reviewer in review.ROLES:
+    for reviewer, role in review.ROLES.items():
+        answer_path = folder/'answers'/f'{reviewer}.json'
         try:
-            rows = review.submitted(folder/'answers'/f'{reviewer}.json')
-        except (OSError, ValueError, KeyError, TypeError):
+            rows = blind.verified(folder, reviewer, source[role]) if source else review.submitted(answer_path)
+        except blind.ERRORS:
+            if details is not None:
+                packet = folder/f'{role}.json'
+                try:
+                    stamp = datetime.fromtimestamp(packet.stat().st_mtime, decision_feed.BJ)
+                except OSError:
+                    details.append(f'{reviewer} 上游题包未就绪')
+                else:
+                    if answer_path.exists() or not isinstance(_read(packet).get('answers'),list):
+                        details.append(f'{reviewer} 题包、答卷或限时回执未通过校验')
+                    elif stamp.strftime('%Y-%m-%d %H:%M') >= day+' 21:38':
+                        details.append(f'{reviewer} 缺答卷，现存题包修改于截止后 {stamp:%m-%d %H:%M}')
+                    else:
+                        details.append(f'{reviewer} 有题未交')
             continue
         completed += bool(rows)
         empty += not rows
         for row in rows:
             answer = imported.get((row['case_id'],row['horizon'],reviewer))
-            if not answer or any(answer.get(k) != row[k] for k in ('role','p_net_positive','evidence','risk','invalidate')):
+            if not answer or any(answer.get(k) != row.get(k) for k in ('role','p_net_positive','evidence','risk','invalidate','check')):
                 pending = True
     if pending:
         return f'{completed}/3，待计入模型'
     return '无题' if empty == 3 else f'{completed}/3'
 
 
+def _embedded(html, key):
+    block = html.split(f'id="{key}"',1)[1].split('>',1)[1]
+    data, end, _ = block.partition('</script>')
+    if not end:
+        raise ValueError('页面数据不完整')
+    return json.loads(data)
+
+
+def _local_pages(day, feed, check):
+    from . import dialogue, messages, radar, web_radar, web_stock
+
+    stamp = decision_feed.batch_time(feed.get('updated'))
+    valid = (feed.get('day') == day and stamp and str(stamp.date()) == day
+             and isinstance(feed.get('reports'), dict) and isinstance(feed.get('news'), dict))
+    version = web_stock.disclosure_version(feed) if valid else None
+    errors = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError)
+    days = []
+    current = None
+    if day >= MINUTE_START:
+        try:
+            days = web_radar.recent(paths.DATA/'minute')
+            # 次日盘中恢复时，首页已显示新行情，日终报告仍核最近一次收盘。
+            current = next((item for item in days if item['day'] == day), None)
+            if current is None:
+                raise ValueError('回放错日')
+            outside = [s for s in current['stocks'].values() if s['outside']]
+            seen = sum(s['valid'] > 0 for s in outside)
+            expected = sum(s['expected'] for s in outside)
+            received = sum(s['valid'] for s in outside)
+            replay = current['reconstructed']
+            turns = current.get('rounds', [])
+            full = sum(t['batches'] == current['period'] and t['valid'] == t['expected'] for t in turns)
+            complete = current.get('start') == '09:30' and current['through'] == '15:00' and full > 0
+            check('名单外轮巡', not replay and complete and seen == len(outside) and received == expected > 0,
+                  f"截至 {current['through']}，名单外 {seen}/{len(outside)} 只，{received}/{expected} 个报价点" +
+                  ('，旧档回放' if replay else f"，从 {current.get('start') or '待核'} 起完整 {full} 轮"))
+        except errors:
+            check('名单外轮巡',False,'缺当日完整轮巡核对')
+
+    for name, key in [('个股分析','stock-data'), ('行情问答','evidence'), ('盘中跟踪','radar-data'), ('消息中心','messages')]:
+        if day < MINUTE_START and name in ('盘中跟踪','消息中心'):
+            continue
+        try:
+            page = _embedded((paths.REPORTS/f'{name}.html').read_text(encoding='utf8'),key)
+            if name in ('盘中跟踪','消息中心'):
+                expected = messages.payload(days) if name == '消息中心' else dict(days=days,kinds=radar.KINDS)
+                ok = current is not None and page == json.loads(json.dumps(expected,ensure_ascii=False))
+                detail = f"与回放一致，截至 {current['through']}" if ok else '日期、进度或回放内容不符'
+            else:
+                ok = bool(version and page['day'] == day and page['updated'] == stamp.strftime('%H:%M')
+                          and page.get('disclosureVersion') == version and page.get('stocks'))
+                if name == '行情问答':
+                    base = _read(paths.DATA/'dialogue/close.json')
+                    ok = ok and page == dict(base, minutes=dialogue.intraday(days), blind=dialogue.blind(day))
+                detail = f"补数 {page.get('updated','—')}" if ok else '收盘、补数或问答依据不符'
+            check(name+'页',ok,detail)
+        except errors:
+            check(name+'页',False,'页面或对应原档缺失、无效')
+
+
 def _page_ok(name, day, version):
     try:
         html = (paths.REPORTS/f'{name}.html').read_text(encoding='utf8')
         if name == '最新':
-            return (daily._page_universe(html) or {}).get('day') == day
+            return _recap_ok(day, html)
         if name == '决策':
             return (f'{day} 收盘' in html and bool(version) and version[:12] in html and '自动研究记录' in html)
         if name in ('盘中','明日','因子研究'):
             key = {'盘中':'page-data','明日':'rc-data','因子研究':'factor-data'}[name]
-            data = html.split(f'id="{key}"',1)[1].split('>',1)[1].split('</script>',1)[0]
-            return json.loads(data).get('through' if name == '因子研究' else 'day') == day
+            payload = _embedded(html,key)
+            # through 是首次登记日，登记后每天继续增长的是复盘存档。
+            if name == '因子研究':
+                return payload.get('archive', {}).get('end') == day
+            return payload.get('day') == day
         return {'历史':f'到 {day}，','发现':f'交易日截至 {day}。','模拟':f'最后结算到 {day}'}[name] in html
     except (OSError, ValueError, IndexError, AttributeError):
         return False
 
 
+def _recap_ok(day, latest):
+    reports = paths.REPORTS
+    page = (reports/f'{day}.html').read_text(encoding='utf8')
+    text = (reports/f'{day}.md').read_text(encoding='utf8')
+    current = (reports/'最新.md').read_text(encoding='utf8')
+    if (page.count(web.AUCTION_SLOT) != 1 or (daily._page_universe(page) or {}).get('day') != day
+            or not text.startswith(f'# {report._day(day)} 主板复盘\n') or not text.partition('\n')[2].strip()):
+        return False
+    extra_md, extra_html = daily._read_extra(day)
+    expected = relay.insert_html(page, extra_html)
+    base = relay.insert_md(text, extra_md)
+    if latest == expected:
+        return current == base
+    # 次日开盘后重看上个交易日，允许两个格式同时带上同日竞价段。
+    head, _, tail = expected.partition(web.AUCTION_SLOT)
+    if not latest.startswith(head) or not latest.endswith(tail):
+        return False
+    section = latest[len(head):len(latest)-len(tail)]
+    match = re.fullmatch(r'<section id="auction" class="auction" data-day="(\d{4}-\d\d-\d\d)">.*</section>',section,re.S)
+    title, _, body = base.partition('\n')
+    return bool(match and match[1] == str(exchange_calendar.next_session(date.fromisoformat(day)))
+                and current.startswith(f'{title}\n\n## 今早竞价（{report._day(match[1])} 9:25，昨晚名单）\n')
+                and current.endswith(body.lstrip('\n')))
+
+
+def _decision_coverage(day, feed, plan, research):
+    keys = ('reports','quotes','news','funds')
+    if feed.get('day') != day or not feed.get('updated') or not all(isinstance(feed.get(k),dict) for k in keys):
+        return False, '缺同日资料'
+    rows = plan.get('rows') if plan.get('day') == day else None
+    if plan and not isinstance(rows,list):
+        return False, '缺同日预案明细'
+    expected = {r['code'] for r in rows or [] if isinstance(r,dict) and isinstance(r.get('code'),str)}
+    needed = {f['code'] for f in allocation.build(day)['funds']}
+    covered = {code for code in needed if isinstance(feed['funds'].get(code),dict) and feed['funds'][code].get(day)}
+    counts = []
+    for key in keys[:3]:
+        available = {code for code, record in feed[key].items() if isinstance(record,dict) and record}
+        counts.append(len(available & expected) if expected else len(available))
+    detail = '，'.join(f'{n} {v}' for n,v in zip(('财报','估值','公告','ETF'),[*counts,len(covered)]))
+    if rows:
+        complete = len(expected) == len(rows) and min(counts) == len(expected)
+        detail += f'，预案 {len(expected)} 只'
+    else:
+        complete = isinstance(research.get('count'),int) and min(counts) >= research['count'] == research.get('checked')
+    at = decision_feed.batch_time(feed['updated'])
+    if not at or str(at.date()) != day:
+        return False, detail + '，非当日补数或时间无效'
+    if plan.get('sealed'):
+        sealed = decision_feed.batch_time(plan['sealed'])
+        if not sealed or at > sealed or plan.get('dataTime') != feed['updated']:
+            return False, detail + '，补数与封存依据不符'
+    return bool(needed and covered == needed and complete), detail + f'，当日 {at:%H:%M}'
+
+
 def _weekly_checks(day, check):
     # 周六重算上周最后一个交易日。周内不拿当天收盘要求周报实时更新。
-    from datetime import timedelta
     when = date.fromisoformat(day)
     cutoff = min(when, date.today() - timedelta(days=(date.today().weekday() - 5) % 7 + 1))
     while exchange_calendar.is_session(cutoff) is False:
@@ -197,6 +371,103 @@ def _weekly_checks(day, check):
 
 def _auction_valid(frame):
     return frame is not None and not frame.empty and {'name','pct','close','amount'} <= set(frame)
+
+
+def _tracking_coverage(day):
+    # 同一只股票可以跨榜。未到期或停牌的结果允许留空，只核对是否入账。
+    try:
+        expected = set()
+        for summary in sorted(paths.DAILY.glob('????-??-??/summary.json')):
+            stamp = summary.parent.name
+            if stamp > day:
+                break
+            rows = daily._read_csv(summary.parent/'picks.csv')
+            if rows is None:
+                return False, f'{stamp} 缺当日名单'
+            if rows.duplicated(['list','code']).any():
+                return False, f'{stamp} 同榜重复'
+            expected.update((stamp,group,code) for group,code in zip(rows['list'],rows.code))
+        for name in ('picks.csv','track.csv'):
+            ledger = daily._read_csv(paths.DATA/name)
+            if ledger is None:
+                return False, f'缺 {name}'
+            if name == 'track.csv' and not {'day1','d2','d3','exit'} <= set(ledger):
+                return False, '跟踪账缺结果列'
+            keys = ledger.loc[ledger.date <= day,['date','list','code']]
+            actual = set(keys.itertuples(index=False,name=None))
+            if expected != actual or len(keys) != len(actual):
+                return False, f'{name} 缺 {len(expected-actual)} 条，多 {len(actual-expected)} 条，重复 {len(keys)-len(actual)} 条'
+    except (OSError, ValueError, KeyError, AttributeError, TypeError):
+        return False, '名单或跟踪账无法核对'
+    return (paths.day_dir(day)/'summary.json').is_file(), f'逐日名单、总账、跟踪账共 {len(expected)} 条'
+
+
+def _forward_check(day, now=None):
+    from . import factors, patterns, user_picks
+    version = factors._version()
+    root = paths.DATA/'factors'/version[:16]
+    reg = _read(root/'registration.json')
+    now = now or datetime.now(user_picks.BJ)
+    try:
+        through = reg['through']
+        stamp = date.fromisoformat(through)
+        at = datetime.fromisoformat(reg['at'])
+        if (reg['version'] != version or reg['cost'] != patterns.COST or reg['windows'] != list(factors.WINDOWS)
+                or (version.startswith('ffb2249b9cfafd8b') and through!='2026-12-11')
+                or reg['definitions'] != json.loads(json.dumps(factors.definitions())) or through > day
+                or not datetime.fromisoformat(through+'T15:00+08:00') <= at <= now
+                or not (root/'history.json').is_file()):
+            return False,'因子登记或历史参照不符'
+        fields = set(factors.definitions()) - set(factors.AUCTION)
+        count = total = 0
+        while stamp < date.fromisoformat(day):
+            stamp += timedelta(days=1)
+            session = exchange_calendar.is_session(stamp)
+            if session is None:
+                return False,f'{stamp} 交易日历未覆盖'
+            if not session:
+                continue
+            signal = str(stamp)
+            start = datetime.fromisoformat(signal+'T15:00+08:00')
+            if at >= start:
+                return False,f'{signal} 收盘前未登记'
+            folder = paths.day_dir(signal)
+            if _read(folder/'summary.json').get('day') != signal:
+                return False,f'{signal} 缺当日复盘'
+            picks = daily._read_csv(folder/'picks.csv')
+            if picks is None:
+                return False,f'{signal} 缺名单'
+            expected = {}
+            for group in factors.ORDER:
+                for row in picks[picks['list']==group].itertuples():
+                    if board.is_main(row.code) and board.tradable_name(row.name):
+                        expected.setdefault(row.code,group)
+            path = root/f'{signal}.json'
+            if not path.exists():
+                if not expected:
+                    continue
+                if signal==day and start <= now < user_picks._cutoff(signal,[]):
+                    return False,f'{signal} 窗内缺封存'
+                return False,f'{signal} 缺封存，禁止事后补录'
+            batch = _read(path)
+            locked = datetime.fromisoformat(batch['at'])
+            rows = batch['rows']
+            if (batch['day']!=signal or batch['version']!=version or not start <= locked < user_picks._cutoff(signal,[])
+                    or locked>now or not rows or len(rows)!=len(expected)
+                    or {r['code']:r['list'] for r in rows} != expected
+                    or any(r['date']!=signal or set(r)!=fields|{'date','code','list','mood','flow_source'}
+                           or any(r[k] not in (0,1,None) and not (k=='reverse' and r[k]==-1) for k in fields) for r in rows)):
+                return False,f'{signal} 封存日期、版本、时点或名单不符'
+            count += 1
+            total += len(rows)
+        text = (paths.REPORTS/'因子研究.html').read_text(encoding='utf8')
+        data = json.loads(text.split('id="factor-data"',1)[1].split('>',1)[1].split('</script>',1)[0])
+        if (data['version']!=version[:8] or data['through']!=through or data['at']!=reg['at'] or data['errors']
+                or data['forward']['locked']!=count or data['forward']['n']!=total):
+            return False,'封存与因子页汇总不符'
+        return True,f'{version[:8]} 历史截至 {through}，已封存 {count} 日 {total} 条'
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,IndexError):
+        return False,'登记、封存或页面无法核对'
 
 
 def inspect_day(day):
@@ -225,6 +496,7 @@ def inspect_day(day):
         check('四榜',True)
     except (daily.Skip,OSError,ValueError,TypeError,AttributeError,KeyError):
         check('四榜',False)
+    check('名单跟踪',*_tracking_coverage(day))
     summary = _read(folder/'summary.json')
     check('涨跌停与炸板',all(summary.get(k) is not None for k in ('zt','dt','zb')) and not summary.get('pool_missing'))
     check('收盘发布',_ready(day))
@@ -242,34 +514,56 @@ def inspect_day(day):
                 detail += f"，有效报价最大延迟 {max(delays)} 秒"
         check('分钟采样与核对',minute.get('day') == day and minute.get('valid',0)>0 and not minute.get('market_issue')
               and minute.get('valid') == minute.get('expected') and not minute.get('missing_slots'),detail)
+    _local_pages(day,feed,check)
     for name in ('最新','明日','发现','历史','盘中','因子研究','模拟','决策'):
         check(name+'页',_page_ok(name,day,lab.get('version','')))
-    keys = ('reports','quotes','news','funds')
-    valid = feed.get('day') == day and feed.get('updated') and all(isinstance(feed.get(k),dict) for k in keys)
-    if valid:
-        counts = [len(feed[k]) for k in keys[:3]] + [sum(day in rows for rows in feed['funds'].values())]
-        valid = counts[-1] >= 2 and min(counts[:3]) >= research.get('count',0) and research.get('count') == research.get('checked')
-        detail = '，'.join(f'{n} {v}' for n,v in zip(('财报','估值','公告','ETF'),counts))
-    else:
-        detail = '缺同日资料'
-    check('决策补数',valid,detail)
-    check('八类自动研究',research.get('day') == day and len(research.get('groups',{})) == 8 and research.get('source') == feed.get('updated'),
+    check('因子前向',*_forward_check(day))
+    check('首页行业前向',*focus_forward.check(day))
+    check('短线三项前向',*p0_forward.check(day))
+    check('红利低波前向',*income_forward.check(day))
+    check('决策补数',*_decision_coverage(day,feed,plan,research))
+    groups = research.get('groups')
+    source = decision_feed.batch_time(research.get('source'))
+    check('八类自动研究',source and str(source.date()) == day and research.get('day') == day and isinstance(groups,dict) and set(groups) == set(strategy_review.METHODS)
+          and bool(research.get('source')) and research['source'] == feed.get('updated')
+          and isinstance(research.get('count'),int) and research['count'] == research.get('checked')
+          and (not plan or (isinstance(plan.get('rows'),list) and research['count'] == len(plan['rows']))),
           f"覆盖 {research.get('count','—')} 只，已查公告 {research.get('checked','—')} 只。{research.get('issue','')}")
     check('交易日历',next_day, f'下个交易日 {next_day}' if next_day else '无法确认当前或下个交易日，暂停封存预案')
-    check('D1预案',next_day and plan.get('day') == day and plan.get('target') == str(next_day) and plan.get('sealed'),str(next_day or '交易日历待核'))
-    if any(p.stem <= day for p in (decision/'D1'/'plans').glob('????-??-??.json')):
-        check('D1结算',_read(decision/'D1'/'book'/f'{day}.json').get('day') == day)
-    check('模型研究', lab.get('day') == day and 'split' in lab.get('stages',{}).get('9',{}) and (reports/'模型研究.md').is_file())
-    blind = _blind(day,lab.get('stages',{}).get('7',{}))
-    check('匿名盲评',blind in ('3/3','无题'),blind)
+    sealed = next_day and sim_review.seal_ok(plan,day,next_day)
+    check('D1预案',sealed,str(next_day or '交易日历待核') + ('' if sealed else '，封存时间、日期或版本待核'))
+    if any(p.stem <= day for folder in ('plans','book') for p in (decision/'D1'/folder).glob('????-??-??.json')):
+        ok = sim_review.balanced(_read(decision/'D1'/'book'/f'{day}.json'),day)
+        check('D1结算',ok,'现金、持仓与权益相符' if ok else '结算日期、现金、持仓或权益待核')
+    check('模型研究', lab.get('day') == day and 'split' in lab.get('stages',{}).get('9',{}) and (reports/'模型研究.md').is_file(),
+          '只核记录，效果见下方模拟与归因')
+    now = datetime.now(decision_feed.BJ).strftime('%Y-%m-%d %H:%M')
+    details = []
+    blind = _blind(day,lab.get('stages',{}).get('7',{}),details=details)
+    if details:
+        details.append('已过 21:38 截止' if now >= day+' 21:38' else '21:38 截止')
+    check('匿名盲评',blind in ('3/3','无题'),'，'.join([blind,*details]))
     for name, directory, start in [('A1','paper',paper.START),('A2','paper-a2',paper.A2_START)]:
         if day < start:
             continue
         ledger = _read(root/directory/'ledger.json')
         problem = deadlines.order_status(day,name)
-        check(name+'模拟单',not problem,(problem+'，' if problem else '')+'19:00 截止')
+        detail = problem
+        if problem == deadlines._NO_PACK:
+            if not checks['收盘发布']['ok']:
+                detail += '，上游复盘未就绪'
+            else:
+                stamp = datetime.fromtimestamp((folder/'published.txt').stat().st_mtime, decision_feed.BJ)
+                if stamp.strftime('%Y-%m-%d %H:%M') >= day+' 19:00':
+                    detail += f'，现存发布标记修改于截止后 {stamp:%m-%d %H:%M}'
+        if problem and now >= day+' 19:00':
+            detail += '，已过 19:00 截止'
+        else:
+            detail = (detail+'，' if detail else '')+'19:00 截止'
+        check(name+'模拟单',not problem,detail)
         if day > start:
-            check(name+'结算',ledger.get('last_settled') == day and not ledger.get('blocked'),ledger.get('last_settled') or '无结算')
+            ok = sim_review.settled(ledger,name,day)
+            check(name+'结算',ok,day if ok else '结算日、账户、指纹或净值待核')
     for name, key in [('线上更新','online'),('每日备份','backup')]:
         record = _read(root/'status.json').get(key,{})
         ok = record.get('result') == 'ok' and record.get('at','') >= day+' 15:00'
@@ -278,6 +572,10 @@ def inspect_day(day):
             ok = all((folder/file).is_file() and (dest/file).is_file() and paper._digest(folder/file) == paper._digest(dest/file)
                      for file in ('market.csv','picks.csv','summary.json'))
         detail = record.get('at','')
+        if key == 'online':
+            verified, reason = online.check_receipt(day,feed)
+            ok = ok and verified
+            detail = '，'.join(filter(None,[detail,reason]))
         if not ok and key == 'backup':
             detail += '，核对备份状态及行情、名单、摘要副本'
         check(name,ok,detail)
@@ -288,6 +586,7 @@ def inspect_day(day):
 def _audit(day, repair):
     checks = inspect_day(day)
     actions = []
+    income_issue = ''
     def attempt(name, fn, *args, **kwargs):
         try:
             fn(*args, **kwargs)
@@ -305,22 +604,36 @@ def _audit(day, repair):
         attempt('盘后复盘',_call,'ashare','close',*(['--force'] if force else []))
         checks = inspect_day(day)
     if repair and _ready(day):
+        from . import ai_relay
+        if any((paths.DATA/'ai-runs').glob('????-??-??/close-*.json')):
+            attempt('AI 收盘复核',ai_relay.review_close,day)
         if missing('收盘后点评'):
             attempt('收评',_note,day,'close')
-        if missing('分钟采样与核对'):
+        if missing('分钟采样与核对','名单外轮巡'):
             attempt('分钟核对',_call,'ashare.minute','check','--day',day)
-        if missing('因子研究页'):
+        if missing('盘中跟踪页','消息中心页'):
+            from . import web_radar
+            attempt('跟踪与消息离线重建',web_radar.write,paths.DATA/'minute')
+        if missing('因子研究页') or checks.get('因子前向',{}).get('detail','').endswith(('窗内缺封存','封存与因子页汇总不符')):
             attempt('因子研究',_call,'ashare','factors')
+        if missing('首页行业前向'):
+            focus_forward.check(day,update=True)
+        if missing('短线三项前向'):
+            p0_forward.check(day,update=True)
         if missing('发现页','历史页'):
             attempt('发现与历史',_call,'ashare','discover')
         for account in ('A1','A2'):
             if missing(account+'结算') or (account == 'A1' and missing('模拟页')):
                 attempt(account+'结算',_call,'ashare','paper','settle','--account',account)
-        if missing('决策补数'):
+        if missing('决策补数') or checks.get('红利低波前向',{}).get('detail')==f'缺双基准开收盘 {day}':
             attempt('补数与决策',_call,'ashare.decision_feed')
             checks = inspect_day(day)
         elif missing('D1结算','八类自动研究') or (missing('D1预案') and not missing('交易日历')):
             attempt('决策结算',_call,'ashare.decision_feed','settle')
+        if missing('红利低波前向'):
+            ok,detail = income_forward.check(day,update=True)
+            if not ok:
+                income_issue = detail
         lab = paths.DATA/'research'/'model-lab'
         latest = lab/'latest.json'
         if (missing('模型研究') or '待计入模型' in checks.get('匿名盲评',{}).get('detail','')
@@ -328,15 +641,21 @@ def _audit(day, repair):
                 for p in (lab/'blind'/day/'answers').glob('*.json'))):
             from .lab.__main__ import refresh
             attempt('模型和盲评',refresh,expected_day=day)
-        if actions or missing('决策页'):
+        if actions or missing('决策页','个股分析页','行情问答页'):
             attempt('决策页',_call,'ashare.decision_feed','offline')
         checks = inspect_day(day)
         if missing('盘中页','线上更新') or any(a.startswith(('A1结算','A2结算','因子研究','发现与历史')) for a in actions):
-            attempt('盘中与线上',_call,'ashare','live')
-        if missing('每日备份'):
+            if paths.PUSH_ENABLED:
+                attempt('盘中与线上',_call,'ashare','live')
+            elif missing('盘中页'):
+                attempt('试跑盘中页',daily.refresh_live)
+        if paths.PUSH_ENABLED and missing('每日备份'):
             from . import backup
             attempt('每日备份',backup.sync,daily.log,date.fromisoformat(day))
         checks = inspect_day(day)
+    if income_issue:
+        checks['红利低波前向'] = dict(ok=False,detail=income_issue)
+    review = sim_review.write(day,checks)
     if '每日备份' in checks:
         try:
             if repair:
@@ -355,6 +674,7 @@ def _audit(day, repair):
     lines += [f"|{k}|{'已核' if v['ok'] else '待核'}|{v['detail'] or '—'}|" for k,v in checks.items()]
     lines += ['', '竞价、午间及分钟错过采集时间后不能恢复。模拟单截止后不补交。', '',
               '体检、规则、仓位退出和方法验证按周更新。个人账本使用浏览器已录入的真实流水。']
+    lines += ['', '### 模拟与归因', re.sub(r'^## (.+)$', r'**\1**', review.partition('\n')[2], flags=re.M)]
     text = '\n'.join(lines)+'\n'
     daily._write_text(text,paths.REPORTS/'自动运行.md')
     daily._write_text(web_doc.doc_page('自动运行',text,datetime.now()),paths.REPORTS/'自动运行.html')
@@ -396,13 +716,18 @@ def run(job, now):
     if job == 'window':
         if session is not True:
             raise ValueError('交易日历待更新，无法确认补采窗口')
-        _window(day,clock)
+        status, detail = _window(day,clock)
+        daily.log(f'{day} window {detail}')
+        return status, detail
     elif job == 'morning' and '08:00' <= clock < '09:15':
         _call('ashare','reveal')
     elif job == 'noon' and '11:35' <= clock < '13:00':
         _note(day,'noon')
     elif job == 'close' and '15:40' <= clock < '20:45':
         _note(day,'close')
+        if session is True:
+            from . import ai_relay
+            daily.log(f'{day} AI 收盘分析：{ai_relay.scheduled_close(day)}')
     elif job == 'audit' and clock >= '21:30':
         issues = _audit(day,True)
         if issues:
@@ -416,15 +741,18 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('job',choices=['morning','noon','close','audit','report','weekly','window'])
     job = parser.parse_args().job
-    if paths.HOME != paths.ROOT:
-        raise RuntimeError('仅在本机目录运行')
+    if not paths.private_jobs():
+        raise RuntimeError('此目录未启用自动核对')
     try:
-        run(job,datetime.now())
+        result = run(job,datetime.now())
     except Exception as exc:
         run_status.record('automation','error',str(exc))
         daily.log(f'{job} 自动任务失败 {exc}')
         raise
-    if job != 'report':
+    if job == 'window':
+        status, detail = result or ('skip', '休市，跳过')
+        run_status.record('automation',status,'window ' + detail)
+    elif job != 'report':
         run_status.record('automation','ok',job)
 
 

@@ -7,7 +7,7 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from statistics import mean
 
-from . import board, daily, decision_auto as rules, evidence, exchange_calendar, minute, paths, sources, user_picks
+from . import board, daily, decision_auto as rules, evidence, exchange_calendar, minute, paths, plan_review, sources, user_picks
 
 
 BJ = timezone(timedelta(hours=8))
@@ -217,23 +217,26 @@ def _settle(day, plan, previous, bars):
                 trades=trades, checks=checks, results=results, cohorts=cohorts, planned=bool(plan))
 
 
-def _ledger(day, update):
+def _ledger(day, update, now):
     root = _root()
-    plans = sorted(f.stem for f in (root/'plans').glob('????-??-??.json') if f.stem <= day)
+    starts = [f.stem for folder in ('plans', 'book') for f in (root/folder).glob('????-??-??.json') if f.stem <= day]
     history = []
     state = dict(account=dict(cash=rules.CAPITAL, positions={}), equity=rules.CAPITAL,
                  realized=0, peak=rules.CAPITAL, cohorts=[])
-    current = date.fromisoformat(plans[0]) if plans else None
+    current = date.fromisoformat(min(starts)) if starts else None
     issue = ''
-    while current and str(current) <= day:
+    while current and str(current) <= day and datetime.combine(current, time(15), BJ) <= now:
         stamp = str(current)
         path = root / 'book' / f'{stamp}.json'
         if path.is_file():
             state = _read(path)
+            if state['day'] != stamp:
+                raise ValueError('D1 结算日期不符')
         elif update:
-            plan = _read(root/'plans'/f'{stamp}.json') if stamp in plans else None
-            if plan and (plan['target'] != stamp or plan['sealed'][:10] >= stamp):
-                raise ValueError('D1 封存日期不符')
+            original = root/'plans'/f'{stamp}.json'
+            plan = _read(original) if original.is_file() else None
+            if plan is not None:
+                _seal_target(plan, datetime.fromisoformat(plan['sealed']), stamp)
             bars = _market(stamp)
             # 只剩对照组时，缺档日仍占一个市场日，不能把后一天的价格当成到期价。
             if not bars and (plan or state['account']['positions']):
@@ -275,19 +278,63 @@ def _portfolio(plan, state, issue):
                 current=current, limit=limit, headroom=limit - risk['risk'])
 
 
+def _seal_target(plan, stamp, filename_day):
+    signal = date.fromisoformat(plan['day'])
+    target = exchange_calendar.next_session(signal)
+    if (not target or not exchange_calendar.is_session(signal) or str(target) != plan['target'] or filename_day != plan['target']
+            or not datetime.combine(signal, time(15), BJ) <= stamp < datetime.combine(target, time(), BJ)
+            or plan['version'] not in (1, 2)):
+        raise ValueError('封存时窗或版本不符')
+    return target
+
+
+def _review(h):
+    """只向出页副本追加证据；原指令核不准时仍保留独立的结算结果。"""
+    day = h['day']
+    trades = {t['code']: t for t in h['trades']}
+    signal = None
+    h['original'] = {}
+    try:
+        plan = _read(_root() / 'plans' / f'{day}.json')
+        stamp = datetime.fromisoformat(plan['sealed'])
+        _seal_target(plan, stamp, day)
+        orders = [r for r in plan['rows'] if r['qty']]
+        if not h['planned'] or Counter(r['code'] for r in orders) != Counter(t['code'] for t in h['trades']):
+            raise ValueError('委托与结算不符')
+        signal = plan['day']
+        for r in orders:
+            c = r['code']
+            t = trades[c]
+            if (any(t[k] != r[k] for k in ('action', 'qty', 'method')) or t['trigger'] != r['reason']
+                    or t.get('price') and t['price'] != t['opening']):
+                continue
+            if r['action'] in ('建仓', '加仓'):
+                if not 0 < r['low'] <= r['high']:
+                    continue
+                inside = t['opening'] is not None and r['low'] <= t['opening'] <= r['high']
+                if (t.get('price') and not inside) or (t.get('reason') == '开盘超出预案区间' and inside):
+                    continue
+            h['original'][c] = dict(sealed=stamp.astimezone(BJ).isoformat(), version=plan['version'],
+                                    low=r.get('low'), high=r.get('high'), why=r['why'], exit=r.get('exit'))
+    except (OSError, KeyError, ValueError, TypeError):
+        h['original'] = {}
+    h['review'] = plan_review.execution(signal, day, set(trades))
+
+
 def report(d, *, update=False, now=None):
     now = now.astimezone(BJ) if now else datetime.now(BJ)
     day = d['day']
     today = str(now.date())
     closed = day < today or day == today and now.hour >= 15
-    update = update and paths.HOME == paths.ROOT and not d['fallback'] and closed
-    state, history, issue = _ledger(day, update)
+    update = update and paths.private_jobs() and not d['fallback'] and closed
+    state, history, issue = _ledger(day, update, now)
     plan = rules.decide(d, state['account'])
     target = plan['target']
     path = _root() / 'plans' / f'{target}.json'
     status, trial = '', None
     if target and path.is_file() and not d['fallback'] and not issue and closed:
         sealed = _read(path)
+        _seal_target(sealed, datetime.fromisoformat(sealed['sealed']), target)
         if sealed['version'] == 1 and sealed['day'] == day and sealed['dataTime'] == d['feed'].get('updated'):
             fields = ('close', 'net', 'method', 'why', 'against', 'caution')
             def inputs(p):
@@ -317,8 +364,15 @@ def report(d, *, update=False, now=None):
         comparison.append(dict(days=days, group=group, n=sum(r['n'] for r in rows), total=sum(r['total'] for r in rows),
                                sessions=len(valid), net=round(mean(valid),3) if valid else None))
     fills = [t for h in history for t in h['trades'] if t.get('price')]
+    pnl = f"已实现盈亏 {state['realized']/100:+,.2f} 元" if any('realized' in t for t in fills) else '尚无卖出'
+    if state['account']['positions']:
+        pnl += ('，持仓浮盈亏待核' if state['equity'] is None else
+                f"，持仓浮盈亏 {(state['equity'] - rules.CAPITAL - state['realized'])/100:+,.2f} 元")
+    for h in history[-30:]:
+        if h['trades']:
+            _review(h)
     return dict(plan=plan, trial=trial, account=state['account'], equity=state['equity'], realized=state['realized'], issue=issue, status=status,
                 portfolio=_portfolio(plan, state, issue), capital=rules.CAPITAL,
-                fees=sum(t['fee'] for t in fills), fills=len(fills), sessions=len(history),
+                fees=sum(t['fee'] for t in fills), fills=len(fills), sessions=len(history), pnl=pnl,
                 worst=min((h['draw'] for h in history if h['draw'] is not None), default=None),
                 history=history[-30:][::-1], comparison=comparison)

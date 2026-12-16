@@ -1,4 +1,5 @@
 import json
+import os
 
 import pandas as pd
 import pytest
@@ -72,7 +73,15 @@ def test_upgrade_after_info_lock_rebuilds_summary(env, monkeypatch):
     path = paths.day_dir(TODAY) / 'summary.json'
     assert json.loads(path.read_text('utf-8'))['net_main'] is None
     monkeypatch.setattr(daily, 'take_snapshot', lambda *a: (snap, '东财'))
-    with daily.INFO.open('rb'), pytest.raises(PermissionError):
+    with monkeypatch.context() as m, daily.INFO.open('rb'), pytest.raises(PermissionError):
+        if os.name != 'nt':
+            # POSIX 允许替换打开的文件，只在实际提交 info.csv 时模拟拒写。
+            replace = os.replace
+            def deny_info(src, dst):
+                if dst == daily.INFO:
+                    raise PermissionError(dst)
+                return replace(src, dst)
+            m.setattr(os, 'replace', deny_info)
         daily.close(now=_at(TODAY, 18))
     assert daily._read_csv(path.with_name('market.csv')).net_main.notna().all()
     daily.close(now=_at(TODAY, 18, 10))

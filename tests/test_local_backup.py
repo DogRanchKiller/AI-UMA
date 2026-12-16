@@ -10,6 +10,8 @@ from ashare import backup, local_backup as local, paths
 
 DAY = '2026-12-14'
 SLOT = f'minute/{DAY}/slots/0930.json'
+OBSERVATIONS = ('dialogue/close.json', f'dialogue/events/{DAY}.json', 'minute/radar-events.csv', f'minute/{DAY}/radar-base.json',
+                f'minute/{DAY}/radar-noon.json', f'minute/{DAY}/radar/0930.json', f'minute/{DAY}/radar.json')
 PROOF = f'daily/{DAY}/midday.sha256'
 
 
@@ -38,7 +40,7 @@ def archive(tmp_path, monkeypatch):
             put(root / account / 'orders' / f'{DAY}.json', json.dumps(record).encode())
     sha = put(root / f'daily/{DAY}/midday.csv', b'code,amount\nsh600000,123')
     put(root / PROOF, f'{DAY} {sha}'.encode())
-    for name in (SLOT, f'decision/D1/plans/{DAY}.json', f'decision/D1/book/{DAY}.json',
+    for name in (SLOT, *OBSERVATIONS, f'decision/D1/plans/{DAY}.json', f'decision/D1/book/{DAY}.json',
                  'research/model-lab/versions/registry.json', 'factors/v1/registration.json',
                  'position_study/registration.json', 'site_key.json', 'backup_enabled', 'paper/drafts/test.json'):
         put(root / name, b'{}')
@@ -50,7 +52,7 @@ def test_restore_scope_and_separate_private_list(archive):
     source, target = archive
     assert 'A2 原包 1 份' in local.check(DAY)
     local.restore(DAY, target)
-    for name in (SLOT, PROOF, f'paper-a2/inputs/{DAY}/k_sh600000.md', f'decision/D1/plans/{DAY}.json',
+    for name in (SLOT, PROOF, *OBSERVATIONS, f'paper-a2/inputs/{DAY}/k_sh600000.md', f'decision/D1/plans/{DAY}.json',
                  f'decision/D1/book/{DAY}.json', 'research/model-lab/versions/registry.json',
                  'factors/v1/registration.json', 'position_study/registration.json'):
         assert (target / 'data' / name).read_bytes() == (source / name).read_bytes()
@@ -73,6 +75,26 @@ def test_verify_detects_whole_unordered_pack_and_missing_files(archive, monkeypa
     with pytest.raises(SystemExit) as failed:
         local.main()
     assert failed.value.code == 1 and missing in capsys.readouterr().err
+
+
+def test_income_restore_requires_both_summaries_and_preserves_previous_copy(archive):
+    source, target = archive
+    folder = source/'research'/'factor-study'/'income'
+    folder.mkdir(parents=True)
+    (folder/'returns.csv').write_bytes(b'full')
+    with pytest.raises(ValueError,match='长期研究汇总'):
+        local.save(DAY)
+    (folder/'rolling.csv').write_bytes(b'windows')
+    (folder/'trades.csv').write_bytes(b'trades')
+    local.save(DAY)
+    folder.rename(folder.with_name('lost'))
+    with pytest.raises(ValueError,match='原档比上次少了'):
+        local.save(DAY)
+    local.restore(DAY,target)
+    recovered = target/'data'/'research'/'factor-study'/'income'
+    assert (recovered/'returns.csv').read_bytes() == b'full'
+    assert (recovered/'rolling.csv').read_bytes() == b'windows'
+    assert not (recovered/'trades.csv').exists()
 
 
 def test_same_length_and_mtime_cannot_pass_verification(archive):

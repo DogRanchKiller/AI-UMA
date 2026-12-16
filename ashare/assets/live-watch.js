@@ -58,7 +58,7 @@ S.watch = (() => {
     $('watch-clear').addEventListener('click', send);
     $('watch-more').addEventListener('click', () => { expanded = !expanded; render(); });
     window.addEventListener('storage', e => {
-      if (!e.key || e.key === ADV_KEY || e.key === FOLLOW_KEY) readSelection();
+      if (!e.key || e.key === ADV_KEY || e.key === FOLLOW_KEY || e.key === 'ashare-picks:'+S.data?.day) readSelection();
     });
     document.addEventListener('visibilitychange', () => { if (!document.hidden) readSelection(); });
   }
@@ -142,6 +142,24 @@ S.watch = (() => {
     const fresh = trading && !q.error && lastSlot >= 0 && bookSession(lastSlot * MIN) === session &&
       Math.floor(now / MIN) <= lastSlot + 1;
     const valid = fresh ? [...active].map(c => current.get(c)).filter(r => r?.slot === lastSlot && now - r.last.ts <= BOOK_GAP) : [];
+    if (S.data?.planReview) {
+      const batch = S.data.planReview, quotes = {};
+      if (day === batch.target && session === '开盘集合竞价' && !q.error && auction(q)) {
+        for (const [code,x] of q.data) {
+          if (x.suspended || q.duplicate.has(code) || !traded(x) || !(x.amount > 0) || !Number.isFinite(x.pct) ||
+              x.ts > q.at || bj(x.ts).day !== day || bookSession(x.ts) !== session || x.pre !== batch.rows?.[code]?.pre) continue;
+          quotes[code] = {auction:{price:x.price, pct:x.pct, at:hms(x.ts)}};
+        }
+      }
+      if (fresh && day === batch.target && lastSlot === Math.floor(now / MIN)) {
+        for (const [code, r] of current) {
+          if (r.slot !== lastSlot || now - r.last.ts > BOOK_GAP) continue;
+          const x = r.last;
+          quotes[code] = {at:hms(x.ts), price:x.price, pre:x.pre, open:x.open, low:x.low, high:x.high};
+        }
+      }
+      planReview.live($('watch-plans'), batch, day, quotes, session);
+    }
     const pairs = valid.filter(r => r.recent.length > 1);
     const lowCount = pairs.filter(r => r.lowComparable).length;
     if (!active.size) status.push('暂无可跟踪的股票');

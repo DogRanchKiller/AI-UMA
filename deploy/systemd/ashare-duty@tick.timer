@@ -1,0 +1,9 @@
+[Unit]
+Description=Ashare daily and weekly schedule
+
+[Timer]
+OnCalendar=Mon..Sat *-*-* 08..22:*:15 Asia/Shanghai
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

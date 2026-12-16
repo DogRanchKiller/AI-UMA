@@ -85,13 +85,15 @@ ONLINE_NOTES = [
 WATCH = """<section id="watch" aria-labelledby="watch-title">
 <h2 id="watch-title">盘中变化<small id="watch-note"></small></h2>
 <div class="panel watch-panel">
+<a class="btn" href="盘中跟踪.html">全主板条件跟踪与回看</a>
+<a class="btn" href="消息中心.html">消息中心</a>
 <p id="watch-state" role="status"></p>
 <ul id="watch-events"></ul>
 <button type="button" class="btn" id="watch-more" aria-controls="watch-events" hidden></button>
 <div class="watch-tools"><details id="watch-list"><summary id="watch-count"></summary><div id="watch-stocks"></div>
 <button type="button" class="btn" id="watch-clear" hidden>清空后台自选</button></details>
 <button type="button" class="btn" id="watch-send" aria-describedby="watch-receipt">交给本机后台</button></div>
-<p id="watch-receipt" role="status"></p></div></section>
+<p id="watch-receipt" role="status"></p><div class="plan-review" id="watch-plans" hidden></div></div></section>
 """
 
 HEADER = ('<header class="top"><div><h1>盘中</h1></div><p class="meta">{meta}</p></header>\n')
@@ -147,7 +149,7 @@ def page(data: dict | None = None, online: bool = False) -> str:
     html = ('<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
             f'{web.VIEWPORT}\n'
             + ('<meta name="robots" content="noindex">\n' if online else '') +
-            f'<title>盘中</title>\n<style>{web.CSS}{viz.CSS}{CSS}</style>\n</head>\n<body>\n{web.nav("盘中", online, toc)}'
+            f'<title>盘中</title>\n<style>{web.CSS}{viz.CSS}{CSS}{"" if online else PLAN_CSS}</style>\n</head>\n<body>\n{web.nav("盘中", online, toc)}'
             f'<main class="wrap" id="main">\n'
             f'{HEADER.format(meta=meta)}{GATE if online else ""}<div id="app"{" hidden" if online else ""}>\n{body}'
             f'<footer id="notes"><h2>说明</h2><ul>{notes}</ul></footer>\n</div>\n</main>\n{VIEW if online else ""}'
@@ -178,6 +180,7 @@ SCRIPT_BOOT = assets.text('live-boot.js')
 
 SCRIPT = SCRIPT_FETCH + SCRIPT_JUDGE + SCRIPT_VIEW + SCRIPT_BOOT
 LOCAL_SCRIPT = (SCRIPT_FETCH + SCRIPT_JUDGE + SCRIPT_VIEW + assets.text('daily-change.js')
-                + assets.text('watch-change.js') + assets.text('live-watch.js') + SCRIPT_BOOT)
+                + assets.text('watch-change.js') + assets.text('plan-review.js') + assets.text('live-watch.js') + SCRIPT_BOOT)
 
 CSS = assets.text('live.css')
+PLAN_CSS = assets.text('plan-review.css')

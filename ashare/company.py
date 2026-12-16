@@ -5,6 +5,7 @@ import csv
 import gzip
 import json
 import math
+from collections import defaultdict
 from datetime import date
 
 from . import assets, paths
@@ -47,7 +48,35 @@ def _closes(day, companies):
     return prices
 
 
-def build(day: str) -> dict:
+def _archive(folder, day, codes, *, cash=False):
+    rows = defaultdict(list)
+    if cash:
+        coverage = json.loads((folder / 'dividends/coverage.json').read_text('utf-8'))
+        day = min(day, date.fromisoformat(coverage['end']).isoformat())
+    path = folder / ('dividends/events.csv.gz' if cash else 'quality/visible.csv.gz')
+    fields = ('net_profit', 'roe', 'eps_ttm', 'gross_margin', 'net_margin', 'revenue', 'cfo_to_profit', 'debt_ratio')
+    with gzip.open(path, 'rt', encoding='utf-8-sig', newline='') as stream:
+        for row in csv.DictReader(stream):
+            code = row['code']
+            if code not in codes:
+                continue
+            published = date.fromisoformat(row['ex_date' if cash else 'published']).isoformat()
+            if published > day:
+                continue
+            if cash:
+                amount = float(row['cash'])
+                if math.isfinite(amount) and amount > 0:
+                    rows[code].append([published, amount])
+                continue
+            period = date.fromisoformat(row['period']).isoformat()
+            if period >= published or not period.endswith(('-03-31', '-06-30', '-09-30', '-12-31')):
+                continue
+            values = [float(row[k]) if row[k] else None for k in fields]
+            rows[code].append([period, published, *(v if v is None or math.isfinite(v) else None for v in values)])
+    return dict(rows=rows, end=day)
+
+
+def build(day: str, stocks=None) -> dict:
     """静态文件最多包含研究日日终已发布的版本；保留旧版本供日内和历史过滤。"""
     end = date.fromisoformat(day).isoformat()
     companies = {}
@@ -60,4 +89,13 @@ def build(day: str) -> dict:
         prices = _closes(end, companies)
     except (OSError, EOFError, csv.Error, ValueError, IndexError):
         prices, error = {}, '本机历史价格读取失败，历史估值未核。'
-    return dict(companies=companies, prices=prices, error=error, flow=FLOW, balance=BALANCE, ratios=RATIOS)
+    result = dict(companies=companies, prices=prices, error=error, flow=FLOW, balance=BALANCE, ratios=RATIOS)
+    if not stocks:
+        return result
+    folder = paths.DATA / 'research/factor-study'
+    for key in ('quality', 'cash'):
+        try:
+            result[key] = _archive(folder, end, stocks, cash=key == 'cash')
+        except (OSError, EOFError, csv.Error, ValueError, TypeError, KeyError):
+            result[key] = None
+    return result

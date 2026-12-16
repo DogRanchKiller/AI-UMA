@@ -8,20 +8,24 @@ def test_journal_replay_and_storage():
 const assert = require('node:assert/strict');
 const fs = require('node:fs'), vm = require('node:vm');
 const source = fs.readFileSync('ashare/assets/journal.js', 'utf8');
+const sizing = ['trade-cost','sizing'].map(n=>fs.readFileSync(`ashare/assets/${n}.js`,'utf8')).join('\n;\n');
 const dates = ['2026-12-09','2026-12-10','2026-12-11'], [a,b,c] = dates;
 const code = 'sh600009', stock = {close:19, series:[999, 999, 999]};
 const store = new Map();
 let writable = true;
-function page() {
-  const desk = {day:c, dates, code, stocks:{[code]:stock}, esc:v => String(v ?? ''), methods:['波段趋势'],
+function page(stocks = {[code]:stock}, market = dates) {
+  const desk = {day:c, dates:market, bookDates:dates, code, stocks, top:[], esc:v => String(v ?? '').replaceAll('<','&lt;'), methods:['波段趋势'],
     read:(k,f) => store.has(k) ? structuredClone(store.get(k)) : f,
     save:(k,v) => writable && !!store.set(k,structuredClone(v))};
   const fields = {}, root = {scrollIntoView(){}, insertAdjacentHTML(_,s){this.innerHTML+=s},
     querySelector(k){return fields[k] ??= {scrollIntoView(){}}}};
-  const document = {getElementById:() => root, addEventListener(){}};
+  const risk = {addEventListener(){},querySelector:()=>({})};
+  const document = {getElementById:id => id==='risk'?risk:root, addEventListener(){}};
+  vm.runInNewContext(sizing, {document,window:{desk}});
   vm.runInNewContext(source, {document,window:{desk,confirm:()=>true}});
   const click = (journal, value = '') => root.onclick({target:{closest:() => ({dataset:{journal},value})}});
   return {click, html:() => root.innerHTML, account:() => structuredClone(desk.account()),
+    risk:()=>desk.accountRisk(desk.account(),{fall:7,gap:10,cap:400}),
     load(rows) {
       root.querySelector('#journal-json').value = JSON.stringify(rows);
       click('import');
@@ -37,6 +41,8 @@ let p = page();
 assert.equal(p.account(),null);
 p.click('demo');
 assert.match(p.html(), /假设示例/);
+assert.match(p.html(),/含费胜率<\/span><b>50.00%/);
+assert.match(p.html(),/持有交易日<\/span><b>1.5/);
 assert.equal(p.account(),null);
 assert.equal(store.size,0);
 p.click('demo');
@@ -88,12 +94,18 @@ stock.rawCents = [2030, 2100, 1900];
 assert.match(p.load([deposit,buy]),/已导入/);
 assert.equal(p.account().peak,10134.97);
 assert.equal(p.account().equity,9734.97);
+assert.match(p.load([deposit,{...buy,qty:5800,price:1,fee:5.51},{...sell,qty:2500,price:1,fee:0}]),/已导入/);
+assert.equal(p.account().positions[0].fee,3.13);
 delete stock.rawCents;
 stock.close = null;
 assert.match(p.load([deposit,buy]),/已导入/);
 assert.equal(p.account().equity,null);
 assert.equal(p.account().peak,null);
 assert.match(p.html(),/缺收盘价 3 天/);
+assert.match(p.html(),/组合权重和压力情景待核/);
+assert.match(p.html(),/失效价待核 · 1 批/);
+assert.doesNotMatch(p.html(),/0 批收盘触及/);
+assert.doesNotMatch(p.html(),/全仓跳空/);
 assert.match(p.load([deposit,{...buy,price:10,fee:0,qty:1000},mark(a,11),
   {...deposit,date:b},{...buy,date:b,price:10,fee:0,qty:1000},mark(b,10.50),mark(c,9.45),
   base(a,100),base(b,110),base(c,99)]),/已导入/);
@@ -106,11 +118,41 @@ assert.match(p.load([deposit,buy,{...buy,date:b,price:21,plan:'P2'},
   {...sell,date:c,qty:300,fee:7.01},{...sell,date:c,qty:100,fee:6}]),/已导入/);
 assert.deepEqual(p.account().positions,[]);
 assert.equal(p.account().cash,10516.93);
+assert.match(p.html(),/盈利 2 笔、亏损 0 笔、持平 0 笔/);
+assert.match(p.html(),/持有交易日<\/span><b>1.5/);
 assert.equal(p.account().equity,10516.93);
+assert.match(p.html(),/当前空仓/);
+assert.match(p.html(),/已清仓记录 · 1 轮/);
 assert.match(p.html(),/\+516\.93/);
 assert.match(p.html(),/现金和个股股数/);
 assert.match(p.load([{date:a,type:'未成交',code,note:'排不到'}]),/已导入/);
 assert.equal(p.account(),null);
+const other='sh600004', market=Array.from({length:8},(_,i)=>'2026-12-0'+(i+1)).concat(dates);
+const series=[10,11,10,11,10,11,10,11,10,11,10];
+const stocks = {[code]:{close:25,industry:'航空',series,rawCents:[1000,1000,2500]},
+  [other]:{close:10,industry:'航空',series:[...series],rawCents:[1000,1000,1000]}};
+const original = {code,id:'P1',asof:a,reason:'旧版<证据>',counter:'反证甲',leave:'退出甲',variable:'油价',exit:10};
+store.set('plans',[original,{...original,id:'P2',asof:c,reason:'事后理由',exit:5},{...original,id:'P3',code:other}]);
+store.set('sizing',{rows:[],by:{[code]:{driver:'草稿因素',mark:99}}});
+const first = {...buy,price:10,fee:0}, reopened = {...first,date:c,qty:100};
+p=page(stocks,market);
+assert.match(p.load([deposit,first,{...sell,qty:200,price:10,fee:0},{...first,date:b},
+  {...first,code:other,plan:'P3',qty:100,date:b},reopened,mark(c,10),{date:c,type:'待卖',code,qty:100}]),/已导入/);
+const originalHTML = p.html();
+assert.equal(p.risk().equity,1000000);
+assert.equal(p.risk().rows.find(x=>x.before.code===code).before.value,300000);
+assert.equal(page(stocks,market).html(),originalHTML);
+for (const s of ['持仓 2 只 · 占总资产 40.00% · 较上日 +10.00 个百分点','航空 40.00% · 1 对高联动',
+    '3 批收盘触及失效价（可核 3/3 批）','驱动 · 油价','200 → 300 股','已清仓记录 · 1 轮','旧版&lt;证据>',
+    '退出：退出甲','T+1 锁定 100 股 · 待卖 100 股 · 可再报卖 100 股','当日锁定及待卖冻结合计约 2,000.00 元'])
+  assert.ok(originalHTML.includes(s),s);
+assert.match(originalHTML,/全仓下跌 10%<\/th><td>400.00<\/td><td>4.00%<\/td><td>9,600.00/);
+assert.doesNotMatch(originalHTML,/事后理由|草稿因素|旧版<证据>/);
+stocks[other].series[5]=null;
+assert.match(page(stocks,market).html(),/联动待核 · 1 对[\s\S]*<td>8<\/td><td>—<\/td>/);
+stocks[other].series=market.map(()=>10);
+assert.match(page(stocks,market).html(),/联动待核 · 1 对[\s\S]*<td>10<\/td><td>—<\/td>/);
+assert.equal(store.get('sizing').by[code].mark,99);
 '''
     result = subprocess.run(['node', '-'], input=script, cwd=Path(__file__).resolve().parents[1],
                             capture_output=True, encoding='utf-8', timeout=20)

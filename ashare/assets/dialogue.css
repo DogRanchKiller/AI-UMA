@@ -1,0 +1,19 @@
+.dialogue{overflow-wrap:anywhere}
+.dialogue #ask{display:flex;gap:10px;margin-top:18px;scroll-margin-top:60px}
+.dialogue #ask input{flex:1;min-width:0;font-size:16px;min-height:44px;padding-inline:12px}
+.dialogue #ask .more{margin:0;min-height:44px;white-space:nowrap}
+.dialogue .link,.dialogue summary{display:inline-flex;align-items:center;min-height:40px;font-size:15px;color:var(--accent);cursor:pointer}
+.dialogue #suggest{margin:4px 0;gap:0 16px}
+.dialogue #answer .link{margin-right:16px}
+.dialogue #answer:not(:empty),.dialogue #review{margin:16px 0}
+.dialogue :is(#answer,#review,#notes,#history) p{white-space:pre-line;line-height:1.65;margin:8px 0;font-size:15px}
+.dialogue #answer h3{font-size:18px;line-height:1.45;margin:0 0 12px}
+.dialogue #answer .subject{color:var(--text2);font-weight:600}
+.dialogue :is(#answer,#review) .note,.dialogue #notes p{font-size:13px;color:var(--text2)}
+.dialogue section,.dialogue details{border-top:1px solid var(--line);padding:4px 0}
+.dialogue section{padding-top:18px}
+.dialogue summary{display:list-item;line-height:1.5;padding:10px 0}
+.dialogue textarea{display:block;box-sizing:border-box;width:100%;color:var(--text);background:var(--panel);border:1px solid var(--line2);border-radius:var(--r2);font:inherit;font-size:16px;padding:10px}
+.dialogue #history>div>div{padding:8px 0;border-top:1px solid var(--line)}
+.dialogue #fresh:empty{display:none}
+@media(max-width:640px){.dialogue #ask input::placeholder{font-size:14px}.dialogue .top{gap:4px}.dialogue #ask{margin-top:12px}}

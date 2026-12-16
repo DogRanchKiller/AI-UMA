@@ -31,7 +31,7 @@ dialog.card::backdrop{background:rgba(0,0,0,.28)}
 .pplot .ya{background:rgba(255,255,255,.9)}
 .pchart polyline.mirror{stroke:#8944ab}.pchart polyline.hs300{stroke:#8f6f00}
 .legend i.mirror{background:#8944ab}.legend i.hs300{background:#8f6f00}}
-@media (prefers-color-scheme:light) and (min-width:1240px),(prefers-color-scheme:light) and (min-width:800px) and (hover:hover) and (pointer:fine){
+@media (prefers-color-scheme:light) and (min-width:800px){
 .site{background:#ececf1}
 .views a[aria-current=page]{box-shadow:none}
 .side-toc{background:none;box-shadow:none}}

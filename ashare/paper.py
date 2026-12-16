@@ -862,6 +862,8 @@ def _validate_a2(draft, state, ladder):
 
 
 def order(file, log=print, account='A1'):
+    if not paths.PUSH_ENABLED:
+        raise ValueError('独立试跑只允许封包与结算，禁止交单')
     with _account_dir(account):
         return _order(file, log, account)
 

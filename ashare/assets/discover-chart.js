@@ -1,7 +1,24 @@
+// 当日用交易所昨收口径，周月取最近已收完的两个期末之间的复权涨跌。
+function cycleSummary(q) {
+  const values = [q.pct, q.week, q.month];
+  if (values.every(v => v > 0)) return '日周月同涨';
+  if (values.every(v => v < 0)) return '日周月同跌';
+  const label = values.some(v => !Number.isFinite(v)) ? '周期待核' :
+    values.some(v => v > 0) && values.some(v => v < 0) ? '方向分歧' : '含持平周期';
+  return values.map((v,i) => '日周月'[i] + (v == null ? '待核' : v > 0 ? '涨' : v < 0 ? '跌' : '平')).join('、') + ' · ' + label;
+}
+
+function cycleDates(closed, end) {
+  return ['week','month'].map((key,i) => {
+    const unit = '周月'[i], date = closed[key];
+    return `${end[key] ? '' : `本${unit}未完成，`}${unit}线${date ? '截至 ' + date.slice(5) : '待核'}`;
+  }).join(' · ');
+}
+
 // 只展开选中股票，研究日之后的开高低收和因子都不进入图形。
 async function discoverBars(R, code, day) {
   const [encoded, turns] = R.candles[code], days = R.candleDays, n = days.length;
-  const bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
+  const bytes = Uint8Array.fromBase64 ? Uint8Array.fromBase64(encoded) : Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
   const data = new Uint8Array(await new Response(stream).arrayBuffer());
   if (data.length !== n * 24) throw Error('缺日线');

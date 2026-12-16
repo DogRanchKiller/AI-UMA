@@ -1,0 +1,10 @@
+[Unit]
+Description=A-share opening auction
+
+[Timer]
+Unit=ashare@auction.service
+OnCalendar=Mon..Fri *-*-* 09:26:00 Asia/Shanghai
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

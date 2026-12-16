@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 import json
 
+import numpy as np
 import pandas as pd
 
 from . import board, exchange_calendar, paths, recap, sources
@@ -20,6 +21,8 @@ class Batch:
     source: str
     rows: pd.DataFrame
     issue: str = ''
+    rejected: int = 0
+    quotes_ok: bool = False
 
     @property
     def count(self):
@@ -35,6 +38,8 @@ class Batch:
             return self.issue
         n = len(self.rows)
         text = f'{self.source} {_coverage(self.count,n)}'
+        if self.rejected:
+            text += f'，原档有值 {self.count + self.rejected}，成交额核对剔除 {self.rejected}'
         return text + ('，' + self.issue if self.issue else '')
 
 
@@ -49,15 +54,20 @@ def batch(folder, midday, typical):
     except (OSError, ValueError):
         kind = ''
     rows = frame.loc[frame.name.fillna('').map(board.tradable_name)].set_index('code')
-    rows['net_main'] = sources.flow_values(rows, kind)
+    net = sources.flow_values(rows, kind)
+    amount = pd.to_numeric(rows.amount, errors='coerce')
+    rows['amount'] = amount.where(np.isfinite(amount) & amount.gt(0))
+    rows['net_main'] = net.where(net.abs().le(rows.amount))
+    rejected = int(net.count() - rows.net_main.count())
     issue = ''
-    if kind not in sources.FLOW_NAMES:
-        issue = '仅有腾讯行情' if kind == sources.QQ_SOURCE else '资金来源待核'
-    elif rows.empty:
+    if rows.empty:
         issue = f'{slot}缺可核个股'
     elif len(frame) < .95 * typical:
         issue = f'行情不足 {len(frame)}/{typical}'
-    return Batch(sources.FLOW_NAMES.get(kind, '—'), rows, issue)
+    elif kind not in sources.FLOW_NAMES:
+        issue = '仅有腾讯行情' if kind == sources.QQ_SOURCE else '资金来源待核'
+    return Batch(sources.FLOW_NAMES.get(kind, '—'), rows, issue, rejected,
+                 quotes_ok=not rows.empty and len(frame) >= .95 * typical)
 
 
 @dataclass
@@ -82,7 +92,7 @@ class Result:
         return text + ('，' + self.reason if self.reason else '')
 
 
-def inspect(day, typical):
+def inspect(day, typical, *, publishing=None):
     folder = paths.day_dir(day)
     noon, close = batch(folder, True, typical), batch(folder, False, typical)
     try:
@@ -90,16 +100,25 @@ def inspect(day, typical):
     except (OSError, ValueError):
         s = None
     if close.source:
-        if not isinstance(s, dict) or s.get('day') != day or (folder/'rebuild_snapshot.pending').exists():
+        raw_count = close.count + close.rejected
+        # 换快照重算时，标记要到发布后才撤。只接受正在发布且与落盘逐项一致的新摘要。
+        pending = (folder/'rebuild_snapshot.pending').exists() and s != publishing
+        if not isinstance(s, dict) or s.get('day') != day or pending:
+            close.quotes_ok = False
             close.issue = '摘要日期或重算待核'
-        elif close.source != (s.get('flow_source') or '东财'):
-            close.issue = '摘要来源不符'
-        elif s.get('flow_count', close.count) != close.count or s.get('flow_total', len(close.rows)) != len(close.rows):
-            close.issue = '摘要覆盖不符'
-        elif s.get('partial_snapshot'):
+        elif s.get('partial_snapshot') or '快照只取到' in (s.get('source') or ''):
+            close.quotes_ok = False
             close.issue = '收盘行情不全'
+        elif s.get('flow_total', len(close.rows)) != len(close.rows):
+            close.quotes_ok = False
+            close.issue = '摘要覆盖不符'
+        elif close.source != (s.get('flow_source') or '东财'):
+            close.issue = close.issue or '摘要来源不符'
+        # 旧摘要记的是非空净额数，不能把本次金额核验剔除误判成原档被改写。
+        elif s.get('flow_count', raw_count) != raw_count:
+            close.issue = '摘要覆盖不符'
     total = ''
-    if close.ok and close.source == '东财':
+    if close.ok and close.source == '东财' and not close.rejected:
         value = recap._yi(close.rows.net_main.sum())
         if s.get('net_main') == value:
             total = f'{value:+.2f} 亿'
@@ -114,24 +133,51 @@ def inspect(day, typical):
             reason = f'午间{noon.source}、收盘{close.source}异源'
         else:
             paired = close.rows.net_main.dropna().index.intersection(noon.rows.net_main.dropna().index)
-            invalid = sources.invalid_amounts(close.rows.loc[paired], noon.rows.loc[paired])
+            invalid = sources.invalid_splits(close.rows.loc[paired], noon.rows.loc[paired])
             count = len(paired) - len(invalid)
             if invalid:
                 reason = f'{len(invalid)} 只{next(iter(invalid.values()))}' if len(set(invalid.values())) == 1 else f'{len(invalid)} 只成交额异常'
     return Result(day, noon, close, total, count, reason)
 
 
-def history(day, typical):
+def history(day, typical, *, limit=20, publishing=None):
     rows = []
     when = date.fromisoformat(day)
-    while len(rows) < 20:
+    while len(rows) < limit:
         session = exchange_calendar.is_session(when)
         if session is None:
             break
         if session:
-            rows.append(inspect(str(when), typical))
+            rows.append(inspect(str(when), typical, publishing=publishing if str(when) == day else None))
         when -= timedelta(days=1)
     return rows
+
+
+def industry_day(result, industries):
+    """复盘用当日截面。净入家数只反映方向分布，不能替代行业净额。"""
+    close = result.close
+    frame = close.rows
+    data = dict(day=result.day, source=close.source, issue=close.issue, sectors={}, unmapped=0, fallback=0)
+    if not close.quotes_ok:
+        return data
+    recorded = frame.get('industry', pd.Series(index=frame.index, dtype=str)).replace(['', '-'], pd.NA)
+    sector = recorded.fillna(industries.reindex(frame.index).replace(['', '-'], pd.NA))
+    data['unmapped'] = int(sector.isna().sum())
+    data['fallback'] = int((recorded.isna() & sector.notna()).sum())
+    pct = pd.to_numeric(frame.pct, errors='coerce').replace([np.inf, -np.inf], np.nan)
+    net = frame.net_main if not close.issue else pd.Series(index=frame.index, dtype=float)
+    for name, members in frame.groupby(sector).groups.items():
+        moves = pct.loc[members].dropna()
+        flows = net.loc[members].dropna()
+        complete = close.source == '东财' and close.ok and len(flows) == len(members)
+        data['sectors'][name] = dict(
+            n=len(members), priced=len(moves), up=int(moves.gt(0).sum()) if len(moves) else None,
+            down=int(moves.lt(0).sum()) if len(moves) else None,
+            median=float(moves.median()) if len(moves) else None,
+            covered=len(flows), inflow=int(flows.gt(0).sum()) if len(flows) else None,
+            outflow=int(flows.lt(0).sum()) if len(flows) else None,
+            net_yuan=round(float(flows.sum()), 2) if complete else None)
+    return data
 
 
 def report(day, typical):

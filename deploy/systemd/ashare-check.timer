@@ -1,0 +1,11 @@
+[Unit]
+Description=A-share end-of-day reconciliation
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 16:10:00 Asia/Shanghai
+OnCalendar=Mon..Fri *-*-* 18:30:00 Asia/Shanghai
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -289,8 +289,9 @@ def test_page_index_tracks_only_changed_ciphertext(site, monkeypatch):
             assert _open(part, key) == {'pages': {name: pages[name]}}
         return files
 
-    first = pack({'复盘': '第一版', '历史': '存档'})
-    new = pack({'复盘': '第二版', '历史': '存档'})
+    first = pack({'复盘': '第一版', '历史': '存档', '个股分析': '个股报告'})
+    new = pack({'复盘': '第二版', '历史': '存档', '个股分析': '个股报告'})
+    assert first['page-个股分析.json'] == new['page-个股分析.json']
     assert first['page-历史.json'] == new['page-历史.json']
     assert first['page-复盘.json'] != new['page-复盘.json']
     assert first['pages-index.json'] != new['pages-index.json']
@@ -326,6 +327,84 @@ def test_close_publishes_fresh_research_in_encrypted_pages(site, remotes, monkey
     page = packed['pages']['因子']
     assert '本晚研究标记' in page and 'data-v="因子" aria-current=page' in page
     assert 'data-v="历史">返回历史' in page and 'id="duel"' not in packed['pages']['历史']
+
+
+@needs_git
+def test_failed_push_and_receipt_write_repack_latest(site, remotes, monkeypatch):
+    online.set_password(_ask(PW, PW))
+    page = paths.REPORTS/'规则.html'
+    receipt = site/'online_receipt.json'
+    pending = site/'online_repack.pending'
+    daily._write_text('A',page)
+    assert daily.refresh_live()
+    original = receipt.read_bytes()
+    daily._write_text('B',page)
+    with monkeypatch.context() as m:
+        def disconnected(**kw):
+            raise OSError('断线')
+        m.setattr(online,'_push',disconnected)
+        assert not daily.refresh_live()
+    assert pending.is_file() and receipt.read_bytes() == original
+    daily._write_text('C',page)
+    assert online.retry_pending(print)
+    packed = json.loads(_git_at(remotes[0],'show','main:pages.json'))
+    assert _open(packed,base64.b64decode(_key()['key']))['pages']['规则'] == 'C'
+    assert not pending.exists()
+    previous = receipt.read_bytes()
+    write = daily._write_text
+    def fail_receipt(body,path):
+        if path == receipt:
+            raise OSError('写回执中断')
+        write(body,path)
+    daily._write_text('D',page)
+    with monkeypatch.context() as m:
+        m.setattr(daily,'_write_text',fail_receipt)
+        assert not daily.refresh_live()
+    assert pending.is_file() and receipt.read_bytes() == previous
+    assert online.retry_pending(print) and not pending.exists()
+    assert json.loads(receipt.read_bytes())['commit'] == _git_at(remotes[0],'rev-parse','main')
+
+
+@needs_git
+def test_receipt_tracks_current_batch_and_history_without_status_loop(site,remotes,monkeypatch):
+    from ashare import web_stock
+    day = '2026-12-15'
+    feed = dict(day=day,updated=day+'T21:45',reports={},news={})
+    folder = paths.day_dir(day)
+    daily._write_text(json.dumps({'day':day}),folder/'summary.json')
+    daily._write_text('code,name,list,close,boards\n',folder/'picks.csv')
+    daily._write_text('复盘',paths.REPORTS/f'{day}.html')
+    monkeypatch.setattr(daily,'history_rows',lambda:[])
+    for name in ('最新','规则','体检','模拟','因子研究','发现'):
+        daily._write_text('复盘',paths.REPORTS/f'{name}.html')
+    def generate():
+        data = dict(day=day,updated='21:45',disclosureVersion=web_stock.disclosure_version(feed),stocks={'sh600000':{}})
+        daily._write_text(f'<script id="stock-data">{json.dumps(data)}</script>',paths.REPORTS/'个股分析.html')
+    generate()
+    online.set_password(_ask(PW,PW))
+    run_status.record('online','ok','旧版成功记录')
+    assert not online.check_receipt(day,feed)[0]
+    assert daily.refresh_live()
+    def check():
+        return online.check_receipt(day,feed)
+    assert check()[0], check()
+    run_status.record('backup','error','打包后回写')
+    daily.write_history_page(local_only=True)
+    assert check()[0], check()
+    history = paths.REPORTS/'历史.html'
+    daily._write_text(history.read_text(encoding='utf8').replace('历史复盘','内容变更'),history)
+    assert not check()[0]
+    daily.write_history_page(local_only=True)
+    feed['reports']['sh600000'] = {'period':'2026-09-30'}
+    assert not check()[0]
+    generate()
+    assert not check()[0]
+    assert daily.refresh_live() and check()[0]
+    daily._write_text('另一版',paths.REPORTS/'发现.html')
+    assert not check()[0]
+    daily._write_text('复盘',paths.REPORTS/'发现.html')
+    daily._write_text(json.dumps({'day':day,'items':[{'text':'新点评'}]}),paths.NOTES)
+    assert not check()[0]
 
 
 def test_close_skip_repacks_after_add_failure(site, remotes, monkeypatch):
@@ -443,6 +522,7 @@ def test_publish_rebases_onto_remote_readme(other_publisher):
     assert online.publish({'a': 2}, logs.append), logs
     assert _git_at(remote, 'rev-parse', 'main^') == _git_at(other, 'rev-parse', 'HEAD')
     assert _git_at(remote, 'rev-parse', 'main') == _git_at(paths.SITE, 'rev-parse', 'HEAD')
+    assert json.loads((paths.DATA/'online_receipt.json').read_bytes())['commit'] == _git_at(remote,'rev-parse','main')
     assert _git_at(remote, 'show', 'main:README.md') == 'remote readme'
     box = json.loads(_git_at(remote, 'show', 'main:data.json'))
     assert _open(box, base64.b64decode(_key()['key'])) == {'a': 2}

@@ -104,7 +104,7 @@ def _day_flows(day, market, summary, current, codes, *, end_visible=True, decisi
                 reason = '收盘档待核'
             else:
                 mid = mid.set_index('code')
-                invalid = sources.invalid_amounts(close if decision else close.set_index('code'), mid)
+                invalid = sources.invalid_splits(close if decision else close.set_index('code'), mid)
                 mid = mid.drop(index=list(invalid))
                 am = sources.flow_values(mid, kind).dropna().to_dict()
                 if decision and 'amount' in mid:

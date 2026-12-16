@@ -103,8 +103,8 @@ def _short_term(stage):
         details += f'<details><summary>{title}</summary>{web.md_html(stage_text({"lines": lines}))[1]}</details>'
     return (f'<div class="panel pad"><h3>三日选股对照</h3><p>{m["base"]["days"]:,} 个共同信号日，'
             f'同日全样本 {_pct(m["market"]["mean_pct"])}。环境方案{escape(gate["verdict"])}{status}</p>'
-            f'{table}<p class="note">三日净均计入主动空仓，空仓收益为零。未成交或缺结果的日期已排除。</p>'
-            f'<p>{escape(stage["audit"])}</p>{details}</div>')
+            f'<details><summary>三日净收益与过滤结果</summary>{table}<p class="note">三日净均计入主动空仓，空仓收益为零。未成交或缺结果的日期已排除。</p>'
+            f'<p>{escape(stage["audit"])}</p></details>{details}</div>')
 
 
 def _render(report):
@@ -123,23 +123,25 @@ def _render(report):
         return f'<details><summary>{label}</summary>{body}</details>'
 
     return f'''<h2>模型研究 <small>{escape(report['start'])} 至 {escape(report['day'])}</small></h2>
-    {_short_term(stages.get('9'))}
-    <div class="panel pad"><h3>五日选股对照</h3>{_models(stages['6'])}
-    <p>岭回归前向验证：{gate['days']} 批不重叠，{escape(gate['verdict'])}。研究结果不改变 D1 预案。</p>
-    {detail('6', '逐年表现与训练方法')}
-    <details><summary>版本对照 · {escape(report['version'][:12])}</summary>
-    <p>{change}</p>{web.md_html(stage_text(stages['8']))[1]}</details>
+    <div class="panel pad lab-lead"><h3>前向验证 <small>不改变 D1 预案</small></h3>
+    {('<p>三日环境选择：'+escape(stages['9']['gate']['verdict'].rstrip('。'))+'。</p>') if '9' in stages else ''}
+    <p>五日岭回归：{gate['days']} 批不重叠，{escape(gate['verdict'])}。</p>
+    <p>{escape(stages['7']['summary'])}</p>{detail('7', '盲评与反方核对')}
     <details><summary>样本覆盖 · {report['days']:,} 个信号日</summary>
     <p>共 {report['rows']:,} 个股票日，{verified} 日可核当日名称。早期可能混入 ST，退市股覆盖不完整。</p>
     {notes}</details></div>
+    {_short_term(stages.get('9'))}
+    <div class="panel pad"><h3>五日选股对照</h3><details><summary>模型表现与同日基准</summary>{_models(stages['6'])}</details>
+    {detail('6', '逐年表现与训练方法')}
+    <details><summary>版本对照 · {escape(report['version'][:12])}</summary>
+    <p>{change}</p>{web.md_html(stage_text(stages['8']))[1]}</details></div>
     <div class="panel pad"><h3>亏损复盘 <small>独立两万元历史组合</small></h3>
-    {_losses(stages['5']) or '<p>' + escape(stages['5']['summary']) + '</p>'}
+    <details><summary>亏损笔数、费用与回撤</summary>{_losses(stages['5']) or '<p>' + escape(stages['5']['summary']) + '</p>'}</details>
     {detail('5', '查看选股、入场、仓位与退出明细')}
     <p>{escape(stages['1']['summary'])}</p></div>
     <div class="panel pad">{_strategies(stages['3'])}{detail('3', '触发条件与全部期限')}
     <p>{escape(stages['2']['summary'])}</p>{detail('2', '按市场环境看五日表现')}
-    <p>{escape(stages['4']['summary'])}</p>{detail('4', '资金、行业与公告覆盖')}
-    <p>{escape(stages['7']['summary'])}</p>{detail('7', '盲评与反方核对')}</div>'''
+    <p>{escape(stages['4']['summary'])}</p>{detail('4', '资金、行业与公告覆盖')}</div>'''
 
 
 def panel(day):

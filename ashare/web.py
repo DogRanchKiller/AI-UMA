@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import pandas as pd
 
-from . import assets, frozen, relay, report, rules, user_picks, viz
+from . import assets, frozen, relay, report, rules, user_picks, viz, web_factors
 # 既有调用方从 web 取这些入口；各页在调用时才取公共外壳。
 from .web_doc import DOC_NOTE, NUMERIC_CELL, SIGNED_PCT, _md_cell, doc_page, md_html
 from .web_history import (HISTORY_TOC, SOURCE_KIND, STATUS_TASKS, STATUS_TEXT, _hist_chart,
@@ -37,9 +37,10 @@ ALIGN = {'name': 'name', 'code': 'code', 'industry': 'ind', 'first_seal': 'c', '
 
 
 PAGES = (('复盘', '最新.html'), ('盘中', '盘中.html'), ('发现', '发现.html'), ('历史', '历史.html'),
+         ('个股分析', '个股分析.html'), ('行情问答', '行情问答.html'), ('盘中跟踪', '盘中跟踪.html'), ('消息中心', '消息中心.html'),
          ('明日', '明日.html'), ('决策', '决策.html'), ('模拟', '模拟.html'), ('体检', '体检.html'),
-         ('规则', '规则.html'), ('因子', '因子研究.html'))
-LOCAL_PAGES = {'明日', '决策'}  # 线上版不放，放进线上 iframe 时也藏起来（.embed .local）
+         ('规则', '规则.html'), ('因子', '因子研究.html'), ('自动运行', '自动运行.html'))
+LOCAL_PAGES = {'明日', '决策', '行情问答', '盘中跟踪', '消息中心', '自动运行'}
 COPY_PAGES = ('最新.html', '盘中.html', '历史.html', '体检.html', '规则.html')
 # viewport-fit=cover：iPhone 上页面铺到刘海和底部横条下面，靠 CSS 的 env(safe-area-inset-*) 让开
 VIEWPORT = '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">'
@@ -92,6 +93,15 @@ def _doc(title: str, body: str, script: str = '', css: str = '') -> str:
             f'<title>{_e(title)}</title>\n{EMBED}<style>{CSS}{viz.CSS}{css}</style>\n</head>\n<body>\n{body}'
             f'<script>{NAV_SCRIPT}</script>\n<script>{A11Y_SCRIPT}</script>\n'
             + (f'<script>{script}</script>\n' if script else '') + '</body>\n</html>\n')
+
+
+def refresh_archive(page: str) -> str:
+    """用当日已封存的正文、图表和业务脚本重新出页，不用今天的行情重算历史。"""
+    title = re.search(r'<title>(.*?)</title>', page)
+    start = page.index('<main class="wrap">')
+    end = page.index("<script>\n(() => {\n  const nav = document.querySelector('nav.site')", start)
+    script = page.rsplit('<script>', 1)[1].split('</script>', 1)[0]
+    return _doc(title[1], nav('复盘', toc=RECAP_TOC) + page[start:end], script)
 
 
 def _num_attr(v) -> str:
@@ -252,8 +262,14 @@ def _days(rows: list[dict], today: str) -> str:
             '<a href="#trend">明细</a></div>')
 
 
+def market_section(title, rows):
+    evidence = ''.join(f'<dt>{_e(key)}</dt><dd>{_e(value)}</dd>' for key, value in rows)
+    return (f'<details class="market-read"><summary><strong>{_e(title)}</strong>'
+            f'<span>依据与轮动</span></summary><dl>{evidence}</dl></details>')
+
+
 def _hero(s: dict, ladder: pd.DataFrame, trend: list[dict], lists: dict | None = None) -> str:
-    """情绪和它的两个依据放左边，其余当天的数放右边，底下一条近几日的情绪。"""
+    """收盘先看行业方向和接力情绪，市场读数按需展开。"""
     cls = MOOD_CLASS.get(s['mood'], '')
     basis = []
     if s.get('y_zt'):
@@ -269,7 +285,11 @@ def _hero(s: dict, ladder: pd.DataFrame, trend: list[dict], lists: dict | None =
         idx = f'<p class="idx">{idx}</p>'
     else:
         idx = f'<p class="idx">{_e(report.indices_text(s))}</p>'
-    mood = (f'<div class="mood {cls}"><span class="k">涨停接力</span><strong>{_e(s["mood"])}</strong>{idx}</div>')
+    mood = f'<div class="mood {cls}"><span class="k">涨停接力</span><strong>{_e(s["mood"])}</strong></div>'
+    hottest = ''.join(f'<button type="button" data-ind="{_e(h["industry"])}" aria-pressed="false">'
+                      f'{_e(h["industry"])}<span>{h["zt"]} 家涨停</span></button>' for h in s.get('hot', [])[:2])
+    if not hottest:
+        hottest = '行业数据没取到' if s.get('zt') is None or 'zt' in (s.get('pool_missing') or []) else '暂无涨停集中的行业'
 
     top = ladder.loc[ladder['boards'] == s['top_boards'], 'name'].tolist() if s['top_boards'] >= 2 else []
     net = _signed(s.get('net_main'), lambda v: f'{v:+.0f}亿')
@@ -297,14 +317,15 @@ def _hero(s: dict, ladder: pd.DataFrame, trend: list[dict], lists: dict | None =
         kpis += [('主力净额', net, split), updown]
     cells = ''.join(f'<div class="kpi{" " + k[3] if len(k) > 3 else ""}"><span class="k">{k[0]}</span><b>{k[1]}</b>'
                     f'<small>{_e(k[2])}</small></div>' for k in kpis)
-    brief = ''.join(f'<div><span>{kpis[i][0]}</span><b>{kpis[i][1]}</b></div>' for i in (0, 1, 3, -1))
     breadth = ''
     if s.get('up') is not None and s.get('down') is not None and s['up'] + s['down'] > 0:
         breadth = (f'<div class="breadth-strip" aria-hidden="true"><i class="up" style="flex:{s["up"]}"></i>'
                    f'<i class="down" style="flex:{s["down"]}"></i></div>')
-    return (f'<section id="mood" class="hero" aria-label="今天情绪">{mood}<div class="close-stats">{brief}</div>{breadth}'
-            '<div class="close-tools"><details class="market-more"><summary>情绪依据与近况</summary>'
-            f'<dl>{"".join(basis)}</dl><a href="#notes">怎么判断</a><div class="kpis">{cells}</div>'
+    return (f'<section id="mood" class="hero" aria-label="收盘方向"><div class="focus-title">短线观察{mood}</div>{relay.MARKET_SLOT}'
+            f'<div class="focus-industries">{hottest}</div>{web_factors.direction(s["day"])}'
+            '<div class="close-tools"><details class="market-more"><summary>市场概况</summary>'
+            f'<div class="mood">{idx}</div><div class="kpis">{cells}</div>{breadth}'
+            f'<dl>{"".join(basis)}</dl><a href="#notes">怎么判断</a>'
             f'{_days(trend, s["day"])}{_jump(lists)}</details>'
             '<div class="recap-research local" hidden><a data-shortcut="明日" hidden>明日候选</a>'
             '<a data-shortcut="决策" hidden>仓位试算</a><a data-shortcut="发现" hidden>市场宽度</a></div></div></section>')
@@ -467,7 +488,8 @@ def _lists(lists: dict, advice: bool = False, blind=None) -> str:
         match = ('<div class="duel-line"><b>人机选股</b>'
                  f'<span id="duel-state" aria-live="polite">{state}</span>'
                  '<a class="local" href="历史.html#duel">历史对账</a></div>')
-    tools = (f'<div class="lt" id="lt"><div class="tabs" role="tablist" aria-label="名单">{tabs}</div>'
+    tools = ('<div class="lt" id="lt"><button type="button" class="industry-clear" hidden></button>'
+             f'<div class="tabs" role="tablist" aria-label="名单">{tabs}</div>'
              '<label class="all-columns"><input type="checkbox">完整列</label>'
              f'<details class="list-options"><summary>筛选与<span class="phone-sort">排序</span><span class="desk-copy">复制</span></summary><div class="filters"><label><span class="sr">行业</span><select data-f="ind">{ind_opts}</select></label>'
              f'<label><span class="sr">资金</span><select data-f="flow">{flow_opts}</select></label>'
@@ -965,7 +987,7 @@ CARD = """<dialog id="card" class="card" aria-labelledby="card-name"><div class=
 <ul id="card-desc" class="chips"></ul><dl id="card-facts" class="facts"></dl>
 <p class="note" id="card-seal" hidden>末封是最后一次封住的时间；首封到末封之间可能开过板，不是一直封着。</p>
 <p class="note">只描述走势和当天的数，不是买入理由；按走势分组的历史表现见「规则」页。</p>
-<p class="note local"><a id="card-decision">多周期走势、公司与仓位试算</a></p>
+<p class="note"><a id="card-stock" data-v="个股分析" hidden>个股分析</a> <a class="local" id="card-decision">多周期走势、公司与仓位试算</a></p>
 <div class="card-nav"><button type="button" class="more" data-step="-1">上一只</button><span id="card-pos"></span>
 <button type="button" class="more" data-step="1">下一只</button></div></div></dialog>
 """
@@ -994,6 +1016,12 @@ MAC_CSS = assets.text('site-mac.css')
 
 # 栏目图标（手机标签栏、宽屏侧栏）：24×24 的 SVG 只当遮罩，颜色跟着文字或强调色。PAGES 加栏目时这里也要加
 NAV_ICONS = {
+    '行情问答': "<path fill='none' stroke='black' stroke-width='2' stroke-linejoin='round' d='M3 4h18v13H10l-5 4v-4H3zM7 9h10m-10 4h6'/>",
+    '盘中跟踪': "<path fill='none' stroke='black' stroke-width='2' stroke-linejoin='round' d='M2 12h5l3-8 4 16 3-8h5'/>",
+    '消息中心': "<path fill='none' stroke='black' stroke-width='2' stroke-linejoin='round' d='M5 11a7 7 0 0 1 14 0v3l2 3H3l2-3zM10 20q2 2 4 0'/>",
+    '自动运行': "<g fill='none' stroke='black' stroke-width='2'><circle cx='12' cy='12' r='9'/><path d='M7 12l4 4 6-8'/></g>",
+    '个股分析': "<path fill='none' stroke='black' stroke-width='2' stroke-linecap='round' "
+              "d='M5 8v12M12 3v14M19 6v14M3 11h4v5H3zM10 6h4v7h-4zM17 10h4v6h-4z'/>",
     '复盘': "<path fill-rule='evenodd' d='M7.5 2.5h9A2.5 2.5 0 0 1 19 5v14a2.5 2.5 0 0 1-2.5 2.5h-9A2.5 2.5 0 0 1 5 19V5a2.5 2.5 0 0 1 2.5-2.5z"
             "M8.5 7.2h7v1.7h-7zm0 4h7v1.7h-7zm0 4h4.5v1.7H8.5z'/>",
     '明日': "<g fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round'>"

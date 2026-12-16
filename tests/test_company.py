@@ -25,6 +25,31 @@ def test_publication_and_raw_price_cutoff(tmp_path, monkeypatch):
     assert {r['stage'] for r in result['companies']['sh600519']['records'] if r['type'] == '分红'} == {'预案'}
 
 
+def test_history_and_dividend_cutoffs(tmp_path, monkeypatch):
+    monkeypatch.setattr(company.paths, 'DATA', tmp_path)
+    monkeypatch.setattr(company.paths, 'BARS', tmp_path / 'absent.gz')
+    root = tmp_path / 'research/factor-study'
+    (root / 'quality').mkdir(parents=True)
+    (root / 'dividends').mkdir()
+    with gzip.open(root / 'quality/visible.csv.gz', 'wt') as f:
+        f.write('code,period,published,net_profit,roe,eps_ttm,gross_margin,net_margin,revenue,cfo_to_profit,debt_ratio\n'
+                'sh600101,2025-12-31,2026-04-30,100,0.1,2,,,,,\n'
+                'sh600101,2026-03-31,2026-04-30,50,0.05,3,,,,,\n'
+                'sh600101,2026-03-31,2026-05-01,99,0.08,4,,,,,\n'
+                'sh600102,2025-12-31,2026-04-30,200,0.1,2,,,,,\n')
+    with gzip.open(root / 'dividends/events.csv.gz', 'wt') as f:
+        f.write('code,ex_date,cash\nsh600101,2026-04-29,0.2\nsh600101,2026-04-30,0.4\n')
+    coverage = root / 'dividends/coverage.json'
+    coverage.write_text('{"end":"2026-04-29"}')
+    result = company.build('2026-04-30', {'sh600101'})
+    assert list(result['quality']['rows']) == ['sh600101']
+    assert [r[2] for r in result['quality']['rows']['sh600101']] == [100, 50]
+    assert result['cash']['rows']['sh600101'] == [['2026-04-29', 0.2]]
+    coverage.write_text('bad')
+    partial = company.build('2026-04-29', {'sh600101'})
+    assert partial['cash'] is None and not partial['quality']['rows']
+
+
 @pytest.mark.skipif(not shutil.which('node'), reason='离线页面需 Node')
 def test_desk_company(tmp_path, monkeypatch):
     monkeypatch.setattr(company.paths, 'BARS', tmp_path / 'absent.gz')
@@ -66,6 +91,38 @@ assert.match(html(),/-335.92 亿元/);
 assert.match(html(),/28.02423/);
 assert.match(html(),/11.70/);
 assert.doesNotMatch(html(),/NaN|undefined|Infinity/);
+desk.bookDates=['2026-05-04','2026-05-05','2026-05-06','2026-05-07'];
+desk.stocks.sh600009.rawCents=[1000,1200,800,1200];
+company.quality={rows:{sh600009:[['2024-12-31','2025-04-01',100,.1,1],['2025-12-31','2026-05-05',150,.2,2],['2025-12-31','2026-05-07',200,.3,4]]}};
+company.cash={end:'2026-05-07',rows:{sh600009:[['2025-05-07',1],['2026-05-07',.4]]}};
+desk.feed={news:{sh600009:{source:'巨潮',rows:[{day:'2026-05-07',title:'减持计划预披露',url:'https://www.sse.com.cn/a'},
+  {day:'2026-05-06',title:'无限售条件股东情况',url:'https://www.sse.com.cn/b'}]}}};
+desk.allocation={funds:[{name:'甲',rows:[['2026-05-06',10],['2026-05-07',11],['2026-05-08',50]]},
+  {name:'乙',rows:[['2026-05-06',20],['2026-05-07',16],['2026-05-08',50]]}]};
+stock('sh600009');
+at('2026-05-07','09:15');
+assert.match(html(),/滚动 PE 分位<\/span><b>未核/);
+assert.doesNotMatch(html(),/减持计划预披露|无限售条件|0\.4000|各半持有/);
+at('2026-05-07','15:00');
+assert.match(html(),/净利润同比<\/span><b>50\.00%/);
+assert.match(html(),/滚动 PE 分位<\/span><b>33\.33%/);
+assert.match(html(),/元\/股）<\/span><b>0\.4000/);
+assert.match(html(),/各半持有<\/th><td>-5\.00%/);
+assert.doesNotMatch(html(),/减持计划预披露|无限售条件|2026-05-08/);
+at('2026-05-07');
+assert.match(html(),/净利润同比<\/span><b>100\.00%/);
+assert.match(html(),/滚动 PE 分位<\/span><b>0\.00%/);
+assert.match(html(),/计划披露.*减持计划预披露/);
+assert.doesNotMatch(html(),/无限售条件/);
+stock('sh600519');
+at('2026-06-12');
+assert.match(html(),/历史全年股息率<\/span><b>未核/);
+assert.doesNotMatch(html(),/2026-06-26/);
+at('2026-06-22');
+assert.match(html(),/2026-06-26.*除息安排/);
+delete company.quality; delete company.cash; delete desk.feed; delete desk.allocation;
+stock('sh600519');
+at('2026-12-11','15:00');
 const result = q('#co-output').innerHTML;
 assert.match(result,/18.49%/);
 assert.match(result,/2.11%/);

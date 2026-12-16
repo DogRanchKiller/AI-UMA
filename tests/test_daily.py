@@ -167,7 +167,12 @@ def test_close_end_to_end_then_skip_on_holiday(env, monkeypatch):
     assert '主板复盘' in text and '甲' in text
     assert (env / '复盘' / f'{TODAY}.md').exists()
     page = (env / '复盘' / '最新.html').read_text(encoding='utf-8')
-    assert '主板复盘' in page and '甲' in page and page == (env / '复盘' / f'{TODAY}.html').read_text(encoding='utf-8')
+    archive = (env / '复盘' / f'{TODAY}.html').read_text(encoding='utf-8')
+    extra_md, extra_html = daily._read_extra(TODAY)
+    diagnosis, separator, relay_html = extra_html.partition(daily.relay.MARKET_SLOT)
+    assert '主板复盘' in page and '甲' in page and '依据与轮动' in diagnosis
+    assert separator and not relay_html and page == archive.replace(separator, diagnosis, 1)
+    assert extra_md.startswith('## 市场诊断') and extra_md in text
     assert (env / '手机' / '最新.md').read_text(encoding='utf-8') == text
     for name in ('最新.html', '盘中.html', '历史.html', f'{TODAY}.html'):
         copied = (env / '手机' / name).read_text(encoding='utf-8')
@@ -406,14 +411,20 @@ def test_relay_goes_into_latest_only_and_survives_auction(env, monkeypatch):
     latest, dated = ((paths.REPORTS / f'{n}.md').read_text(encoding='utf-8') for n in ('最新', TODAY))
     assert '## 接力' in latest and '| 首板 | 2 | 2 | 1 | 1/2（50%） | 1/2（50%） |' in latest
     assert '接力' not in dated and latest.index('## 昨天涨停的今天去哪了') < latest.index('## 接力')
+    assert '## 市场诊断' not in dated and latest.index('## 市场诊断') < latest.index('## 近几个交易日')
     page, archive = ((paths.REPORTS / f'{n}.html').read_text(encoding='utf-8') for n in ('最新', TODAY))
     assert 'id="relay"' in page and 'id="relay"' not in archive and archive.count(daily.relay.SLOT) == 1
+    assert page.count('依据与轮动') == 1 and '依据与轮动' not in archive
+    assert '行业涨跌与五日资金' in latest and '行业涨跌与五日资金' not in dated
+    assert 'class="sector-flow"' in page and 'sector-flow' not in archive
     nxt = date.fromordinal(TODAY.toordinal() + 3 if TODAY.weekday() == 4 else TODAY.toordinal() + 1)
     _use(monkeypatch, _snap(day=nxt, pct=(4.0, 0.0, 0.0)))
     daily.auction(clock=lambda: _at(nxt, 9, 26))
     latest = (paths.REPORTS / '最新.md').read_text(encoding='utf-8')
     page = (paths.REPORTS / '最新.html').read_text(encoding='utf-8')
     assert latest.index('今早竞价') < latest.index('## 接力') and 'id="relay"' in page and 'id="auction"' in page
+    assert latest.count('## 市场诊断') == page.count('依据与轮动') == 1
+    assert latest.count('行业涨跌与五日资金') == page.count('class="sector-flow"') == 1
     assert published[-1]['复盘'] == page       # 打包核对认得「日期版 + 接力段 + 竞价段」
     # 只丢了 extra.md：已发布的网页没变，单独补推照样认得同一批（Onyx 12-10）
     (paths.day_dir(TODAY) / 'extra.md').unlink()

@@ -3,7 +3,42 @@ function research(data) {
   const {dates, market, price, volume, changes} = data;
   const keys = data.horizons || [];
   const periods = [20, 60, 120, 250];
+  const setups = {
+    leader: ['行业连板龙头', '当日涨停池中至少 2 板，同一行业简称内板数最高，含并列。', '连板开板后可能快速回落，封板时不一定成交。'],
+    steady: ['稳步上涨', '近 5 日至少 4 日上涨，5 日、20 日涨幅均为正，收在上行的 20 日线上方。', '跌回 20 日线后，上行条件失效。'],
+    flatIn: ['横盘净流入', '近 5 日涨跌不超过 ±1%，区间收盘高低差不超过 3%，当日主力净流入。', '单日净入不能确认持续流入，横盘也可能向下突破。'],
+    returnIn: ['强势回调后回流', '20 日涨幅为正且收在上行的 20 日线上方；昨收较之前 4 日最高收盘回落至少 4%，今日上涨，东财净额由负转正。', '一次回流未必能扭转回调，需留意再次转出。'],
+    platform: ['放量突破平台', '收盘越过此前 20 日盘中最高价，成交量至少为此前 5 日均量的 1.5 倍。', '收盘跌回原平台上沿以下，突破失效。']
+  };
+  const opportunity = key => key === 'setups' || Object.hasOwn(setups, key);
+  function priorNet(day, code) {
+    const m = market[day], prev = market[m.previous];
+    if (m.flow !== '东财' || prev?.flow !== '东财' || m.previous !== dates[dates.indexOf(day) - 1]) return null;
+    return prev.rows?.[code]?.[5] ?? null;
+  }
+  function classify(day, row, sealed) {
+    const m = market[day], {code, close, net, pct, r5, r20, ma20, slope20, up5, range5, dip, cross, vx} = row;
+    const ladder = m.ladder?.[code], yesterday = priorNet(day, code);
+    const valid = (n, ...values) => m.sessions >= n && values.every(Number.isFinite);
+    const mid = valid(24, r20, ma20, slope20) ? r20 > 0 && close > ma20 && slope20 > 0 : null;
+    // 两段涨幅都要超过横盘带上沿；趋势只影响顺序，不替代各类判断。
+    const rising = mid == null || !Number.isFinite(r5) ? null : mid && r5 > 1 && r20 > 1;
+    const checks = {
+      leader: sealed === false ? false : !ladder ? null : ladder[1] >= 2 && ladder[1] === ladder[2],
+      steady: mid == null || !valid(5, up5, r5) ? null : mid && r5 > 0 && up5 >= 4,
+      flatIn: valid(5, r5, range5, net) && m.flow ? Math.abs(r5) <= 1 && range5 <= 3 && net > 0 : null,
+      returnIn: mid == null || !valid(5, dip, yesterday, net, pct) ? null : mid && dip <= -4 && pct > 0 && yesterday < 0 && net > 0,
+      platform: valid(20, cross, vx) ? Boolean(cross) && vx >= 1.5 : null
+    };
+    const keys = Object.keys(checks);
+    if (!row.seasoned) for (const key of keys) checks[key] = null;
+    const hits = keys.filter(k => checks[k]);
+    const any = hits.length ? true : keys.some(k => checks[k] == null) ? null : false;
+    return {checks, hits, any, rising, ladder, yesterday};
+  }
   const conditions = {
+    aligned: '当日和最近已完成的周、月涨幅均为正。',
+    diverged: '当日和最近已完成的周、月中，同时有上涨和下跌。',
     new20: '收盘严格高于此前 20 个交易日的最高收盘。',
     new60: '收盘严格高于此前 60 个交易日的最高收盘。',
     new120: '收盘严格高于此前 120 个交易日的最高收盘。',
@@ -46,8 +81,13 @@ function research(data) {
       const labels = window.map(d => listed(code, d));
       const streak = rises.length === 5 && rises.every(v => v != null) ? rises.every(Boolean) : null;
       const seen = labels.some(Boolean) ? true : labels.length === 5 && !labels.includes(null) ? false : null;
-      return {...quote(day, code), streak, seen, list: labels.at(-1), vol: volume[code]?.[i],
-        sealed: sealed && sealed.has(code), five: change(code, i - 5, i)};
+      const row = quote(day, code);
+      const moves = [row.pct, row.week, row.month], valid = moves.every(Number.isFinite);
+      const inPool = sealed && sealed.has(code);
+      return Object.assign(row, classify(day, row, inPool), {aligned: valid ? moves.every(v => v > 0) : null,
+        diverged: valid ? Math.min(...moves) < 0 && Math.max(...moves) > 0 : null,
+        streak, seen, list: labels.at(-1), vol: volume[code]?.[i],
+        sealed: inPool, five: change(code, i - 5, i)});
     });
   }
   function trend(day, code) {
@@ -89,8 +129,7 @@ function research(data) {
       else pace = (recent > 0 ? '涨幅' : '跌幅') + (Math.abs(recent - prior) < 0.005 ? '相近' :
         Math.abs(recent) > Math.abs(prior) ? '扩大' : '收窄');
     }
-    const previous = market[dates[i - 1]], source = market[day].flow;
-    const yesterday = source && previous?.flow === source ? previous.rows?.[code]?.[5] : null;
+    const yesterday = priorNet(day, code);
     const divergence = net != null && row.pct * net < 0;
     const continuous = yesterday != null && net != null && yesterday * net > 0;
     const levels = [low20, high20].filter(Number.isFinite);
@@ -108,16 +147,30 @@ function research(data) {
       const z = sealed?.has(code);
       if ((!exclude || !z) && pct != null) all.push(pct);
       if (!ind) continue;
-      if (!groups.has(ind)) groups.set(ind, {ind, values: [], zt: sealed ? 0 : null});
+      if (!groups.has(ind)) groups.set(ind, {ind, values: [], zt: sealed ? 0 : null,
+        eligible:0, covered:0, inflow:0, pairs:0, amIn:0, pmIn:0});
       const g = groups.get(ind);
       if (z) g.zt++;
-      if ((!exclude || !z) && pct != null) g.values.push(pct);
+      if (exclude && z) continue;
+      if (pct != null) g.values.push(pct);
+      // 资金始终是当日截面，长周期涨幅资料缺失不能改变分母。
+      g.eligible++;
+      if (!m.flow || !Number.isFinite(a[5])) continue;
+      g.covered++;
+      if (a[5] > 0) g.inflow++;
+      const am = m.morning?.[code];
+      if (Number.isFinite(am)) {
+        g.pairs++;
+        if (am > 0) g.amIn++;
+        if (a[5] > am) g.pmIn++;
+      }
     }
     const base = median(all);
     for (const g of groups.values()) {
       g.n = g.values.length;
       g.up = g.values.filter(v => v > 0).length;
       g.rate = g.n ? 100 * g.up / g.n : null;
+      g.inRate = g.covered ? 100 * g.inflow / g.covered : null;
       g.mid = median(g.values);
       g.diff = g.n ? g.mid - base : null;
     }
@@ -127,6 +180,7 @@ function research(data) {
     const yes = [], no = [], missing = [];
     for (const r of rows) {
       const tests = [];
+      if (opportunity(f.preset)) tests.push(f.preset === 'setups' ? r.any : r.checks[f.preset]);
       if (Object.hasOwn(conditions, f.preset)) tests.push(r[f.preset] ?? null);
       if (f.ind) tests.push(r.ind ? r.ind === f.ind : null);
       if (f.preset === 'streak') tests.push(r.streak);
@@ -186,5 +240,5 @@ function research(data) {
       volume: volume[code]?.[start + k]}));
   }
   return {days, dates, market, changes, median, listed, snapshot, trend, breadth, screen, follow, reverse, peers, chart,
-    conditions, periods, candles:data.candles, candleDays:data.candleDays, seam:data.seam};
+    setups, opportunity, conditions, periods, candles:data.candles, candleDays:data.candleDays, seam:data.seam};
 }

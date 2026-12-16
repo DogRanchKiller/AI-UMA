@@ -58,10 +58,20 @@ def test_missing_book_is_not_an_unfilled_order(tmp_path):
     assert m['d1']['failures'] == {} and not m['study']
 
 
+def test_wrong_time_or_quantity_excludes_attribution_not_book(tmp_path):
+    book(tmp_path, 1, [dict(code=A, action='建仓', method='短线接力', trigger='条件成立', qty=200, price=1000, fee=502),
+                       dict(code=C, action='建仓', method='波段趋势', trigger='条件成立', qty=100, reason='开盘涨停', fee=0)])
+    for stamp in ('2026-12-11T09:00:00+08:00', '2026-12-13T16:01:00+00:00', None):
+        plan(tmp_path, sealed=stamp)
+        m = run(tmp_path, 1)
+        assert m['d1']['invalid'] and not m['d1']['settled'] and not m['study']
+        assert m['d1']['account']['fees_yuan'] == 5.02
+
+
 def test_actual_exits_ledger_pairs_and_hypothetical_results_are_separate(tmp_path):
     plan(tmp_path)
-    book(tmp_path, 1, [dict(code=A, action='建仓', price=1000, fee=501),
-                       dict(code=C, action='建仓', reason='开盘涨停', fee=0)])
+    book(tmp_path, 1, [dict(code=A, action='建仓', method='短线接力', trigger='条件成立', qty=100, price=1000, fee=501),
+                       dict(code=C, action='建仓', method='波段趋势', trigger='条件成立', qty=100, reason='开盘涨停', fee=0)])
     book(tmp_path, 2, [dict(code=A, action='清仓', price=980, fee=550, method='短线接力',
                             trigger='触发止损', realized=-3051)], [
         dict(start=DAYS[1], days=1, group='D1 成交', n=1, total=1, net=-3.04),

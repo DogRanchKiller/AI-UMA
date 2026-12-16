@@ -10,7 +10,7 @@ pytestmark = pytest.mark.skipif(not shutil.which('node'), reason='需要 Node �
 
 HARNESS = r'''
 const assert = require('node:assert/strict');
-const source = require('fs').readFileSync('ashare/assets/sizing.js','utf8');
+const source = ['trade-cost','sizing'].map(n=>require('fs').readFileSync(`ashare/assets/${n}.js`,'utf8')).join('\n;\n');
 const a='sh600356', b='sh600126', day='2026-12-11';
 const prices={sh600356:12.22,sh600126:5.92,sz000812:4.07,sh600797:8.13,
   sh603191:12.30,sh603166:13.34,sz002032:56.07,sh600729:19.92};
@@ -39,6 +39,46 @@ def run(script):
     result = subprocess.run(['node', '-'], input=HARNESS + script, capture_output=True,
                             cwd=Path(__file__).resolve().parents[1], encoding='utf-8')
     assert result.returncode == 0, result.stderr
+
+
+def test_entry_budget_and_close_checks():
+    run(r'''
+const entrySource = ['trade-cost','stock-entry'].map(n=>require('fs').readFileSync(`ashare/assets/${n}.js`,'utf8')).join('\n;\n');
+const {entryBudget,entryChecks} = new Function(entrySource+'\nreturn {entryBudget,entryChecks}')();
+const cfg={cash:5000,cap:3000,budget:215.94,entry:10,drop:10,batch:1};
+const calc=options=>entryBudget({...cfg,...options});
+const x=calc({});
+assert.equal(x.max,200);
+assert.equal(x.chosen.full,2);
+assert.equal(x.chosen.cost,201002);
+assert.equal(x.chosen.pressure,21594);
+assert.deepEqual(x.next.reasons,['超过单股上限','超过单笔亏损预算']);
+assert.equal(calc({budget:215.93}).max,100);
+assert.equal(calc({cap:2010.01}).max,100);
+assert.equal(calc({cash:1005}).max,0);
+assert.equal(calc({cash:1005.01}).max,100);
+assert.equal(calc({budget:0}).max,0);
+assert.equal(calc({batch:2}).chosen.pressure,21094);
+assert.equal(calc({batch:2,shares:300}).chosen.rest,1);
+assert.equal(calc({batch:2,shares:300}).chosen.reasons.length,2);
+assert.equal(calc({entry:5.52,drop:10,shares:100}).chosen.pressure,6526);
+assert.throws(()=>calc({shares:150}));
+assert.throws(()=>calc({drop:100}));
+assert.throws(()=>calc({cap:undefined}));
+const q={close:10,ma20:9,r20:8,r5:2,high20:12,cross:0,vx:.9,nets:[5000],atr:.5,
+  change:[9.9,9.8,9,null,9.8,9.7,null,null,null,null,'多头',1]};
+const rows=overrides=>entryChecks({...q,...overrides},'新浪');
+assert.equal(rows({})[0].status,'收盘条件符合');
+assert.equal(rows({vx:1})[2].status,'收盘条件符合');
+const br={high20:9.9,cross:1,vx:1.5};
+assert.equal(rows(br)[1].status,'收盘条件符合');
+assert.deepEqual(rows({...br,vx:1.499})[1].failed,['放量']);
+assert.equal(rows({...br,ft:-50})[1].status,'资金分歧');
+assert.equal(rows({...br,atr:null})[1].status,'空间待核');
+assert.equal(rows({high20:10.08})[0].status,'空间不抵费用');
+assert.ok(rows({nets:[null]}).every(r=>r.status==='证据不全'));
+assert.ok(rows({nets:[0]}).every(r=>r.failed.includes('净流入')));
+''')
 
 
 def test_batch_and_actual_book_are_independent():
@@ -127,7 +167,11 @@ account('fall',7); account('gap',10); input('risk',500); input('driver','能源'
 account('sector',150); assert.match(result(),/上限 100 股/);
 account('theme',100); assert.match(result(),/上限 0 股/); assert.match(result(),/驱动超限/);
 account('theme',150); assert.match(total(),/驱动 · 能源 2/); assert.match(total(),/10 1.00 2/);
+assert.match(total(),/全仓跳空 −5% 90.70 0.91% 9,909.30/);
+assert.match(total(),/驱动 · 能源 累计跌 15% 272.10/);
+assert.match(total(),/组合波动与压力情景 · 10\/10 个可比日/);
 stocks[b].series[3]=null; input('risk',501); assert.match(total(),/8 — 1/);
+assert.match(total(),/组合波动与压力情景 · 8\/10 个可比日 组合日波动 —/);
 account('stop',9); assert.match(result(),/回撤暂停/);
 account('resume',5); account('paused',true); account('peak',10700); assert.match(result(),/上限 0 股/);
 account('peak',10200); assert.match(result(),/上限 100 股/);

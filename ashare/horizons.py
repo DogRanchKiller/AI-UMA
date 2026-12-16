@@ -109,6 +109,43 @@ def _candles(grid, codes):
     return result
 
 
+def _closed_periods(days, i, price, market):
+    """用交易日历定位两次收盘，缺交易日时不以相邻报价顶替。"""
+    today = date.fromisoformat(days[i])
+    following = exchange_calendar.next_session(today)
+    ends = {'week': today.weekday() == 4, 'month': (today + timedelta(days=1)).month != today.month}
+    if following:
+        ends = dict(week=today.isocalendar()[:2] != following.isocalendar()[:2], month=today.month != following.month)
+    market['periodEnd'] = ends
+    market['closed'] = {}
+    result = {}
+    for period, done in ends.items():
+        result[period] = np.full(price.shape[1], np.nan)
+        end = i
+        if not done:
+            start = today - timedelta(days=today.weekday()) if period == 'week' else today.replace(day=1)
+            while end >= 0 and days[end] >= str(start):
+                end -= 1
+        if end < 0:
+            continue
+        last = date.fromisoformat(days[end])
+        start = last - timedelta(days=last.weekday()) if period == 'week' else last.replace(day=1)
+        base = end - 1
+        while base >= 0 and days[base] >= str(start):
+            base -= 1
+        if base < 0:
+            continue
+        # 同时核对整市缺档和个股停牌，未完成部分的个股缺口不影响上期。
+        window = days[base:i+1]
+        if any(str(exchange_calendar.next_session(date.fromisoformat(a))) != b for a, b in zip(window, window[1:])):
+            continue
+        market['closed'][period] = days[end]
+        block = price[base:end+1]
+        ret = (block[-1] / block[0] - 1) * 100
+        result[period] = np.where(np.isfinite(block).all(axis=0), np.where(abs(ret) <= EPS * 100, 0, ret), np.nan)
+    return result
+
+
 def _measure(grid, i, codes, m, prior, days, seam, verified):
     o, high, low, close, volume, adj, _ = grid[:, :i + 1]
     price = close * adj
@@ -122,6 +159,24 @@ def _measure(grid, i, codes, m, prior, days, seam, verified):
     pct = np.array([rows[c][2] if c in rows else np.nan for c in codes], float)
     peer, count = _relative(pct, ind)
     metrics = dict(peer1=peer, n1=count, market1=pct - np.nanmedian(pct))
+    metrics.update(_closed_periods(days, i, price, m))
+    metrics['r5'] = np.where(np.isfinite(price[-6:]).all(axis=0), (last / price[-6] - 1) * 100, np.nan) if i >= 5 else blank
+    # 筛选只看截至当日的有效日线；回调必须在昨天已经发生。
+    metrics['seasoned'] = np.isfinite(price).sum(axis=0) >= patterns.MIN_BARS
+    if i >= 5:
+        five = price[-6:]
+        metrics['up5'] = np.where(np.isfinite(metrics['r5']),
+                                  (five[1:] > five[:-1] * (1 + EPS)).sum(axis=0), np.nan)
+        metrics['range5'] = (five.max(axis=0) / five.min(axis=0) - 1) * 100
+        metrics['dip'] = (five[-2] / five[:-2].max(axis=0) - 1) * 100
+    else:
+        metrics.update(up5=blank, range5=blank, dip=blank)
+    # 不把全市场缺档、未知日历或休市日拼成连续窗口。
+    m['sessions'] = 0
+    for j in range(i, max(i - 24, 0), -1):
+        if str(exchange_calendar.next_session(date.fromisoformat(days[j - 1]))) != days[j]:
+            break
+        m['sessions'] += 1
     breadth = dict(up=int((pct > 0).sum()), mid=float(np.nanmedian(pct)), windows=[])
     outside = np.array([c not in m['lists'] for c in codes])
     for n in PERIODS:
@@ -240,12 +295,6 @@ def build(b, calendar, market, codes):
         metrics, breadth, prior = _measure(grid, i, codes, m, prior if prior_i == i - 1 else {}, days, seam, verified)
         prior_i = i
         m['width'] = breadth
-        # 节前最后一根 K 线可能在周中或自然月末之前收完，不能读研究日之后的行情来判断。
-        current = date.fromisoformat(day)
-        following = exchange_calendar.next_session(current)
-        if following:
-            m['periodEnd'] = dict(week=current.isocalendar()[:2] != following.isocalendar()[:2],
-                                  month=current.month != following.month)
         df = pd.DataFrame(metrics, index=codes).loc[list(m['rows'])]
         if day == last:
             keys = ['n', 'above20', 'above60', 'fall20', 'high60', 'low60', 'out60']

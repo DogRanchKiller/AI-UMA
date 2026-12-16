@@ -1,0 +1,171 @@
+from datetime import datetime
+import json
+import os
+import sys
+import traceback
+from unittest.mock import Mock
+
+import pytest
+
+from ashare import ai_relay as relay, evening, paper, paths
+from ashare.lab import review
+
+
+@pytest.fixture
+def endpoint(tmp_path, monkeypatch):
+    monkeypatch.setattr(relay, 'PROFILE', tmp_path/'relay.json')
+    relay.PROFILE.write_text(json.dumps(dict(relay='relay.example',requested_group='Test Group',
+                                             model='test-model',reasoning_effort='high')), encoding='utf8')
+    client = Mock()
+    monkeypatch.setattr(relay.http.client, 'HTTPSConnection', client)
+    client.return_value.getresponse.return_value.status = 200
+    return client
+
+
+def test_setup_saves_before_network_and_can_replace(endpoint, monkeypatch, capsys):
+    monkeypatch.setattr(sys, 'argv', ['ai_relay', 'setup'])
+    monkeypatch.setattr(sys, 'stdin', Mock(isatty=lambda:True))
+    monkeypatch.setattr(relay.getpass, 'getpass', Mock(side_effect=['fixture-one','fixture-two',' ']))
+    endpoint.return_value.getresponse.side_effect = TimeoutError('fixture-one')
+    with pytest.raises(ValueError, match='超时') as error:
+        relay.main()
+    config = relay.settings()
+    assert relay._key(config) == 'fixture-one'
+    assert 'fixture-one' not in ''.join(traceback.format_exception(error.value))
+    if os.name == 'nt':
+        assert b'fixture-one' not in relay._key_file(config).read_bytes()
+    else:
+        assert relay._key_file(config).stat().st_mode & 0o777 == 0o600
+    endpoint.return_value.getresponse.side_effect = None
+    reply = endpoint.return_value.getresponse.return_value
+    reply.read.return_value = json.dumps(dict(model='test-model', choices=[
+        dict(finish_reason='stop',message=dict(content='{"more":"上涨"}'))])).encode()
+    relay.main()
+    with pytest.raises(ValueError, match='为空'):
+        relay.main()
+    assert relay._key(config) == 'fixture-two' and endpoint.call_count == 2
+    with pytest.raises(ValueError,match='setup'):
+        relay._key(dict(config, relay='other.example'))
+    output = capsys.readouterr()
+    assert 'fixture-' not in output.out+output.err and '推理通过' in output.out
+
+
+def test_review_uses_requested_relay_and_records_only_public_settings(endpoint, tmp_path, monkeypatch):
+    day = '2026-12-15'
+    monkeypatch.setattr(paths,'HOME',tmp_path)
+    monkeypatch.setattr(paths,'PUSH_ENABLED',False)
+    monkeypatch.setattr(paths,'DATA',tmp_path/'data')
+    (tmp_path/'private_jobs_enabled').touch()
+    monkeypatch.setattr(paper,'_now',lambda:datetime.fromisoformat(day+'T21:37:40+08:00'))
+    packet = review._packets({'b'*16:dict(date=day,horizon=3,facts={'vx':1.5})})['analyst']
+    paper._write(paths.DATA/'research/model-lab/blind'/day/'analyst.json',packet)
+    with pytest.raises(ValueError,match='setup'):
+        evening.run('Birch')
+    endpoint.assert_not_called()
+    relay._save('fixture-credential', relay.settings())
+    rows = [dict(packet['answers'][0],reviewer='Birch',evidence='量比1.5',risk='缩量',invalidate='量比低于1')]
+    reply = endpoint.return_value.getresponse.return_value
+    reply.read.return_value = json.dumps(dict(model='test-model', choices=[
+        dict(finish_reason='stop',message=dict(content=json.dumps(rows)))])).encode()
+    assert '隔离' in evening.run('Birch')
+    endpoint.assert_called_once_with('relay.example',timeout=20)
+    method, url, body, headers = endpoint.return_value.request.call_args.args
+    assert (method,url) == ('POST','/v1/chat/completions')
+    assert headers['Authorization'] == 'Bearer fixture-credential'
+    request = json.loads(body)
+    assert request['model'] == 'test-model' and request['reasoning_effort'] == 'high'
+    assert not request['stream'] and json.loads(request['messages'][1]['content']) == packet
+    out = paths.DATA/'ai-trial'/day
+    proof = paper._read(out/'Birch.receipt.json')
+    assert proof['requested_group'] == 'Test Group' and proof['reasoning_effort'] == 'high'
+    assert paper._read(out/'Birch.json') == rows
+    assert all(b'fixture-credential' not in p.read_bytes() for p in out.iterdir())
+
+
+@pytest.mark.parametrize('status,body,expected', [
+    (401,b'fixture-failure','HTTP 401'), (302,b'fixture-failure','HTTP 302'),
+    (200,b'not-json','JSON'), (200,b'{"choices":[]}', 'JSON'),
+    (200,b'{"model":"wrong","choices":[{"message":{"content":"[]"},"finish_reason":"stop"}]}','模型'),
+    (200,b'{"model":"test-model","choices":[{"message":{"content":"[]"},"finish_reason":"length"}]}','截断'),
+])
+def test_bad_response_is_not_accepted_or_logged(endpoint,status,body,expected):
+    relay._save('fixture-failure', relay.settings())
+    reply = endpoint.return_value.getresponse.return_value
+    reply.status, reply.read.return_value = status, body
+    with pytest.raises(ValueError, match=expected) as error:
+        relay.ask('test', {})
+    assert 'fixture-failure' not in ''.join(traceback.format_exception(error.value))
+    endpoint.return_value.close.assert_called_once()
+
+
+def test_close_keeps_original_and_only_checks_exact_next_session(endpoint, tmp_path, monkeypatch):
+    from ashare import automation
+    day = '2026-12-16'
+    monkeypatch.setattr(paths,'DATA',tmp_path)
+    monkeypatch.setattr(paths,'DAILY',tmp_path/'daily')
+    now = datetime.fromisoformat(day+'T16:05:00+08:00')
+    monkeypatch.setattr(paper,'_now',lambda:now)
+    paper._write(paths.day_dir(day)/'published.txt','已发布')
+    monkeypatch.setattr(automation,'_text',lambda d,slot:'上涨 900 家，下跌 2000 家')
+    monkeypatch.setattr(automation,'_ready',lambda d:(paths.day_dir(d)/'summary.json').exists())
+    relay._save('fixture-credential',relay.settings())
+    reply = endpoint.return_value.getresponse.return_value
+    answer = dict(date=day,summary='跌多涨少',counter='缺行业分布',verify='下一交易日涨多于跌则失效',
+                  invalidate=dict(op='>',value=0))
+    reply.read.return_value = json.dumps(dict(model='test-model', choices=[
+        dict(finish_reason='stop',message=dict(content=json.dumps(answer)))])).encode()
+    relay._close()
+    file, = (tmp_path/'ai-runs'/day).glob('close-*.json')
+    doc = paper._read(file)
+    assert doc['prospective'] and doc['answer']==answer and '900' in doc['packet']['facts']
+    assert b'fixture-credential' not in file.read_bytes()
+    now = datetime.fromisoformat('2026-12-18T16:05:00+08:00')
+    relay._close()
+    paper._write(paths.day_dir('2026-12-18')/'summary.json',dict(up=300,down=2400))
+    assert relay.review_close('2026-12-18') == ['2026-12-16 → 2026-12-17 缺次日收盘']
+    paper._write(paths.day_dir('2026-12-17')/'summary.json',dict(up=2100,down=800))
+    assert '触发失效' in relay.review_close('2026-12-18')[0]
+    proof = file.with_suffix('.review')
+    before = proof.read_bytes()
+    assert paper._read(proof)['spread'] == 1300
+    assert len(relay.review_close('2026-12-18')) == 1 and proof.read_bytes() == before
+    assert endpoint.call_count == 2
+
+
+def test_scheduled_close_only_current_session_and_retry_after_failure(endpoint, tmp_path, monkeypatch):
+    from ashare import automation, daily
+    day = '2026-12-16'
+    now = datetime.fromisoformat(day+'T16:05:00+08:00')
+    monkeypatch.setattr(paths,'HOME',tmp_path)
+    monkeypatch.setattr(paths,'DATA',tmp_path/'data')
+    monkeypatch.setattr(paths,'DAILY',tmp_path/'daily')
+    monkeypatch.setattr(paths,'PUSH_ENABLED',True)
+    monkeypatch.setattr(paper,'_now',lambda:now)
+    monkeypatch.setattr(daily,'log',Mock())
+    monkeypatch.setattr(automation,'_note',Mock())
+    paper._write(paths.day_dir('2026-12-15')/'published.txt','已发布')
+    automation.run('close',now)
+    automation._note.assert_called_once_with(day,'close')
+    relay._save('fixture-credential',relay.settings())
+    with pytest.raises(ValueError,match='收盘批次'):
+        automation.run('close',now)
+    monkeypatch.setattr(automation,'_text',lambda d,slot:'主板盘面' if d == day else '')
+    with monkeypatch.context() as m:
+        m.setattr(paths,'PUSH_ENABLED',False)
+        automation.run('close',now)
+    endpoint.assert_not_called()
+    reply = endpoint.return_value.getresponse.return_value
+    reply.status = 503
+    with pytest.raises(ValueError,match='HTTP 503'):
+        automation.run('close',now)
+    assert not (paths.DATA/'ai-runs').exists()
+    now = now.replace(hour=19,minute=10)
+    reply.status = 200
+    answer = dict(date=day,summary='跌多涨少',counter='缺行业分布',verify='涨多于跌失效',
+                  invalidate=dict(op='>',value=0))
+    reply.read.return_value = json.dumps(dict(model='test-model',choices=[
+        dict(finish_reason='stop',message=dict(content=json.dumps(answer)))])).encode()
+    automation.run('close',now)
+    automation.run('close',now)
+    file, = (paths.DATA/'ai-runs'/day).glob('close-*.json')
+    assert paper._read(file)['answer'] == answer and endpoint.call_count == 2

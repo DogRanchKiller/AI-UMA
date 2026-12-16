@@ -3,7 +3,7 @@ from datetime import datetime
 
 import pytest
 
-from ashare import decision_auto as auto, decision_sim as sim, paths
+from ashare import daily, decision_auto as auto, decision_sim as sim, paths, user_picks
 
 
 A, B = 'sh600001', 'sz000001'
@@ -14,6 +14,7 @@ FRI, MON, TUE, WED = '2026-12-11', '2026-12-14', '2026-12-15', '2026-12-16'
 def local(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, 'DATA', tmp_path)
     monkeypatch.setattr(paths, 'DAILY', tmp_path/'daily')
+    monkeypatch.setattr(paths, 'REPORTS', tmp_path/'reports')
 
 
 def desk(day, close=10):
@@ -68,6 +69,7 @@ def test_forward_only_fills_blocked_exit_and_replay():
     (slot/'0930.json').write_text(json.dumps(dict(day=MON,minute='09:30',rows={A:dict(price=10,issues=[])})))
     m = run(desk(MON, 9.3))
     assert m['account']['cash'] == 1799498 and m['equity'] == 1985498
+    assert m['pnl'] == '尚无卖出，持仓浮盈亏 -145.02 元'
     assert m['history'][0]['checks'][A] == dict(auction=0,samples=1,low=10,high=10)
     assert m['plan']['rows'][0]['action'] == '清仓'
     assert run(desk(MON, 9.3)) == m
@@ -82,7 +84,25 @@ def test_forward_only_fills_blocked_exit_and_replay():
     w = run(desk(WED, 8.8))
     assert w['fills'] == 2 and not w['account']['positions'] and w['fees'] == 1090
     assert w['equity'] == 1970910 and w['realized'] == -29090
+    assert w['pnl'] == '已实现盈亏 -290.90 元'
     assert run(desk(WED, 8.8), update=False) == w
+
+
+def test_review_replays_fees_even_if_final_balance_is_correct():
+    from ashare import sim_review
+    run(desk(FRI))
+    market(MON, 10, 10, 9.3)
+    run(desk(MON, 9.3))
+    checks = {'D1结算':dict(ok=True)}
+    assert '持仓浮盈亏 -145.02 元' in sim_review.write(MON, checks)
+    path = sim._root()/'book'/f'{MON}.json'
+    book = json.loads(path.read_bytes())
+    book['trades'][0]['fee'] += 1
+    path.write_text(json.dumps(book), encoding='utf8')
+    before = path.read_bytes()
+    text = sim_review.write(MON, checks)
+    assert '重放不符' in text and '持仓浮盈亏' not in text and not checks['D1结算']['ok']
+    assert path.read_bytes() == before
 
 
 @pytest.mark.parametrize('op,reason', [(11,'开盘涨停'), (10.21,'开盘超出预案区间'), (0,'停牌、缺档或报价不适用')])
@@ -93,7 +113,73 @@ def test_no_fill(op,reason):
         f.write(f'{MON},{B},乙,12,12,12,12,12,1000\n')
     result = run(desk(MON))
     assert result['history'][0]['trades'][0]['reason'] == reason
+    original = result['history'][0]['original'][A]
+    assert original['sealed'].startswith(FRI) and original['high'] == 1020
+    assert 'original' not in json.loads((sim._root()/'book'/f'{MON}.json').read_text('utf8'))
     assert result['equity'] == 2000000 and not result['fills']
+
+
+def test_review_only_after_close_keeps_missed_order_despite_later_price():
+    run(desk(FRI))
+    market(FRI, 9.8, 9.9, 10)
+    folder = market(MON, 10, 10.3, 10)
+    lists = {'first': [A]}
+    uni = dict(day=FRI, lists=lists, id=user_picks.universe_id(lists))
+    auto_plan = dict(plans={A: dict(trigger='board', price=11, giveup='one_word', mood='flat')})
+    daily._write_text(''.join(f'<script type="application/json" id="{k}">{json.dumps(v)}</script>'
+                              for k, v in [('universe', uni), ('plan-auto', auto_plan)]), paths.REPORTS/f'{FRI}.html')
+    picks = paths.day_dir(FRI)/'picks.csv'
+    daily._write_text(f'list,code,name\nfirst,{A},甲\n', picks)
+    daily._write_text(f'code,name,close,pct,amount,trade_date\n{A},甲,10.3,3,100,{MON}\n', folder/'auction.csv')
+    daily._write_text('day,code,minute,quote_at,price,preclose,issues,error\n'
+                      f'{MON},{A},09:30,20261214093010,10.3,10,,\n'
+                      f'{MON},{A},13:10,20261214131010,10,10,,\n'
+                      f'{MON},{A},13:11,20261215131110,11,10,,\n', paths.DATA/'minute'/MON/'detail.csv')
+    h = run(desk(MON))['history'][0]
+    assert '开盘超出' in h['trades'][0]['reason'] and not h['trades'][0].get('price')
+    q = h['review'][A]
+    assert '首板 · 触板 11.00' in q['board'] and '未到价' in q['board']
+    assert '竞价 10.30' in q['snapshots'] and '无法核对午间涨幅' in q['snapshots']
+    assert '上午 1/121 档 · 下午 1/121 档' in q['minutes'] and '10.00–10.30' in q['minutes']
+    early = run(desk(MON), '14:59', update=False)
+    assert early['history'] == [] and not early['sessions'] and not early['fills']
+    assert run(desk(MON), '15:00', update=False)['history'][0] == h
+    daily._write_text(f'list,code,name\nfirst,{B},乙\n', picks)
+    wrong = run(desk(MON), update=False)['history'][0]
+    assert '版本不符' in wrong['review'][A]['board'] and wrong['original'] == h['original']
+    assert wrong['trades'] == h['trades']
+
+
+def test_before_close_seal_cannot_create_a_book():
+    plan = run(desk(FRI))['plan']
+    sim._save(sim._root()/'plans'/f'{MON}.json', dict(plan, sealed=FRI+'T09:00:00+08:00'))
+    market(MON, 10, 10, 10)
+    with pytest.raises(ValueError, match='封存时窗'):
+        run(desk(MON))
+    assert not (sim._root()/'book'/f'{MON}.json').exists()
+
+
+def test_review_missing_or_mismatched_seal_preserves_book():
+    assert run(desk(FRI), update=False)['history'] == []
+    plan = run(desk(FRI))['plan']
+    market(MON, 10, 10, 10)
+    settled = run(desk(MON))
+    file = sim._root()/'plans'/f'{MON}.json'
+    book = sim._root()/'book'/f'{MON}.json'
+    before = book.read_bytes()
+    for change in [dict(sealed=FRI+'T14:59:59+08:00'), dict(sealed='2026-12-13T16:00:00+00:00'),
+                   dict(target=TUE), dict(rows=[dict(plan['rows'][0], qty=100)]),
+                   dict(rows=[dict(plan['rows'][0], low=1001)])]:
+        sim._save(file, dict(plan, **change))
+        h = run(desk(MON), update=False)['history'][0]
+        assert not h['original'] and h['trades'] == settled['history'][0]['trades']
+    file.unlink()
+    replay = run(desk(MON), update=False)
+    assert replay['fills'] == 1 and replay['equity'] == settled['equity']
+    q = replay['history'][0]['review'][A]
+    assert '无法匹配四榜' in q['board'] and '无法对照开盘' in q['snapshots']
+    assert '上午无有效档' in q['minutes'] and '下午无有效档' in q['minutes']
+    assert book.read_bytes() == before
 
 
 def test_budget_sector_and_partial_exit():
