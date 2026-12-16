@@ -2,6 +2,7 @@
 import json
 import os
 import subprocess
+from collections import Counter
 from datetime import timedelta
 
 from . import exchange_calendar, minute, paths, radar, run_status
@@ -65,9 +66,13 @@ def inspect(folder, hm):
             groups.append(('轮巡',codes,slot['rows'] if ok else {},'' if ok else '轮巡缺档或错时'))
     for label,codes,rows,problem in groups:
         bad = [c for c in codes if rows.get(c,{}).get('issues') != []]
-        future = sum('未来报价' in (rows.get(c,{}).get('issues') or []) for c in bad)
-        if future:
-            problem = f'{future} 条报价时间领先接收时间，请核对系统校时和行情源时间'
+        if bad and not problem:
+            causes = Counter(reason for c in bad for reason in (rows.get(c,{}).get('issues') or ['缺报价']))
+            future = causes.pop('未来报价',0)
+            reasons = [f'{reason} {n} 条' for reason,n in causes.items()]
+            if future:
+                reasons.insert(0,f'{future} 条报价时间领先接收时间，请核对系统校时和行情源时间')
+            problem = '；'.join(reasons)
         result[label] = dict(expected=len(codes), missing=bad, reason=problem)
     return result
 
@@ -106,6 +111,8 @@ def check(now):
         f.write(json.dumps(dict(at=now.isoformat(),minute=prev,consecutive=count,action=action,**result),ensure_ascii=False)+'\n')
     if count == 1 or (count and count % 15 == 0):
         raise ValueError(f'{day} {prev} '+ '、'.join(gaps)+'，见当日 guard.jsonl')
+    if not gaps and last.get('consecutive'):
+        run_status.record('分钟值守','ok',f'{day} {prev} 本档报价已恢复，历史缺档见当日 guard.jsonl')
     return action
 
 

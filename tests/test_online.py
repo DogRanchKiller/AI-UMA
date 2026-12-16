@@ -149,8 +149,10 @@ def test_note_windows_encoding(site, remotes, monkeypatch, encoding):
         assert run_status.status()['note']['msg'] == '点评文件要存成 UTF-8'
 
 
-@pytest.mark.parametrize('succeed_at,attempts', [(2, 2), (99, 5)])
-def test_pending_retries_dns_then_pinned_once(site, monkeypatch, succeed_at, attempts):
+@pytest.mark.parametrize('succeed_at,attempts,error', [(2, 2, 'Failed to connect to github.com:443'),
+                                                  (2, 2, 'Operation too slow. Less than 1000 bytes/sec transferred'),
+                                                  (99, 5, 'Failed to connect to github.com:443')])
+def test_pending_retries_dns_then_pinned_once(site, monkeypatch, succeed_at, attempts, error):
     monkeypatch.delenv('ASHARE_SITE_REPO', raising=False)
     calls = []
     def fake(*args, **kw):
@@ -160,7 +162,7 @@ def test_pending_retries_dns_then_pinned_once(site, monkeypatch, succeed_at, att
             return subprocess.CompletedProcess(args, 0, 'abc', '')
         calls.append(args)
         assert kw['timeout'] == 60
-        return subprocess.CompletedProcess(args, int(len(calls) < succeed_at), '', 'Failed to connect to github.com:443')
+        return subprocess.CompletedProcess(args, int(len(calls) < succeed_at), '', error)
     monkeypatch.setattr(online, '_git', fake)
     monkeypatch.setattr(online.socket, 'getaddrinfo', lambda *a, **k: [(0,0,0,'',(ip,443)) for ip in ('1.1.1.1','1.1.1.1','1.1.1.2')])
     (paths.SITE / '.git').mkdir(parents=True)
@@ -168,6 +170,8 @@ def test_pending_retries_dns_then_pinned_once(site, monkeypatch, succeed_at, att
     online.retry_pending(lambda *_: None)
     assert len(calls) == attempts and len(set(calls)) == attempts
     assert calls[1][1].endswith('1.1.1.1')
+    assert 'http.version=HTTP/1.1' not in calls[0]
+    assert all('http.version=HTTP/1.1' in args for args in calls[1:])
     assert run_status.status()['online']['result'] == ('ok' if succeed_at == 2 else 'error')
 
 
@@ -327,6 +331,26 @@ def test_close_publishes_fresh_research_in_encrypted_pages(site, remotes, monkey
     page = packed['pages']['因子']
     assert '本晚研究标记' in page and 'data-v="因子" aria-current=page' in page
     assert 'data-v="历史">返回历史' in page and 'id="duel"' not in packed['pages']['历史']
+
+
+@needs_git
+def test_repeated_noon_retries_pending_site_without_rewriting_note(site,remotes,monkeypatch):
+    from ashare import automation
+    online.set_password(_ask(PW, PW))
+    now = datetime.fromisoformat('2026-12-16 12:30')
+    notes = dict(day='2026-12-16',items=[dict(slot='午休',at='11:50',text='人工午评')])
+    daily._write_text(json.dumps(notes),paths.NOTES)
+    with monkeypatch.context() as m:
+        def disconnected(**kw):
+            raise OSError('断线')
+        m.setattr(online,'_push',disconnected)
+        assert not daily.refresh_live()
+        with pytest.raises(ValueError,match='线上页仍待补推'):
+            automation.run('noon',now)
+    automation.run('noon',now)
+    assert not (site/'online_repack.pending').exists()
+    packed = json.loads(_git_at(remotes[0],'show','main:data.json'))
+    assert _open(packed,base64.b64decode(_key()['key']))['notes'] == notes == daily._notes()
 
 
 @needs_git

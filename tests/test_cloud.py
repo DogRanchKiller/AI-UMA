@@ -28,6 +28,7 @@ def trial(env, monkeypatch):
 
 def test_pack_then_verify_from_extracted_app(trial, monkeypatch):
     research = ('data/decision/D1/plans/2026-12-15.json', 'data/decision/2026-12-14.json',
+                'data/automation/2026-12-14-noon.txt', 'data/automation/2026-12-14-close.txt',
                 'data/dialogue/close.json', 'data/dialogue/events/2026-12-14.json',
                 'data/research/factor-study/quality/visible.csv.gz', 'data/daily/2026-12-14/midday.sha256',
                 '复盘/个股分析.html')
@@ -37,6 +38,7 @@ def test_pack_then_verify_from_extracted_app(trial, monkeypatch):
     for file in (paths.SITE_KEY, paths.DATA / 'backup_enabled', trial / 'publish_enabled',
                  trial / 'private_jobs_enabled', paths.SEED / 'sz300001.csv', paths.SITE / '.git/config',
                  paths.PAPER / 'drafts/private.json', paths.DATA / 'decision/private.json',
+                 paths.DATA / 'automation/2026-12-14-noon.pending', paths.DATA / 'automation/private.json',
                  paths.DATA / 'dialogue/private.json', paths.DATA / 'minute/2026-12-11/radar.json',
                  paths.DATA / 'minute/2026-12-11/radar/0930.json'):
         file.parent.mkdir(parents=True, exist_ok=True)
@@ -54,7 +56,7 @@ def test_pack_then_verify_from_extracted_app(trial, monkeypatch):
                 'app/ashare/lab/__main__.py', 'app/ashare/assets/allocation.json', 'app/ashare/assets/company.json',
                 'state/data/raw/baostock_raw_v1/sz000001.csv'} <= names
         assert {'state/' + rel for rel in research} <= names
-        assert not any(name.endswith(('publish_enabled', 'site_key.json', 'backup_enabled', 'run.log',
+        assert not any(name.endswith(('publish_enabled', 'site_key.json', 'backup_enabled', 'run.log', '-noon.pending',
                                       'private_jobs_enabled', 'sz300001.csv', 'private.json', '.git/config')) for name in names)
         assert all('state/' + rel not in names for rel in personal)
         assert not any(name.startswith('state/data/minute/') for name in names)

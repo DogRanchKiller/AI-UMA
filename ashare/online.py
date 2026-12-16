@@ -153,7 +153,7 @@ def _push(git=None, repo=None, github=None, *, receipt=False):
                 return commit
             msg = _last_line(r.stderr or r.stdout)
             if not any(word in r.stderr.lower() for word in ('failed to connect', 'could not resolve host',
-                       'timed out', 'connection reset', 'connection was reset', 'connection refused',
+                       'timed out', 'operation too slow', 'connection reset', 'connection was reset', 'connection refused',
                        'network is unreachable', 'schannel', 'ssl', 'tls', 'http2', 'early eof', 'remote end hung up')):
                 break
         except subprocess.TimeoutExpired:
@@ -167,7 +167,7 @@ def _push(git=None, repo=None, github=None, *, receipt=False):
                 ips = []
             for ip in list(dict.fromkeys([*ips, '20.205.243.166', '140.82.113.3']))[:4]:
                 address = f'[{ip}]' if ':' in ip else ip
-                options.append(('-c', f'http.curloptResolve=github.com:443:{address}'))
+                options.append(('-c', f'http.curloptResolve=github.com:443:{address}', '-c', 'http.version=HTTP/1.1'))
     raise subprocess.SubprocessError(f'推送失败，下次再推：{msg}')
 
 

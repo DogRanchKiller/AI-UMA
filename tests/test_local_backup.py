@@ -10,7 +10,8 @@ from ashare import backup, local_backup as local, paths
 
 DAY = '2026-12-14'
 SLOT = f'minute/{DAY}/slots/0930.json'
-OBSERVATIONS = ('dialogue/close.json', f'dialogue/events/{DAY}.json', 'minute/radar-events.csv', f'minute/{DAY}/radar-base.json',
+OBSERVATIONS = (f'automation/{DAY}-noon.txt', f'automation/{DAY}-close.txt',
+                'dialogue/close.json', f'dialogue/events/{DAY}.json', 'minute/radar-events.csv', f'minute/{DAY}/radar-base.json',
                 f'minute/{DAY}/radar-noon.json', f'minute/{DAY}/radar/0930.json', f'minute/{DAY}/radar.json')
 PROOF = f'daily/{DAY}/midday.sha256'
 

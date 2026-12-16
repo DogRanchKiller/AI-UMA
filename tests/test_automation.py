@@ -185,6 +185,78 @@ def test_missed_windows_and_repeated_notes(local,monkeypatch):
     assert auto._read(paths.NOTES)['items'][0]['text']=='原稿'
 
 
+def test_noon_repair_updates_automatic_note_and_checks_page(local,monkeypatch):
+    day = '2026-12-16'
+    folder = paths.day_dir(day)
+    daily._write_text('code,name\nsh600000,浦发银行\nsz000001,平安银行',daily.INFO)
+    csv = 'code,name,pct,amount,net_main\nsh600000,浦发银行,1,200000000,100000000\n'
+    daily._write_text(csv,folder/'midday.csv')
+    daily._write_text('东财',folder/'midday_source.txt')
+    monkeypatch.setattr(auto,'_running',lambda name:False)
+    monkeypatch.setattr(sources,'trade_days',lambda start,end:[end])
+    monkeypatch.setattr(daily,'_request_refresh',lambda:None)
+    calls = []
+    def command(module,cmd,*args):
+        calls.append(cmd)
+        if cmd == 'midday':
+            daily._write_text(csv+'sz000001,平安银行,-2,5000,-200',folder/'midday.csv')
+            daily._write_text(sources.SINA_SOURCE,folder/'midday_source.txt')
+        else:
+            daily.add_note(args[0],(local/'automation'/args[1]).read_text('utf8'),datetime.fromisoformat(day+' 12:15'))
+    monkeypatch.setattr(auto,'_call',command)
+    auto.run('noon',datetime.fromisoformat(day+' 11:50'))
+    first = daily._notes()
+    assert '覆盖不足' in first['items'][0]['text']
+    assert '合计未核实' in first['items'][0]['text']
+    auto.run('window',datetime.fromisoformat(day+' 12:15'))
+    auto.run('noon',datetime.fromisoformat(day+' 12:30'))
+    assert calls == ['note','midday','note']
+    corrected = daily._notes()
+    assert corrected['items'][0]['text'] == '午间快照中主板上涨 1 家，下跌 1 家，涨跌幅中位数 -0.50%。主板主力合计未核实。'
+    for notes,ok in [(first,False),(corrected,True)]:
+        data = json.dumps(dict(day=day,notes=notes))
+        daily._write_text(f'<script id="page-data">{data}</script>',paths.REPORTS/'盘中.html')
+        assert auto._page_ok('盘中',day,'') is ok
+    daily._write_text('东财',folder/'midday_source.txt')
+    assert not auto.inspect_day(day)['午休点评']['ok']
+    auto._note(day,'noon')
+    assert '合计 +1.0 亿元' in daily._notes()['items'][0]['text']
+    daily._write_text(csv+'sz000001,平安银行,-2,5000,-9000',folder/'midday.csv')
+    assert '合计未核实' in auto._text(day,'noon')
+
+
+def test_close_note_retries_without_overwriting_manual_edits(local,monkeypatch):
+    day = '2026-12-16'
+    folder = paths.day_dir(day)
+    daily._write_text('已发布',folder/'published.txt')
+    daily._write_text('trade_date,code,name,pct,amount,close\n'+day+',sh600000,浦发银行,1,5000,10',folder/'market.csv')
+    daily._write_text(json.dumps(dict(day=day,up=1)),folder/'summary.json')
+    monkeypatch.setattr(sources,'trade_days',lambda start,end:[end])
+    monkeypatch.setattr(daily,'_request_refresh',lambda:None)
+    stamp = datetime.fromisoformat(day+' 16:05')
+    calls = []
+    def command(module,cmd,slot,file):
+        calls.append(cmd)
+        if len(calls) == 2:
+            raise OSError('写入失败')
+        daily.add_note(slot,(local/'automation'/file).read_text('utf8'),stamp)
+        if len(calls) == 3:
+            raise OSError('发布失败')
+    monkeypatch.setattr(auto,'_call',command)
+    auto._note(day,'close')
+    daily._write_text(json.dumps(dict(day=day,up=2)),folder/'summary.json')
+    with pytest.raises(OSError,match='写入失败'):
+        auto._note(day,'close')
+    assert '上涨 1 家' in daily._notes()['items'][0]['text']
+    with pytest.raises(OSError,match='发布失败'):
+        auto._note(day,'close')
+    assert '上涨 2 家' in daily._notes()['items'][0]['text']
+    assert auto.inspect_day(day)['收盘后点评']['detail'] == '与快照一致'
+    daily.add_note('close','人工补充',stamp)
+    auto._note(day,'close')
+    assert len(calls) == 3 and daily._notes()['items'][0]['text'] == '人工补充'
+
+
 def test_missing_day_repairs_close_first_and_does_not_backfill_intraday(local,monkeypatch):
     calls=[]
     monkeypatch.setattr(auto,'_call',lambda *args:calls.append(args))

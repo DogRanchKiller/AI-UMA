@@ -59,4 +59,21 @@ def test_guard_reports_future_quotes_without_accepting_them(tmp_path,monkeypatch
         guard.check(at('11:31'))
     log = json.loads((root/'guard.jsonl').read_bytes())
     assert log['固定']['missing'] == ['a','b']
+    assert '过期报价 1 条' in log['固定']['reason']
     assert json.loads(slot.read_bytes())['rows'] == rows
+
+
+def test_guard_reports_stale_then_records_recovery(tmp_path,monkeypatch):
+    monkeypatch.setattr(paths,'DATA',tmp_path)
+    root = tmp_path/'minute/2026-12-16'
+    (root/'slots').mkdir(parents=True)
+    (root/'plan.json').write_text(json.dumps(dict(day=root.name,codes=['a','b'])))
+    for hm,issues in [('13:44',['过期报价']),('13:45',[])]:
+        rows = {'a':dict(issues=issues),'b':dict(issues=[])}
+        (root/'slots'/(hm.replace(':','')+'.json')).write_text(json.dumps(dict(day=root.name,minute=hm,rows=rows)))
+    with pytest.raises(ValueError,match='固定缺1/2（过期报价 1 条）'):
+        guard.check(at('13:45'))
+    guard.check(at('13:46').replace(second=10))
+    status = json.loads((tmp_path/'status.json').read_bytes())['分钟值守']
+    assert status['result'] == 'ok' and '13:45 本档报价已恢复' in status['msg']
+    assert [json.loads(line)['consecutive'] for line in (root/'guard.jsonl').read_bytes().splitlines()] == [1,0]

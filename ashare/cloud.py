@@ -48,6 +48,7 @@ def _state_files(personal):
 
     # 只复用业务备份中明确允许迁移的研究类别，分钟和浏览器选择不在其中。
     allowed = ('decision/', 'income-forward/', 'focus-forward/', 'p0-forward/', 'position_study/',
+               'automation/????-??-??-noon.txt', 'automation/????-??-??-close.txt',
                'dialogue/close.json', 'dialogue/events/',
                'research/method-study.json', 'research/factor-study/', 'research/model-lab/')
     patterns = [*backup.FILES, *STATE, *(p for p in local_backup.PATTERNS if p.startswith(allowed))]

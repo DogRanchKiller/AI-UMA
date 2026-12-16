@@ -113,7 +113,8 @@ def payload(days):
 def write(days):
     encoded = json.dumps(payload(days), ensure_ascii=False, separators=(',', ':')).replace('<', '\\u003c')
     body = '''<main class="wrap discover inbox"><header class="top"><div><h1>消息中心</h1>
-    <p id="asof-note"></p></div><label>回看日期 <select id="date"></select></label></header>
+    <p id="asof-note"></p></div><div class="actions"><label>回看日期 <select id="date"></select></label>
+    <label>分钟 <select id="minute"></select></label></div></header>
     <p id="sampling" role="status"></p>
     <div class="actions"><button class="link" id="refresh">刷新本机记录</button>
     <a class="link" id="radar" href="盘中跟踪.html">盘中条件跟踪</a>

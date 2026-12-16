@@ -43,7 +43,7 @@
       const p = day.previews[i];
       const current = day === days[0] && !day.reconstructed && day.day === bj.slice(0,10) &&
         p.time === day.through && p.time === bj.slice(11,16);
-      el.textContent = !p.active.length ? '已撤下' : current ? '当前分钟' : '已过期';
+      el.textContent = !p.active.length ? '机会已撤下' : current ? '当前分钟' : '已过期';
     }
   }
   function detail(row, index) {
@@ -56,7 +56,7 @@
     if (code && (tags.includes('机会') || tags.includes('重观')))
       state = `<span class="meta">${current.length ? row.checked+' 时符合：'+names(current) : '这次观察已结束或中断'}</span>`;
     const source = code ? `${row.outside ? '主板轮巡' : '固定名单'} · 腾讯${row.received ? '报价，收到 '+row.received : '采样'} · 日线截至 ${day.prior || '待核'}` : '腾讯 · 本机分钟档';
-    const basis = code ? esc(row.basis) : (row.hits ? `共 ${row.hits} 股次无法核对。` : '无法确认缺档期间的条件变化。');
+    const basis = code ? esc(row.basis) : (row.hits ? `该时段共 ${row.hits} 股次无法核对。` : '无法确认缺档期间的条件变化。');
     return `<details data-index="${index}"><summary><span class="row"><b>${title}</b><small><span class="new">${read.has(readKey(row)) ? '' : '未读 · '}</span>${time}</small></span>
       <span class="meta">${status}</span>${state}</summary><p>${source}</p><p>${basis}</p>
       <a class="link" href="盘中跟踪.html#${day.day}${code ? '/'+code : ''}">${code ? '查看该股当日记录' : '查看当日覆盖'}</a></details>`;
@@ -71,21 +71,36 @@
     limit = more === true ? limit+30 : 30;
     const tag = $('category').value, q = $('search').value.trim().toUpperCase();
     $('reset').hidden = !minute && !q && tag === '全部' && !$('unread').checked;
-    filtered = day.rows.filter(r => (!minute || r.at.slice(0,5) === minute) && (tag === '全部' || r.tags.includes(tag)) &&
+    filtered = day.rows.filter(r => (!minute || r.at.slice(0,5) === minute || continues(r, minute)) && (tag === '全部' || r.tags.includes(tag)) &&
       (!$('unread').checked || !read.has(readKey(r))) && (r.title+(r.code || '')).toUpperCase().includes(q));
     counts();
     $('feed').innerHTML = filtered.slice(0,limit).map(detail).join('') || '<p class="note">没有符合筛选的记录。</p>';
     $('more').hidden = filtered.length <= limit;
+  }
+  // 后续分钟回看共用缺口起点的记录和已读键，不追加通知。
+  function continues(row, hm) {
+    return row.end && row.at < hm && hm <= row.end;
   }
   function changeDay() {
     day = days[$('date').selectedIndex];
     read = new Set(saved[day.day]);
     $('asof-note').textContent = `腾讯 · 北京时间 ${day.day} ${day.through} 档`+(day.reconstructed ? ' · 旧档回放' : '');
     $('radar').href = '盘中跟踪.html#'+day.day;
+    const gaps = day.rows.filter(r => r.slots > 1);
+    const times = new Set(day.rows.map(r => r.at.slice(0,5)));
+    for (const gap of gaps) {
+      const start = Date.parse(`${day.day}T${gap.at}:00Z`);
+      for (let i = 1; i < gap.slots; i++) times.add(new Date(start+i*60000).toISOString().slice(11,16));
+    }
+    $('minute').replaceChildren(new Option('全部',''));
+    for (const time of [...times].sort().reverse()) $('minute').add(new Option(time,time));
+    if (!times.has(minute)) minute = '';
+    $('minute').value = minute;
     $('preview').innerHTML = day.previews.map(p => {
       const tags = p.text.split('有变化')[0];
       const withdrawn = tags.includes('机会') && !p.active.includes('机会') && p.active.length;
-      return `<button class="link" data-minute="${p.time}"><span>${p.time}　${esc(tags)}${withdrawn ? '（机会已撤下）' : ''}</span><small></small></button>`;
+      const ongoing = !tags.includes('缺数') && gaps.some(r => continues(r, p.time));
+      return `<button class="link" data-minute="${p.time}"><span>${p.time}　${esc(tags)}${withdrawn ? '（机会已撤下）' : ''}${ongoing ? ' · 仍有缺数' : ''}</span><small></small></button>`;
     }).join('') || '<p>当日暂无通知预览。</p>';
     $('preview').scrollTop = 0;
     updateClock();
@@ -96,17 +111,21 @@
   const match = days.find(d => d.day === date);
   if (match) {
     $('date').value = date;
-    if (match.previews.some(p => p.time === hm)) minute = hm;
+    minute = hm || '';
   }
   $('date').onchange = () => { minute = ''; location.replace('#'+$('date').value); changeDay(); };
+  function selectMinute(time) {
+    $('minute').value = minute = time;
+    location.replace('#'+day.day+(time ? '/'+time : ''));
+    render();
+  }
+  $('minute').onchange = () => selectMinute($('minute').value);
   function showMinute(time) {
-    minute = time;
     $('category').selectedIndex = 0;
     $('unread').checked = false;
     $('search').value = '';
     $('phone').open = false;
-    location.replace('#'+day.day+(time ? '/'+time : ''));
-    render();
+    selectMinute(time);
     $(time ? 'reset' : 'search').focus();
   }
   $('preview').onclick = e => {

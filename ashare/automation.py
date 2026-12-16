@@ -32,18 +32,17 @@ def _ready(day):
 def _text(day, slot):
     folder = paths.day_dir(day)
     if slot == 'noon':
-        frame = sources.saved_table(folder/'midday.csv')
-        if frame is None or frame.empty or not {'name','pct'} <= set(frame):
+        typical = len(daily.load_info())
+        batch = flow_audit.batch(folder, True, typical)
+        if batch.rows.empty:
             return ''
-        kind = sources.source_kind(sources.saved_source(folder, frame, midday=True))
-        batch = frame[frame.name.map(board.tradable_name)]
-        pct = batch.pct.dropna()
+        pct = batch.rows.pct.dropna()
         if pct.empty:
             return ''
-        flow = sources.flow_values(batch, kind)
-        text = f'午间快照中主板上涨 {pct.gt(0).sum()} 家，下跌 {pct.lt(0).sum()} 家，涨跌幅中位数 {pct.median():+.2f}%。'
-        if kind == '东财' and flow.notna().all() and len(frame) >= .95*len(daily.load_info()) > 0:
-            return text + f'主力合计 {flow.sum()/1e8:+.1f} 亿元。'
+        scope = '午间快照中主板' if batch.quotes_ok and typical else '午间覆盖不足，仅统计已取到的主板股票：'
+        text = f'{scope}上涨 {pct.gt(0).sum()} 家，下跌 {pct.lt(0).sum()} 家，涨跌幅中位数 {pct.median():+.2f}%。'
+        if typical and batch.ok and batch.source == '东财' and batch.count == len(batch.rows):
+            return text + f'主力合计 {batch.rows.net_main.sum()/1e8:+.1f} 亿元。'
         return text + '主板主力合计未核实。'
     if not _ready(day):
         return ''
@@ -128,6 +127,7 @@ def _window(day, clock):
         noon = flow_audit.batch(folder, True, typical)
         if not noon.ok:
             raise ValueError(f'午间补采后仍待核，{noon.detail}，13:00 截止')
+        _note(day, 'noon', refresh_only=True)
         return 'ok', '午间补采已核'
     elif '15:55' <= clock < '16:05' or '18:05' <= clock < '18:15':
         if _ready(day):
@@ -158,19 +158,47 @@ def _window(day, clock):
     return 'skip', f'{clock} 不在补采窗口，跳过；{detail}'
 
 
-def _note(day, slot):
+def _note_plan(day, slot):
+    """仅当同日同档的已发文本与自动稿逐字相符时，才允许自动改写。"""
     notes = _read(paths.NOTES)
-    if notes.get('day') == day and any(x.get('slot') == daily.NOTE_SLOTS[slot] for x in notes.get('items', [])):
+    items = notes.get('items', []) if notes.get('day') == day else []
+    old = next((x.get('text') for x in items if isinstance(x,dict) and x.get('slot') == daily.NOTE_SLOTS[slot]), None)
+    file = paths.DATA/'automation'/f'{day}-{slot}.txt'
+    if not old:
+        return file, old, None
+    try:
+        draft = file.read_text(encoding='utf8')
+    except (OSError, UnicodeError):
+        draft = None
+    return file, old, _text(day, slot) if draft == old else None
+
+
+def _note(day, slot, *, refresh_only=False):
+    file, old, text = _note_plan(day, slot)
+    if old and (text is None or old == text):
+        if paths.PUSH_ENABLED and (paths.DATA/'online_repack.pending').exists():
+            online.retry_pending(daily.log)
         return
-    text = _text(day, slot)
+    if not old:
+        if refresh_only:
+            return
+        text = _text(day, slot)
     if not text:
         raise ValueError(f'{day} {daily.NOTE_SLOTS[slot]}缺同日快照')
-    file = paths.DATA/'automation'/f'{day}-{slot}.txt'
-    daily._write_text(text, file)
-    _call('ashare','note',slot,str(file))
-    notes = _read(paths.NOTES)
-    if notes.get('day') != day or not any(x.get('text') == text and x.get('slot') == daily.NOTE_SLOTS[slot]
-                                         for x in notes.get('items', [])):
+    # 命令可能在写入前失败，也可能已写入、刷新页面时失败。凭据跟随实际落盘的正文。
+    pending = file.with_suffix('.pending')
+    daily._write_text(text, pending)
+    try:
+        _call('ashare','note',slot,str(pending))
+    finally:
+        notes = _read(paths.NOTES)
+        written = notes.get('day') == day and any(x.get('text') == text and x.get('slot') == daily.NOTE_SLOTS[slot]
+                                                   for x in notes.get('items', []))
+        if written:
+            pending.replace(file)
+        else:
+            pending.unlink(missing_ok=True)
+    if not written:
         raise ValueError('点评未写入')
 
 
@@ -290,6 +318,8 @@ def _page_ok(name, day, version):
             # through 是首次登记日，登记后每天继续增长的是复盘存档。
             if name == '因子研究':
                 return payload.get('archive', {}).get('end') == day
+            if name == '盘中' and paths.NOTES.is_file() and payload.get('notes') != daily._notes():
+                return False
             return payload.get('day') == day
         return {'历史':f'到 {day}，','发现':f'交易日截至 {day}。','模拟':f'最后结算到 {day}'}[name] in html
     except (OSError, ValueError, IndexError, AttributeError):
@@ -480,8 +510,6 @@ def inspect_day(day):
     research = _read(decision/'research'/f'{day}.json')
     lab = _read(root/'research'/'model-lab'/'latest.json')
     feed = _read(decision/f'{day}.json')
-    notes = _read(paths.NOTES)
-    slots = [it.get('slot') for it in notes.get('items',[]) if notes.get('day') == day and isinstance(it,dict) and it.get('text')]
     checks = {}
     def check(label, good, detail=''):
         checks[label] = dict(ok=bool(good), detail=detail)
@@ -500,8 +528,16 @@ def inspect_day(day):
     summary = _read(folder/'summary.json')
     check('涨跌停与炸板',all(summary.get(k) is not None for k in ('zt','dt','zb')) and not summary.get('pool_missing'))
     check('收盘发布',_ready(day))
-    for slot in daily.NOTE_SLOTS.values():
-        check(slot+'点评', slot in slots)
+    for slot, label in daily.NOTE_SLOTS.items():
+        _, old, expected = _note_plan(day,slot)
+        if not old:
+            check(label+'点评',False,'缺同日点评')
+        elif expected is None:
+            check(label+'点评',True,'保留原稿，未确认是自动稿')
+        elif not expected:
+            check(label+'点评',False,'自动稿缺可核快照')
+        else:
+            check(label+'点评',old == expected,'与快照一致' if old == expected else '自动稿与快照不符')
     if day >= MINUTE_START:
         minute = _read(root/'minute'/day/'check.json')
         detail = f"{minute.get('valid',0)}/{minute.get('expected','—')} 个报价点" if minute else '缺当日核对结果'
@@ -607,6 +643,8 @@ def _audit(day, repair):
         from . import ai_relay
         if any((paths.DATA/'ai-runs').glob('????-??-??/close-*.json')):
             attempt('AI 收盘复核',ai_relay.review_close,day)
+        if missing('午休点评') and _note_plan(day,'noon')[2]:
+            attempt('午评更正',_note,day,'noon',refresh_only=True)
         if missing('收盘后点评'):
             attempt('收评',_note,day,'close')
         if missing('分钟采样与核对','名单外轮巡'):
@@ -734,6 +772,8 @@ def run(job, now):
             raise ValueError('待核 ' + '、'.join(issues) + '，详见复盘/自动运行.md')
     else:
         return
+    if job in ('noon','close') and paths.PUSH_ENABLED and (paths.DATA/'online_repack.pending').exists():
+        raise ValueError('点评已写入，线上页仍待补推')
     daily.log(f'{day} {job} 完成')
 
 
