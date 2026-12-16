@@ -96,6 +96,9 @@ html{scrollbar-color:rgba(0,0,0,.26) transparent}
 .views .tool-list a{flex-direction:row;justify-content:flex-start;gap:12px;padding:8px 12px;min-height:44px;height:auto;font-size:15px;border-radius:var(--r2)}
 .views .tool-list a[aria-current=page]{color:var(--accent);background:var(--accent-bg);box-shadow:none}
 .embed .views a.local{display:none}
+@media(min-width:340px) and (max-width:799px){
+.tool-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:min(348px,calc(100vw - 32px));gap:2px}
+.views .tool-list a{gap:8px;padding-inline:8px}}
 @media(max-width:640px){
 .more-views summary{height:var(--tab);flex-direction:column;gap:3px;font-size:11px;line-height:1.1;padding:0}
 .more-views summary::before{font-size:17px;line-height:24px}

@@ -85,6 +85,10 @@ def test_minute_archive_skips_invalid_gaps_and_lunch(tmp_path, monkeypatch):
     assert [r[1] for r in rows] == [27, 8, 4, 2]
     assert rows[0][2] == '13:15–13:20'
     assert rows[-1][2:] == ['10:30–11:30', '+5.66%', '5.66%', '180']
+    data['candles'].clear()
+    detail = lens_trend.build(data, desk)['byCode'][CODE]
+    assert detail['title'] == '日线待积累'
+    assert detail['tables'][0]['rows'] == rows
 
 
 def test_indicators_for_a_linear_price_path(tmp_path, monkeypatch):

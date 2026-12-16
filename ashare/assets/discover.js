@@ -105,6 +105,11 @@
   }
   function switchTo(view) {
     mode = view;
+    if (window === window.top) {
+      const route = view === 'stock' && active ? `#stock/${active}/${day}` :
+        ['finder','rotation'].includes(view) && day !== days.at(-1) ? `#${view}/${day}` : '';
+      if (location.hash !== route) history.replaceState(null, '', route || location.href.split('#')[0]);
+    }
     for (const input of document.querySelectorAll('[name=view]')) {
       input.checked = input.value === view;
       $(input.value).hidden = !input.checked;
@@ -457,9 +462,9 @@
       return `<tr><td>${d.slice(5)}</td><td>${pct(a?.[2])}</td><td>${past?.stage ?? '待核'}<small>${esc(brief)}</small></td><td>${label(R.listed(r.code, d))}</td>
         <td>${flow(a?.[5])}<small>${a?.[5] != null ? m.flow : ''}</small></td><td>${ratio(a?.[4])}</td><td>${a?.[3].toFixed(2) ?? '—'}</td></tr>`;
     });
-    $('profile').innerHTML = `<div class="actions"><h2>${esc(r.name)}<small>${r.code.slice(2)} · ${esc(r.ind || '行业不明')}</small></h2>${toggle}
+    $('profile').innerHTML = `<div class="actions"><h2>${esc(r.name)}<small>${r.code.slice(2)} · ${esc(r.ind || '行业不明')} · ${day}</small></h2>${toggle}
       <a href="个股分析.html#${r.code}" data-v="个股分析" data-stock="${r.code}">个股分析</a>
-      <a class="local" href="决策.html#overview/${r.code}">打开决策分析</a>${day !== days.at(-1) ? '<span>分析页使用最新行情</span>' : ''}</div>
+      <a class="local" href="决策.html#overview/${r.code}">打开决策分析</a>${day !== days.at(-1) ? '<span>个股分析和决策使用最新行情</span>' : ''}</div>
       ${stats([['收盘', r.close.toFixed(2)], ['当日涨幅', pct(r.pct)], ['五日涨幅', pct(trend?.recent)], ['主力净额', flow(r.net)]])}
       ${setupDetail(r)}${horizons(r, trend)}
       ${industry ? `<p class="note">${esc(r.ind)} · ${industry.up}/${industry.n} 家上涨，行业中位数（含本股）${pct(industry.mid)} · ${industrySource()}</p>` : ''}
@@ -573,18 +578,21 @@
   });
   $('day').innerHTML = $('start').innerHTML = [...days].reverse().map(option).join('');
   $('start').value = days.filter(d => dates.indexOf(d) + 3 < dates.length).at(-1) || days[0];
-  setDay(days.at(-1));
   refreshSaved();
-  function directStock() {
-    const code = location.hash.match(/^#stock\/(s[hz]\d{6})$/)?.[1];
-    if (!code) return false;
+  function openRoute() {
+    const [view, value, date] = location.hash.slice(1).split('/');
+    const stock = view === 'stock' && validCode(value);
+    const wanted = stock ? date : ['finder','rotation'].includes(view) ? value : '';
+    const expired = wanted && !days.includes(wanted);
     back = null;
-    active = code;
+    active = stock && !expired ? value : '';
     $('search').value = '';
-    switchTo('stock');
-    if ($('profile').getBoundingClientRect().top > innerHeight / 2) $('profile').scrollIntoView({block:'start'});
-    return true;
+    setDay(!expired && wanted || days.at(-1));
+    switchTo(active ? 'stock' : view === 'rotation' ? 'rotation' : 'finder');
+    if (expired) $('coverage').textContent = `该研究日不在回看范围，已返回 ${day}，请重新选择。`;
+    if (view === 'width-panel') $('width-panel').open = true;
+    if (active && $('profile').getBoundingClientRect().top > innerHeight / 2) $('profile').scrollIntoView({block:'start'});
   }
-  window.addEventListener('hashchange', directStock);
-  if (!directStock()) switchTo(mode);
+  window.addEventListener('hashchange', openRoute);
+  openRoute();
 })();

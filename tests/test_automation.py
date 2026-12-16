@@ -17,6 +17,32 @@ def local(tmp_path,monkeypatch):
     return tmp_path
 
 
+def test_decision_page_checks_feed_and_minute_values_not_only_date_and_version(local):
+    day, code, version = '2026-12-16', 'sh600000', 'abcdef123456'
+    feed = dict(updated=day+'T16:35')
+    table = dict(title='当日盘中快照', rows=[['5 分钟', 1, '09:30–09:35', '+0.00%', '0.00%', '15'],
+                                         *[[f'{n} 分钟', 0, '待积累', '—', '—', '—'] for n in (15, 30, 60)]])
+    details = {code: {'tables': [table]}}
+    page = dict(day=day, stocks={code:{}}, feed=feed, insights={'trend': {'byCode': details}})
+    csv = 'day,code,minute,price,delta_volume,interval_issue\n' + ''.join(
+        f'{day},{code},09:{minute},10,3,\n' for minute in range(30, 36))
+    daily._write_text(csv,local/'minute'/day/'detail.csv')
+
+    def verify():
+        html = f'{day} 收盘 {version} 自动研究记录<script id="desk-data">{json.dumps(page)}</script>'
+        daily._write_text(html,paths.REPORTS/'决策.html')
+        return auto._decision_page(day,version,feed)[0]
+
+    assert verify()
+    page['feed'] = dict(updated=day+'T15:40')
+    assert not verify()
+    page['feed'] = feed
+    table['rows'][0][-1] = '14'
+    assert not verify()
+    details[code]['tables'].clear()
+    assert not verify()
+
+
 def test_same_date_does_not_approve_wrong_equity_and_early_plan(local):
     day = '2026-12-15'
     root = local/'decision'/'D1'

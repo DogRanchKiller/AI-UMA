@@ -38,7 +38,7 @@
   }
   function updateClock() {
     const now = Date.now(), bj = new Date(now + 8*3600000).toISOString();
-    $('sampling').textContent = sampling(now);
+    $('sampling').textContent = minute ? `回看 ${minute} · 以下为该分钟的新变化和持续缺数。` : sampling(now);
     for (const [i, el] of $('preview').querySelectorAll('small').entries()) {
       const p = day.previews[i];
       const current = day === days[0] && !day.reconstructed && day.day === bj.slice(0,10) &&
@@ -70,6 +70,9 @@
   function render(more=false) {
     limit = more === true ? limit+30 : 30;
     const tag = $('category').value, q = $('search').value.trim().toUpperCase();
+    // 筛选仅随本标签的刷新和返回保留，不写入已读账本或分享地址。
+    const hash = minute || day !== days[0] ? '#'+day.day+(minute ? '/'+minute : '') : '';
+    history.replaceState({tag, query:$('search').value, unread:$('unread').checked}, '', hash || location.href.split('#')[0]);
     $('reset').hidden = !minute && !q && tag === '全部' && !$('unread').checked;
     filtered = day.rows.filter(r => (!minute || r.at.slice(0,5) === minute || continues(r, minute)) && (tag === '全部' || r.tags.includes(tag)) &&
       (!$('unread').checked || !read.has(readKey(r))) && (r.title+(r.code || '')).toUpperCase().includes(q));
@@ -84,7 +87,7 @@
   function changeDay() {
     day = days[$('date').selectedIndex];
     read = new Set(saved[day.day]);
-    $('asof-note').textContent = `腾讯 · 北京时间 ${day.day} ${day.through} 档`+(day.reconstructed ? ' · 旧档回放' : '');
+    $('asof-note').textContent = `腾讯 · 北京时间 ${day.day} · 记录截至 ${day.through}`+(day.reconstructed ? ' · 旧档回放' : '');
     $('radar').href = '盘中跟踪.html#'+day.day;
     const gaps = day.rows.filter(r => r.slots > 1);
     const times = new Set(day.rows.map(r => r.at.slice(0,5)));
@@ -94,7 +97,10 @@
     }
     $('minute').replaceChildren(new Option('全部',''));
     for (const time of [...times].sort().reverse()) $('minute').add(new Option(time,time));
-    if (!times.has(minute)) minute = '';
+    if (minute && !times.has(minute)) {
+      minute = '';
+      $('asof-note').textContent += ' · 该分钟没有可回看的记录，已取消分钟筛选';
+    }
     $('minute').value = minute;
     $('preview').innerHTML = day.previews.map(p => {
       const tags = p.text.split('有变化')[0];
@@ -107,16 +113,22 @@
     render();
   }
   days.forEach(d => $('date').add(new Option(d.day,d.day)));
-  const [date, hm] = location.hash.slice(1).split('/');
-  const match = days.find(d => d.day === date);
-  if (match) {
-    $('date').value = date;
-    minute = hm || '';
+  function openRoute() {
+    const [date, hm] = location.hash.slice(1).split('/');
+    const match = days.find(d => d.day === date);
+    const state = match || !date ? history.state : null;
+    $('date').value = (match || days[0]).day;
+    minute = match && hm || '';
+    $('category').value = state?.tag || '全部';
+    $('search').value = state?.query || '';
+    $('unread').checked = !!state?.unread;
+    changeDay();
+    if (date && !match) $('asof-note').textContent += ' · 链接日期不在回看范围，显示最近一档';
   }
-  $('date').onchange = () => { minute = ''; location.replace('#'+$('date').value); changeDay(); };
+  $('date').onchange = () => { minute = ''; changeDay(); };
   function selectMinute(time) {
     $('minute').value = minute = time;
-    location.replace('#'+day.day+(time ? '/'+time : ''));
+    updateClock();
     render();
   }
   $('minute').onchange = () => selectMinute($('minute').value);
@@ -148,7 +160,8 @@
   }, true);
   $('mark').onclick = () => { mark(filtered); render(); };
   $('refresh').onclick = () => location.reload();
-  changeDay();
+  window.addEventListener('hashchange', openRoute);
+  openRoute();
   setInterval(updateClock, 30000);
   window.addEventListener('pageshow', updateClock);
 })();

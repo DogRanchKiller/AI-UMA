@@ -305,13 +305,40 @@ def _local_pages(day, feed, check):
             check(name+'页',False,'页面或对应原档缺失、无效')
 
 
+def _decision_page(day, version, feed):
+    from . import lens_trend
+
+    try:
+        html = (paths.REPORTS/'决策.html').read_text(encoding='utf8')
+        data = _embedded(html, 'desk-data')
+        if (data['day'] != day or f'{day} 收盘' not in html or not version or version[:12] not in html
+                or '自动研究记录' not in html or not data['stocks']):
+            return False, '行情日期、研究版本或记录不符'
+        stamp = decision_feed.batch_time(feed.get('updated'))
+        if not stamp or str(stamp.date()) != day or data['feed'].get('updated') != feed['updated']:
+            return False, '缺当日补数或页面仍使用旧批次'
+        if day < MINUTE_START:
+            return True, f'补数 {stamp:%H:%M}'
+        if not (paths.DATA/'minute'/day/'detail.csv').is_file():
+            return False, '缺分钟明细，无法核对盘中区间'
+        expected = lens_trend._minute_rows(day, data['stocks'])
+        details = data['insights']['trend']['byCode']
+        actual = {code: table['rows'] for code, item in details.items() for table in item['tables']
+                  if table['title'] == '当日盘中快照'}
+        if actual != expected:
+            return False, f'盘中区间与分钟明细不符，页面 {len(actual)} 只，原档 {len(expected)} 只'
+        return True, f'补数 {stamp:%H:%M}，盘中区间 {len(actual)} 只与原档一致'
+    except (OSError, ValueError, IndexError, KeyError, TypeError, AttributeError):
+        return False, '决策页或研究明细缺失、无效'
+
+
 def _page_ok(name, day, version):
+    if name == '决策':
+        return _decision_page(day, version, decision_feed.read(day))[0]
     try:
         html = (paths.REPORTS/f'{name}.html').read_text(encoding='utf8')
         if name == '最新':
             return _recap_ok(day, html)
-        if name == '决策':
-            return (f'{day} 收盘' in html and bool(version) and version[:12] in html and '自动研究记录' in html)
         if name in ('盘中','明日','因子研究'):
             key = {'盘中':'page-data','明日':'rc-data','因子研究':'factor-data'}[name]
             payload = _embedded(html,key)
@@ -551,8 +578,9 @@ def inspect_day(day):
         check('分钟采样与核对',minute.get('day') == day and minute.get('valid',0)>0 and not minute.get('market_issue')
               and minute.get('valid') == minute.get('expected') and not minute.get('missing_slots'),detail)
     _local_pages(day,feed,check)
-    for name in ('最新','明日','发现','历史','盘中','因子研究','模拟','决策'):
+    for name in ('最新','明日','发现','历史','盘中','因子研究','模拟'):
         check(name+'页',_page_ok(name,day,lab.get('version','')))
+    check('决策页',*_decision_page(day,lab.get('version',''),feed))
     check('因子前向',*_forward_check(day))
     check('首页行业前向',*focus_forward.check(day))
     check('短线三项前向',*p0_forward.check(day))

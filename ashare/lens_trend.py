@@ -386,11 +386,12 @@ def build(data, desk):
         overhead = data.get('desk', {})
         wall = overhead.get('overhead', {}).get(code) if overhead.get('day') == day else None
         detail['tables'].append(_indicators(bars, market_return, vwaps.get(code), wall))
-        if code in minutes:
-            detail['tables'].append(dict(title='当日盘中快照', columns=['区间', '完整区间数', '最近区间', '首尾涨跌', '快照振幅', '增量（手）'],
-                                         rows=minutes[code], note='各时段从首档对齐，仅用区间内逐分钟连续有效的报价和增量。快照振幅只反映采到的价格。'))
-        else:
+        if code not in minutes:
             detail['notes'].append('盘中 5、15、30、60 分钟连续快照待积累。')
+    # 分钟原档独立于复权日线；缺日线的股票仍应展示已经计入汇总的区间。
+    for code, rows in minutes.items():
+        by_code[code]['tables'].append(dict(title='当日盘中快照', columns=['区间', '完整区间数', '最近区间', '首尾涨跌', '快照振幅', '增量（手）'],
+                                            rows=rows, note='各时段从首档对齐，仅用区间内逐分钟连续有效的报价和增量。快照振幅只反映采到的价格。'))
     measured = len(stocks) - counts[STAGES[0]]
     return dict(title=f'{measured:,} 只可核日线阶段', summary=f'{day} 收盘，{counts[STAGES[4]]} 只突破前 20 日高点，{counts[STAGES[5]]} 只回踩守住，{counts[STAGES[6]]} 只突破失败。',
                 metrics=[['股票数', f'{len(stocks):,}'], ['日线阶段待积累', str(counts[STAGES[0]])],

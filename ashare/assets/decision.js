@@ -185,7 +185,9 @@
       const active = a === selected;
       $(a.dataset.view).hidden = !active || summary;
       if (active) a.setAttribute('aria-current','page'); else a.removeAttribute('aria-current');
-      a.href = a.dataset.view === 'overview' ? '#overview' : a.dataset.view === 'insights' ? '#insights' : `#${a.dataset.view}/${desk.code}`;
+      if (a.dataset.view === 'overview') a.href = '#overview';
+      else if (a.dataset.view === 'insights') a.href = valid(target) ? `#insights/${target}/trend` : '#insights';
+      else a.href = `#${a.dataset.view}/${desk.code}`;
     }
     if (first || desk.code !== prev || (desk.view === 'overview' && !summary)) {
       stockHeader();
@@ -226,7 +228,10 @@
   $('desk-search').onsubmit = e => {
     e.preventDefault();
     const hits = search();
-    if (hits.length) choose(hits.find(c => stocks[c].name === query.value.trim()) || hits[0]);
+    const term = query.value.trim().toLowerCase();
+    const exact = hits.find(c => c === term || c.slice(2) === term || stocks[c].name.toLowerCase() === term);
+    if (exact || hits.length === 1) choose(exact || hits[0]);
+    else if (hits.length) results.insertAdjacentHTML('afterbegin', `<p>匹配 ${hits.length} 只，请选择股票或补全代码。</p>`);
   };
   document.addEventListener('keydown', e => { if (e.key === 'Escape') results.hidden = true; });
   document.addEventListener('click', e => {

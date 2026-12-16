@@ -115,10 +115,11 @@
 .discover .tbl th:not(:first-child){scroll-snap-align:end}
 .discover .company small,.discover #cases td:last-child{word-break:keep-all}
 .discover td span{white-space:nowrap}}
-@container (max-width:339px){
+@container (max-width:389px){
 .discover table{--fit:2}
-.discover #results table:has(.setup-labels){--lead:96px}
-.discover #results .setup-labels{min-width:calc((100cqi - var(--lead))/2);white-space:normal;overflow-wrap:anywhere}}
+.discover #results table:has(.setup-labels){--lead:96px}}
+@container (max-width:710px){
+.discover #results .setup-labels{min-width:calc((100cqi - var(--lead))/var(--fit));white-space:normal;overflow-wrap:anywhere}}
 @container (min-width:432px){.discover table{--fit:4}}
 @container (min-width:512px){.discover table{--fit:5}}
 @container (min-width:600px){.discover #sectors table{--fit:6}}

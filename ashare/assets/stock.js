@@ -223,9 +223,15 @@
     if (host.isConnected) $('export-stock').disabled = false;
   }
 
+  function syncLocation(code) {
+    if (window === window.top && location.hash !== (code ? '#'+code : '')) {
+      history.replaceState(null, '', code ? '#'+code : location.href.split('#')[0]);
+    }
+  }
+
   function show(code) {
     const q = stocks[code];
-    if (window === window.top && location.hash !== '#'+code) history.replaceState(null, '', '#'+code);
+    syncLocation(code);
     selected = code;
     matches.replaceChildren();
     query.value = q.name;
@@ -311,10 +317,11 @@
     if (submit && (exact || found.length === 1)) {
       const code = exact || found[0];
       if (selected !== code) show(code);
-      else { query.value = stocks[code].name; matches.replaceChildren(); output.hidden = false; }
+      else { syncLocation(code); query.value = stocks[code].name; matches.replaceChildren(); output.hidden = false; }
       query.blur();
       return;
     }
+    syncLocation('');
     output.hidden = true;
     if (term && !found.length) {
       matches.textContent = '未找到当日有效主板行情，请换用六位代码或名称。';

@@ -10,19 +10,24 @@
   const names = {个股分析:'个股分析', 行情问答:'行情问答', 盘中跟踪:'盘中跟踪', 消息中心:'消息中心', 自动运行:'自动运行',
     明日:'明日候选', 决策:'投资决策', 模拟:'模拟账户', 体检:'名单体检', 规则:'规则实验', 因子:'因子研究'};
   const wide = matchMedia('(min-width:800px)');
+  const daily = new Set(['个股分析', '消息中心', '决策']);
   function group() {
-    for (const link of views.querySelectorAll(':scope > a')) {
+    for (const link of views.querySelectorAll('a[data-v]')) {
       const name = names[link.dataset.v];
       if (!name) continue;
-      link.textContent = name;
-      tools.append(link);
+      if (link.textContent !== name) link.textContent = name;
+      const direct = wide.matches && daily.has(link.dataset.v);
+      if (direct && link.parentElement !== views) views.insertBefore(link, extra);
+      if (!direct && link.parentElement !== tools) tools.append(link);
     }
     extra.hidden = !tools.querySelector(document.documentElement.classList.contains('embed') ? 'a:not(.local)' : 'a');
     extra.classList.toggle('current', !!tools.querySelector('[aria-current=page]'));
   }
   views.append(extra);
-  group();
-  const layout = () => { extra.open = wide.matches && extra.classList.contains('current'); };
+  const layout = () => {
+    group();
+    extra.open = wide.matches && extra.classList.contains('current');
+  };
   layout();
   wide.addEventListener('change', layout);
   // 线上路由会补齐旧存档缺少的链接，并在外层切换当前页。
@@ -93,6 +98,38 @@
       const nodes = [];
       for (let el = heading.nextElementSibling; el && el.tagName !== 'H2'; el = el.nextElementSibling) nodes.push(el);
       fold(heading, nodes);
+    }
+    const checks = doc.querySelector('.audit-checks');
+    if (checks) {
+      const rows = [...checks.querySelectorAll('tbody tr')];
+      const pending = rows.filter(row => row.cells[1].textContent === '待核');
+      const heading = checks.closest('details').querySelector('summary h2');
+      const count = document.createElement('small');
+      count.textContent = `已核 ${rows.length - pending.length} / ${rows.length}`;
+      heading.append(count);
+      if (pending.length) {
+        const filter = document.createElement('button');
+        filter.className = 'more';
+        filter.textContent = `只看待核 ${pending.length} 项`;
+        filter.setAttribute('aria-pressed', 'false');
+        filter.onclick = () => {
+          const on = filter.getAttribute('aria-pressed') !== 'true';
+          filter.setAttribute('aria-pressed', String(on));
+          for (const row of rows) row.hidden = on && !pending.includes(row);
+          checks.closest('details').open = true;
+          checks.closest('details').scrollIntoView({block:'start'});
+          filter.focus({preventScroll:true});
+        };
+        checks.before(filter);
+        const jump = document.createElement('button');
+        jump.className = 'more';
+        jump.textContent = '查看待核明细';
+        jump.onclick = () => {
+          filter.setAttribute('aria-pressed','false');
+          filter.click();
+        };
+        doc.querySelector('p').after(jump);
+      }
     }
   }
   // 页内链接、浏览器前进后退、线上 srcdoc 都要先展开目标，再定位。

@@ -3,8 +3,19 @@
 for (const link of document.querySelectorAll('#mood [data-shortcut]')) {
   const page = document.querySelector(`.views a[data-v="${link.dataset.shortcut}"]`);
   if (!page) continue;
-  link.href = page.getAttribute('href');
+  link.href = page.getAttribute('href') + ({决策:'#risk', 发现:'#width-panel'}[link.dataset.shortcut] || '');
   link.hidden = link.parentElement.hidden = false;
+}
+
+// 晚间补充只出现在最新版。保留当晚的原文和个股链接，先露出观察对象。
+const sector = document.querySelector('#mood .sf-title')?.parentElement;
+if (sector) {
+  const panel = document.createElement('details'), title = document.createElement('summary');
+  const names = [...sector.querySelectorAll('.sf-pick b')].map(b => b.textContent.split(' · ')[0]);
+  panel.className = 'sector-more';
+  title.textContent = ['行业资金与趋势观察', ...names].join(' · ');
+  panel.append(title, sector);
+  document.querySelector('#mood .focus-industries').after(panel);
 }
 
 document.addEventListener('click', e => {
@@ -557,6 +568,11 @@ function setFilter(k, v) {
   applyLists();
 }
 
+function resetFilters() {
+  for (const key of ['ind', 'flow', 'q']) LT.querySelector('[data-f=' + key + ']').value = F[key] = '';
+  applyLists();
+}
+
 if (LT) {
   LT.addEventListener('click', e => {
     if (e.target.closest('.industry-clear')) {
@@ -566,8 +582,7 @@ if (LT) {
     const t = e.target.closest('[data-tab]');
     if (t) { F.tab = t.dataset.tab; applyLists(); }
     if (e.target.closest('[data-f=reset]')) {
-      for (const key of ['ind', 'flow', 'q']) { F[key] = ''; LT.querySelector('[data-f=' + key + ']').value = ''; }
-      applyLists();
+      resetFilters();
       LT.querySelector('[data-f=q]').focus();
     }
     if (e.target.closest('[data-f=copy]')) copyCodes();
@@ -619,7 +634,7 @@ document.addEventListener('click', e => {
   const jump = e.target.closest('button[data-jump]');
   if (jump && LT) {
     F.tab = jump.dataset.jump;
-    applyLists();
+    resetFilters();
     document.getElementById('t-' + F.tab).focus({preventScroll: true});
     document.getElementById('lists').scrollIntoView({block: 'start'});
     return;

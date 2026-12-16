@@ -269,7 +269,7 @@ def market_section(title, rows):
 
 
 def _hero(s: dict, ladder: pd.DataFrame, trend: list[dict], lists: dict | None = None) -> str:
-    """收盘先看行业方向和接力情绪，市场读数按需展开。"""
+    """首屏同时给出涨跌分布、四榜和行业入口，口径与历史读数按需展开。"""
     cls = MOOD_CLASS.get(s['mood'], '')
     basis = []
     if s.get('y_zt'):
@@ -306,7 +306,12 @@ def _hero(s: dict, ladder: pd.DataFrame, trend: list[dict], lists: dict | None =
     amount = report.amount_text(s, trend)
     updown = ('上涨 / 下跌', f'<span class="up">{s["up"]}</span> / <span class="down">{s["down"]}</span>'
               if s.get('up') is not None and s.get('down') is not None else '—', amount)
-    kpis = [('涨停', f'<span class="up">{s["zt"]}</span>', zb),
+    counts = [('up', '上涨', 'up'), ('down', '下跌', 'down'), ('zt', '涨停', 'up'), ('zb', '炸板', ''), ('dt', '跌停', 'down')]
+    stats = ''.join(f'<div><span>{label}</span><b class="{color}">{s[key] if s.get(key) is not None else "—"}</b></div>'
+                    for key, label, color in counts)
+    missing = '、'.join(label for key, label, _ in counts if s.get(key) is None)
+    gap = f'<p class="note">{missing}家数没取到</p>' if missing else ''
+    kpis = [('涨停', f'<span class="up">{s["zt"]}</span>' if s.get('zt') is not None else '—', zb),
             ('跌停', *dt),
             ('晋级率', report._rate(s.get('y_promote')), f"首板晋级 {report._rate(s.get('y_first_promote'))}"),
             ('最高板', f"{s['top_boards']} 板" if s['top_boards'] else '—', '、'.join(top) or '今天没有连板')]
@@ -322,11 +327,12 @@ def _hero(s: dict, ladder: pd.DataFrame, trend: list[dict], lists: dict | None =
         breadth = (f'<div class="breadth-strip" aria-hidden="true"><i class="up" style="flex:{s["up"]}"></i>'
                    f'<i class="down" style="flex:{s["down"]}"></i></div>')
     return (f'<section id="mood" class="hero" aria-label="收盘方向"><div class="focus-title">短线观察{mood}</div>{relay.MARKET_SLOT}'
-            f'<div class="focus-industries">{hottest}</div>{web_factors.direction(s["day"])}'
+            f'<div class="close-stats">{stats}</div>{breadth}{gap}{_jump(lists)}'
+            f'<div class="focus-industries">{hottest}</div>'
             '<div class="close-tools"><details class="market-more"><summary>市场概况</summary>'
-            f'<div class="mood">{idx}</div><div class="kpis">{cells}</div>{breadth}'
+            f'<div class="mood">{idx}</div><div class="kpis">{cells}</div>'
             f'<dl>{"".join(basis)}</dl><a href="#notes">怎么判断</a>'
-            f'{_days(trend, s["day"])}{_jump(lists)}</details>'
+            f'{_days(trend, s["day"])}{web_factors.direction(s["day"])}</details>'
             '<div class="recap-research local" hidden><a data-shortcut="明日" hidden>明日候选</a>'
             '<a data-shortcut="决策" hidden>仓位试算</a><a data-shortcut="发现" hidden>市场宽度</a></div></div></section>')
 
