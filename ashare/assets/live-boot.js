@@ -273,8 +273,11 @@ async function route() {
   $('main').hidden = v !== '盘中';
   view.hidden = v === '盘中';
   document.title = v;
-  if (v === '盘中') return;
-  if (S.view === v && !S.pagesStale && !f.hidden) return;     // iframe 里就是这一页
+  if (v === '盘中') { briefView(); return; }
+  if (S.view === v && !S.pagesStale && !f.hidden) {
+    if (v === '个股分析' && f.dataset.stock) f.contentWindow.dispatchEvent(new Event('hashchange'));
+    return;
+  }
   // iframe 里的页面自带栏目，显示时铺满窗口；取数中或取不到时让出外层的栏目，好切到别处
   const frame = on => { f.hidden = !on; view.classList.toggle('wait', !on); };
   const fail = text => {

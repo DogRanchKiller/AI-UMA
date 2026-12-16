@@ -16,7 +16,7 @@ from datetime import date, datetime, time, timedelta
 
 import pandas as pd
 
-from . import (advice, bars, board, duel, frozen, live, online, paths, patterns, recap, recommend, regime, relay, report, rules,
+from . import (advice, bars, board, brief, duel, frozen, live, online, paths, patterns, recap, recommend, regime, relay, report, rules,
                industry_flow, market_read, run_status, sources, themes, track, trend, user_picks, web, web_history, web_recommend)
 from .run_status import status
 from .net import MarketRedirect, repair_deadline
@@ -997,6 +997,11 @@ def write_local_live(data: dict) -> None:
             log(f'盘中计划核验缺档：{exc}')
             plans = dict(day=data['day'], issue='原计划或行情档无法读取')
         market = sources.saved_table(paths.day_dir(data['day']) / 'market.csv', require_date=True)
+        if market is not None and {'preclose', 'close', 'volume'} <= set(market) and datetime.now().hour >= 15:
+            try:
+                brief.record(data.get('brief'), market, _write_text, date.today())
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                log(f'简报事后对照缺档：{exc}')
         if market is not None and {'low', 'close', 'volume', 'name'} <= set(market):
             for col in ('low', 'close', 'volume'):
                 market[col] = pd.to_numeric(market[col], errors='coerce')
@@ -1109,7 +1114,7 @@ def live_data(pages=None) -> dict:
         {'code': r.code, 'name': r.name, 'list': r.list, 'boards': int(r.boards) if r.boards == r.boards else 0,
          'close': _plain(round(float(r.close), 2)),
          'amount': _plain(float(getattr(r, 'amount', 'nan'))),     # 成交额（元），盘中页 9:25 算竞价成交占比
-         **{k: _plain(getattr(r,k,None)) or '' for k in ('reason','top_concept')}} for r in picks.itertuples()]
+         **{k: _plain(getattr(r,k,None)) or '' for k in ('reason','top_concept','industry')}} for r in picks.itertuples()]
     spec = frozen.load()
     summary = days[-1] if days else {}
     for item in lists:
@@ -1120,6 +1125,7 @@ def live_data(pages=None) -> dict:
     payload = json.dumps(pages, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
     version = hashlib.sha256(payload).hexdigest()[:16] if pages else ''
     return {'day': day, 'pages_v': version, 'made': f'{datetime.fromtimestamp(f.stat().st_mtime):%m-%d %H:%M}' if picks is not None else '',
+            'brief': brief.build(day, lists, summary, pages.get('个股分析', '')),
             'lists': lists, 'days': [{k: _plain(s.get(k)) for k in LIVE_SUMMARY} for s in days], 'notes': _notes()}
 
 

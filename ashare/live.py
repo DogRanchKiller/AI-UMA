@@ -96,7 +96,7 @@ WATCH = """<section id="watch" aria-labelledby="watch-title">
 <p id="watch-receipt" role="status"></p><div class="plan-review" id="watch-plans" hidden></div></div></section>
 """
 
-HEADER = ('<header class="top"><div><h1>盘中</h1></div><p class="meta">{meta}</p></header>\n')
+HEADER = ('<header class="top"><div><h1 id="brief-title">每日简报</h1></div><p class="meta">{meta}</p></header>\n')
 
 GATE = """<form id="gate" class="panel gate" hidden><h2>沪深主板</h2>
 <p class="muted">输入密码查看盘中行情和复盘。解锁后这台设备会记住。</p>
@@ -104,7 +104,17 @@ GATE = """<form id="gate" class="panel gate" hidden><h2>沪深主板</h2>
 <button type="submit" id="pw-go" class="btn">打开</button></div><p id="gate-msg" class="gate-msg" role="alert"></p></form>
 """
 
-BODY = """<div id="status" class="status idle"><span class="dot" aria-hidden="true"></span><span id="status-text">正在取数…</span>
+BODY = """<section id="brief" aria-label="每日简报" hidden>
+<p id="brief-lead"></p><div id="brief-alert" role="status"></div>
+<div class="brief-tabs" role="group" aria-label="观察方向">
+<button type="button" data-kind="short" aria-pressed="true">短线强势</button>
+<button type="button" data-kind="pull" aria-pressed="false">回调突破</button>
+<button type="button" data-kind="trend" aria-pressed="false">趋势波段</button>
+<button type="button" data-kind="value" aria-pressed="false">中长期价值</button></div>
+<p id="brief-count"></p><div class="panel" id="brief-groups"></div>
+<button type="button" id="brief-more" aria-expanded="false" aria-controls="brief-groups" hidden></button>
+<p id="brief-rule"></p></section>
+<div id="status" class="status idle"><span class="dot" aria-hidden="true"></span><span id="status-text">正在取数…</span>
 <span id="status-at" class="at"></span><button type="button" id="refresh" class="btn">现在刷新</button><ul id="status-errs" hidden></ul></div>
 <noscript><p class="warn">这个页面要在浏览器里开着 JavaScript 才能取数。</p></noscript>
 <section id="now"><h2><span id="now-title">现在的盘面</span><small>只描述盘面，不是买卖信号</small></h2>
@@ -143,6 +153,7 @@ def page(data: dict | None = None, online: bool = False) -> str:
                                + json.dumps(data, ensure_ascii=False).replace('<', '\\u003c') + '</script>\n')
     cfg = {**CFG, 'online': online, **({'shell': SHELL_SLOT} if online else {})}
     toc = TOC if online else (TOC[0], ('watch', '盘中变化'), *TOC[1:])
+    toc = (('brief', '行业观察'), *toc)
     body = BODY.replace('{links}', links)
     if not online:
         body = body.replace('<section id="comments"', WATCH + '<section id="comments"')
@@ -174,12 +185,12 @@ SCRIPT_FETCH = assets.text('live-fetch.js')
 
 SCRIPT_JUDGE = assets.text('live-judge.js')
 
-SCRIPT_VIEW = assets.text('live-view.js')
+SCRIPT_VIEW = assets.text('live-view.js') + assets.text('daily-change.js') + assets.text('live-brief.js')
 
 SCRIPT_BOOT = assets.text('live-boot.js')
 
 SCRIPT = SCRIPT_FETCH + SCRIPT_JUDGE + SCRIPT_VIEW + SCRIPT_BOOT
-LOCAL_SCRIPT = (SCRIPT_FETCH + SCRIPT_JUDGE + SCRIPT_VIEW + assets.text('daily-change.js')
+LOCAL_SCRIPT = (SCRIPT_FETCH + SCRIPT_JUDGE + SCRIPT_VIEW
                 + assets.text('watch-change.js') + assets.text('plan-review.js') + assets.text('live-watch.js') + SCRIPT_BOOT)
 
 CSS = assets.text('live.css')

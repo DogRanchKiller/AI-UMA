@@ -7,18 +7,29 @@
   extra.className = 'more-views';
   extra.innerHTML = '<summary>更多</summary><div class="tool-list"></div>';
   const tools = extra.lastElementChild;
-  const names = {个股分析:'个股分析', 行情问答:'行情问答', 盘中跟踪:'盘中跟踪', 消息中心:'消息中心', 自动运行:'自动运行',
+  const names = {盘中:'简报', 历史:'历史', 个股分析:'个股分析', 行情问答:'行情问答', 盘中跟踪:'盘中跟踪', 消息中心:'消息中心', 自动运行:'自动运行',
     明日:'明日候选', 决策:'投资决策', 模拟:'模拟账户', 体检:'名单体检', 规则:'规则实验', 因子:'因子研究'};
   const wide = matchMedia('(min-width:800px)');
-  const daily = new Set(['个股分析', '消息中心', '决策']);
+  const home = views.querySelector('a[data-v="盘中"]');
+  if (home) views.prepend(home);
+  const folders = new Map();
+  for (const [title, pages] of [['跟踪与回看', ['消息中心','盘中跟踪','历史','行情问答']],
+                                ['深入研究', ['明日','决策','因子','规则']],
+                                ['检验与运行', ['模拟','体检','自动运行']]]) {
+    const section = document.createElement('div');
+    section.className = 'tool-group';
+    section.setAttribute('role', 'group');
+    section.setAttribute('aria-label', title);
+    tools.append(section);
+    for (const page of pages) folders.set(page, section);
+  }
   function group() {
     for (const link of views.querySelectorAll('a[data-v]')) {
       const name = names[link.dataset.v];
       if (!name) continue;
       if (link.textContent !== name) link.textContent = name;
-      const direct = wide.matches && daily.has(link.dataset.v);
-      if (direct && link.parentElement !== views) views.insertBefore(link, extra);
-      if (!direct && link.parentElement !== tools) tools.append(link);
+      const folder = folders.get(link.dataset.v);
+      if (folder && link.parentElement !== folder) folder.append(link);
     }
     extra.hidden = !tools.querySelector(document.documentElement.classList.contains('embed') ? 'a:not(.local)' : 'a');
     extra.classList.toggle('current', !!tools.querySelector('[aria-current=page]'));
@@ -72,7 +83,7 @@
   if (!box) return;
   const secondary = {
     复盘: 'ladder fate relay hot trend rules track notes',
-    盘中: 'list links notes',
+    盘中: 'now flow pools list links notes',
     明日: 'audit env why track ledger notes',
     历史: 'duel mine links status',
     因子: 'market library combos attribution method',

@@ -9,6 +9,33 @@ body:has(#gate:not([hidden])) :is(.site,#main>.top){display:none}
 #main .gate input,#main .gate button{min-height:44px;font-size:16px}
 #main .gate-msg:empty{display:none}
 #app h2{margin-bottom:10px}
+#brief{margin-top:12px}
+#brief-lead{font-size:16px;margin:0 0 16px;line-height:1.65}
+#brief-alert:not(:empty){padding:10px 14px;margin:0 0 16px;background:var(--mid-bg);border-radius:var(--r);font-size:14px}
+#brief-alert p{margin:3px 0}
+#brief-alert summary{cursor:pointer;line-height:44px}
+.brief-tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:2px;background:var(--fill);padding:3px;border-radius:var(--r)}
+#brief button{font:inherit;border:0;background:transparent;cursor:pointer;min-height:44px;color:var(--text);padding:0 2px;border-radius:var(--r2)}
+#brief button[aria-pressed=true]{font-weight:650;background:var(--sel);box-shadow:0 1px 4px var(--line2)}
+#brief-count,#brief-rule{font-size:13px;color:var(--text2);margin:10px 2px}
+#brief-groups{padding:0 16px}
+#brief-groups details+details,.brief-stock{border-top:1px solid var(--hair)}
+#brief-groups summary{display:flex;align-items:center;gap:10px;min-height:51px;list-style:none;cursor:pointer}
+#brief-groups summary::-webkit-details-marker{display:none}
+#brief-groups summary strong{font-weight:560;margin-right:auto}
+#brief-groups summary span,.brief-stock small,.brief-stock p{font-size:13px;color:var(--text2);font-weight:400}
+#brief-groups summary b{white-space:nowrap;font-size:14px;font-weight:500;color:var(--accent)}
+#brief-groups summary::after{content:'';width:7px;height:7px;flex:none;border:solid var(--text3);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);margin-right:3px}
+#brief-groups details[open]>summary::after{transform:rotate(45deg)}
+.brief-stock{display:flex;align-items:center;flex-wrap:wrap;gap:0 8px;padding:0 0 10px 12px}
+.brief-stock a,.brief-stock>b{font-weight:550;line-height:44px;margin-right:auto}
+.brief-stock a{color:var(--accent)}
+.brief-stock>span{font-size:13px}
+.brief-stock p{margin:0;flex-basis:100%}
+#brief #brief-more{display:block;color:var(--accent);font-size:14px;width:100%}
+#brief #brief-more:not([hidden])+#brief-rule{margin-top:0}
+@media(max-width:480px){.brief-tabs{font-size:13px}#brief-groups{padding:0 12px}.brief-stock{padding-left:6px}#brief-lead{font-size:15px}}
+@media(max-width:350px){.brief-tabs{grid-template-columns:repeat(2,1fr)}}
 #app .close-stats{padding:16px 18px}
 .close-links{display:flex;justify-content:space-between;padding:0 18px;font-size:14px}
 .close-links a,.comments summary{line-height:44px;color:var(--accent);cursor:pointer;font-size:14px}

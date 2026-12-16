@@ -310,7 +310,7 @@ function tick() {
   const now = Date.now(), clock = bj(now), marketOpen = Object.keys(LOADERS).some(k => S[k].day === clock.day);
   if (S.book) bookBox();
   const minute = Math.floor(now / MIN);
-  if (minute !== S.statusMinute) { S.statusMinute = minute; statusBox(); S.watch?.render(); }
+  if (minute !== S.statusMinute) { S.statusMinute = minute; statusBox(); S.watch?.render(); briefView(); }
   if (marketOpen && ['am','pm'].includes(phase(clock))) {
     for (const k in LOADERS) {
       const s = S[k];

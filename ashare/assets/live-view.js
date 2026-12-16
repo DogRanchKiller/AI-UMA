@@ -520,9 +520,11 @@ function listBox() {
 function render() {
   const d = S.data;
   // 线上版另写这一版几点更新（GitHub Pages 给的 Last-Modified）：名单、点评是哪天的，和网站最近一次更新分开看
-  $('made').textContent = [d && d.day ? '名单 ' + md(d.day) + (d.made ? ' · 生成于 ' + d.made : '') : '',
+  const made = d?.brief && d.made?.startsWith(d.day.slice(5) + ' ') ? d.made.slice(6) : d?.made;
+  $('made').textContent = [d && d.day ? '名单 ' + md(d.day) + (made ? ' · 生成于 ' + made : '') : '',
                            CFG.online && S.sent > 0 ? '线上这一版 ' + stamp(S.sent) + ' 更新' : ''].filter(Boolean).join(' · ');
   statusBox();
+  briefView();
   judgeBox();
   commentsBox();
   kpis();

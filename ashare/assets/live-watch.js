@@ -4,7 +4,7 @@ S.watch = (() => {
   let held = [], followed = [], unreadable = false, expanded = false;
   let day = '', lastSlot = -1, restarted = false;
   const current = new Map(), events = new Map(), coverage = new Map();
-  const api = {codes: [], start, observe, render};
+  const api = {codes: [], start, observe, render, events};
 
   function readSelection() {
     const previous = api.codes.join();
