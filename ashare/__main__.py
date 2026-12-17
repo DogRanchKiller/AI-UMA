@@ -65,6 +65,12 @@ def main(argv=None) -> int:
     if args.cmd == 'discover':
         if not daily.write_discover_page(print):
             return 1
+        if paths.private_jobs():
+            from . import trend_research
+            try:
+                print(trend_research.refresh(paths.DATA, paths.REPORTS))
+            except (OSError, ValueError, KeyError) as exc:
+                print(f'趋势研究未更新：{type(exc).__name__} {str(exc)[:120]}')
         daily.write_history_page(local_only=True)
         print('已更新复盘/发现.html 和历史页。' + ('本机决策页：复盘/决策.html。' if paths.HOME == paths.ROOT else ''))
         return 0
@@ -200,6 +206,12 @@ def main(argv=None) -> int:
             daily.log(f'收「锁定今晚所选」的文件失败：{exc}')
         daily.write_factor_page(daily.log)
         daily.write_discover_page(daily.log)
+        if paths.private_jobs() and result == 'ok':
+            try:
+                from . import trend_research
+                daily.log('趋势研究 ' + trend_research.refresh(paths.DATA, paths.REPORTS))
+            except Exception as exc:
+                daily.log(f'趋势收盘核对未更新：{type(exc).__name__} {str(exc)[:120]}')
     if refresh:
         try:
             published = daily.refresh_live()

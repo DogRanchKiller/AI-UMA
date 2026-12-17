@@ -36,6 +36,13 @@ body:has(.wrap.tr){padding-left:0}
 .tr td:first-child,.tr th:first-child{text-align:left}
 .tr .comparison :is(td,th):first-child{position:sticky;left:0;background:var(--panel);z-index:1}
 .tr .comparison :is(td,th):not(:first-child){min-width:13em;text-align:left;white-space:normal}
+.tr .filter{display:flex;align-items:center;gap:10px;font-size:14px}
+.tr .filter input{max-width:14em}
+.tr .filter output{white-space:nowrap;color:var(--text2)}
+.tr .ledger .tbl{max-height:60vh}
+.tr .ledger th{position:sticky;top:0;background:var(--panel2);z-index:2}
+.tr .ledger :is(td,th):nth-child(2){position:sticky;left:0;background:var(--panel2);z-index:1}
+.tr .ledger th:nth-child(2){z-index:3}
 .tr .long{min-width:13em;max-width:24em;text-align:left;white-space:normal}
 .tr details{border-bottom:1px solid var(--line2);padding:6px 0}
 .tr summary{padding:10px 0;font-weight:550;line-height:1.65}

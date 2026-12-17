@@ -130,3 +130,13 @@ def test_ambiguous_auction_does_not_take_preclose_from_later_snapshot(tmp_path):
     assert '平台待核' in bid
     _csv(folder / 'market.csv', [dict(code=CODE, trade_date=NEXT, close=300, low=300, preclose=300)])
     assert build(tmp_path, NEXT, [ANCHOR])[KEY]['rows'][0][2] == bid
+
+
+def test_open_recovery_precedes_second_break_and_uses_original_close(tmp_path):
+    _csv(tmp_path / 'daily' / NEXT / 'auction.csv', [dict(code=CODE, close=9.99, pct=-3.01, amount=2000)])
+    _slot(tmp_path, 'slots', '09:30', 10.05)
+    _slot(tmp_path, 'slots', '09:31', 9.98)
+    _slot(tmp_path, 'slots', '09:32', 10.03)
+    row, = build(tmp_path, NEXT, [dict(ANCHOR, close=20.60)])[KEY]['rows']
+    assert row[1] == '10.00' and '低于平台' in row[2]
+    assert row[3:5] == ['首见 09:31 9.98', '竞价后首见 09:30 10.05']

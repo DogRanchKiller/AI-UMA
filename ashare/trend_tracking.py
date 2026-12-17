@@ -143,10 +143,8 @@ def _trace(day, anchor, previous, daily, auction, points, suspended, pending):
             if value < threshold:
                 if not first:
                     first = f'首见 {hm} {value:.2f}'
-            elif first and not back:
-                back = f'首见 {hm} {value:.2f}'
-        if bid_below and not first and threshold:
-            back = f'竞价后首见 {begin[0]} {begin[1][0]:.2f}'
+            elif (first or bid_below) and not back:
+                back = ('竞价后' if not first else '') + f'首见 {hm} {value:.2f}'
     else:
         coverage = '分钟缺档'
 
@@ -213,6 +211,7 @@ def build(data: Path, asof: str, anchors: list[dict], *, pending=True) -> dict[s
             close, _, adj, _ = daily
             if a['day'] == day:
                 adj = a['adj']
+                close = a.get('close', close)
             else:
                 row = _trace(day, a, prior, daily, _auction(bids.get(c)), sorted(quotes[c].items()),
                              c in suspended, pending and day == asof and not market and not today)

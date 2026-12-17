@@ -378,6 +378,22 @@ def _means(values):
     return [f'{a:+.2%}', f'{b:+.2%}', f'{delta*100:+.2f}']
 
 
+def _transactions(label, days, group, results):
+    hits = {batch['day']:batch['hits'] for batch in group}
+    rows = []
+    for i, day, batch in reversed(results):
+        for hit, (flags, outcome) in zip(hits[day], batch, strict=True):
+            entered = 'entry' in outcome
+            sold = 'exit' in outcome
+            rows.append([day, hit['code'][2:], f"{hit['platform']:.2f}",
+                         {True:'正',False:'非正',None:'待核'}[flags['同行']], outcome['state'],
+                         days[i+1] if entered else '—', f"{outcome['entry']:.2f}" if entered else '—',
+                         days[i+outcome['end']] if sold else '—', f"{outcome['exit']:.2f}" if sold else '—',
+                         f"{outcome['net']:+.2%}" if 'net' in outcome else '—'])
+    return _table(label + ' · 逐笔核对', ['观察日','代码','原平台','同行中位数','状态','入场日','开盘价','退出日','退出价','净收益'],
+                  rows, '按观察日倒序。价格为当日实际报价，收益按复权口径扣费。留现按零收益，未结或缺档列为 —。')
+
+
 def _sections(label, results, keys, n_days):
     rows = [r for _, _, batch in results for _, r in batch]
     prices = []
@@ -482,7 +498,12 @@ def build(data: Path, asof: str, *, archive=True) -> dict:
     recent = [day for day in days[29:][-60:] if day in market.index.levels[0] and day not in sealed]
     identity = _identity(data, [d for d in recent if not (data / 'daily' / d / 'market.csv').is_file()])
     sectors = archives.industries(data / 'research/model-lab/sources', recent)
-    batches = [archives.read_json(path) for path in sealed.values()]
+    batches = []
+    for day, path in sealed.items():
+        batch = archives.read_json(path)
+        if not batch or batch.get('day') != day or not batch.get('forward'):
+            raise ValueError(f'{day} 前向档损坏，请从原始备份恢复')
+        batches.append(batch)
     for day in recent:
         i = days.index(day)
         batch = _signals(data, day, days[max(0, i-39):i+1], market, identity, sectors.get(day, {}))
@@ -517,6 +538,7 @@ def build(data: Path, asof: str, *, archive=True) -> dict:
             keys = ['同行', *sorted({k for b in group for k in b['flows']}), '稳定']
             shown = len(group) if not results else sum(b['day'] <= results[-1][1] for b in group)
             sections.extend(_sections(label, results, keys, shown))
+            sections.append(_transactions(label, days, group, results))
     latest = batches[-1]
     sections.insert(0, _table('回踩批次 · 最近五日', ['观察日', '阶段可核', '可入组', '回踩', '同行正/可核'], [
         [b['day'], f"{b['known']}/{b['universe']}", b['eligible'], len(b['hits']),

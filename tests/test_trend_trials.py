@@ -73,6 +73,8 @@ def test_seal_and_replay(tmp_path, monkeypatch):
     assert file.read_bytes() == frozen
     table = next(s for s in final['sections'] if s['title'].endswith('五日同日等权'))
     assert ['东财', '1/0', '+2.20%', '+4.70%', '+2.50'] in table['rows']
+    ledger = next(s for s in final['sections'] if s['title'].endswith('逐笔核对'))
+    assert ledger['rows'][0] == [days[34], '600000', '10.00', '非正', '卖出', days[35], '10.00', days[39], '10.50', '+4.70%']
     assert trials.build(tmp_path, days[34]) == report
     assert trials.build(tmp_path, days[39]) == interim
     assert trials.build(tmp_path, days[-1]) == final

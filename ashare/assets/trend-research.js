@@ -30,7 +30,7 @@
   function compareTable() {
     if(!selected.size)return '';
     const fields = [['收盘',q=>price(q.close)],['日线阶段',q=>q.stage],['短线',q=>q.short],['三线排列',q=>q.alignment],['10 日与 30 日',q=>q.cross],['完整周线',q=>q.week?.[1]],['原平台或前高',q=>price(q.level)],['下次核对',q=>q.check],['模拟依据',q=>q.sim?.reason],['反证与风险',q=>[...q.sim?.against||[],...q.sim?.caution||[],...d.company[q.code]?.risks||[]].join('，')||'待核']];
-    fields.splice(1,0,['当日涨跌',q=>q.pct?Number(q.pct).toFixed(2)+'%':'—']);
+    fields.splice(1,0,['当日涨跌',q=>Number.isFinite(q.pct)?q.pct.toFixed(2)+'%':'—'],['所属行业',q=>q.sector||'待核']);
     fields.push(['月线',q=>q.month?.[1]],['企业盈利',q=>d.company[q.code]?.summary],['量价与行业',q=>q.trial||q.sim?.why?.slice(0,4).join('，')],['封存时缺口',q=>q.sim?.missing?.join('，')||'—']);
     const qs=[...selected].map(byCode);
     return `<section class="panel comparison"><h2>同日对比 <button id="clear">清空</button></h2>${text(qs.map(q=>q.name).join(' · ')+(qs.length>1?'　横向滑动查看各股':'') ,'muted')}${table(['项目',...qs.map(q=>q.name)],fields.map(([k,get])=>[k,...qs.map(get)]),'对比明细')}<div class="actions">${qs.map(q=>`<button data-code="${q.code}">移除${esc(q.name)}</button>`).join('')}</div></section>`;
@@ -40,6 +40,11 @@
       ${text(`${a.replay?'历史重算':'当日记录'} · ${a.created.slice(0,16).replace('T',' ')} · 原突破日 ${a.anchor}`,'muted')}${text(a.summary)}${text(a.check)}
       ${text(`观察日收盘 ${price(a.close)} 元 · 周线 ${a.week[1]} · 月线 ${a.month[1]}`,'muted')}${a.reason?text(`当批 D1 模拟 · ${a.reason}`):''}
       ${a.track.rows.length?table(['日期','平台','竞价','首次跌破','首次收回','收盘','核对结果','覆盖'],a.track.rows,'逐日核对'):text('等待下一交易日的报价。','note')}</details>`).join('') : text('最近五批未见该股的收盘突破或回踩守住记录。','note');
+  }
+  function studySection(s, i) {
+    const ledger = s.title.endsWith('逐笔核对');
+    const filter = ledger && s.rows.length ? `<label class="filter">股票代码 <input type="search" inputmode="numeric" maxlength="6" placeholder="筛选记录" autocomplete="off"><output>${s.rows.length} 笔</output></label>` : '';
+    return `<details class="${ledger?'ledger':''}" ${i===0?'open':''}><summary>${esc(s.title)}</summary>${text(s.note,'muted')}${filter}${table(s.columns,s.rows,s.title)}</details>`;
   }
   function detail(q) {
     const co=d.company[q.code], sim=q.sim;
@@ -52,7 +57,7 @@
   function render() {
     const [key='list', code] = location.hash.slice(1).split('/');
     const mode=key||'list';
-    document.getElementById('modes').innerHTML=Object.entries(modes).map(([k,title])=>`<a href="#${k}" ${k===mode?'aria-current="page"':''}>${title}</a>`).join('')+'<a id="count" href="#compare">对比 '+selected.size+'</a>';
+    document.getElementById('modes').innerHTML=Object.entries(modes).map(([k,title])=>`<a href="#${k}" ${k===mode?'aria-current="page"':''}>${title}</a>`).join('')+`<a id="count" href="#compare" ${mode==='compare'?'aria-current="page"':''}>对比 ${selected.size}</a>`;
     if(mode==='stock' && Object.hasOwn(stocks,code)) root.innerHTML=detail(stocks[code]);
     else if(mode==='compare') root.innerHTML=compareTable()||text('从候选名单或搜索结果中选择股票后进行对比。');
     else if(mode==='search') {
@@ -68,7 +73,7 @@
       const cols=['收盘突破','回踩守住','突破失败','待核'];
       root.innerHTML=table(['观察日',...cols],d.batches.map(b=>[b.day,...cols.map(k=>b.counts[k]||0)]),'主板五日')+text('昨日收盘突破前 20 日高点，今天最低价触及原平台，收盘守住且未再突破新高。', 'muted')+group(retests,'今天回踩守住');
     } else if(mode==='study') {
-      root.innerHTML=`<h2>独立研究与模拟</h2>${text(d.trials.summary)}${d.trials.sections.map((s,i)=>`<details ${i===0?'open':''}><summary>${esc(s.title)}</summary>${text(s.note,'muted')}${table(s.columns,s.rows,s.title)}</details>`).join('')}`;
+      root.innerHTML=`<h2>独立研究与模拟</h2>${text(d.trials.summary)}${d.trials.sections.map(studySection).join('')}`;
     } else {
       const focus=list.find(q=>q.sim.action==='建仓')||retests[0]||list[0];
       const weak=all.filter(q=>q.alignment==='多头'&&q.short.startsWith('线下'));
@@ -79,6 +84,17 @@
       else root.innerHTML+=(d.market?text(`${d.market.label} · ${d.market.note}`,'muted'):'')+(focus?lead(focus):'')+(d.sealed?text(`D1 模拟封存于 ${d.sealed.slice(0,16).replace('T',' ')} · 按预案原顺序展示`,'muted')+group(list,'D1 模拟候选'):text(absent,'note'));
     }
   }
+  root.addEventListener('input',e=>{
+    const ledger=e.target.closest('.ledger');
+    if(!ledger)return;
+    const query=e.target.value.trim();
+    let count=0;
+    for(const row of ledger.querySelectorAll('tbody tr')){
+      row.hidden=!row.cells[1].textContent.includes(query);
+      if(!row.hidden)count++;
+    }
+    ledger.querySelector('output').textContent=count?`${count} 笔`:'无匹配';
+  });
   root.addEventListener('click',e=>{
     const b=e.target.closest('button');
     if(!b)return;
