@@ -146,6 +146,12 @@ def main(argv=None) -> int:
                 online.set_password()
                 daily.log('线上页的密码设好了')
             daily.pending_refresh.set(True)
+        if args.cmd in ('auction', 'midday') and paths.private_jobs():
+            try:
+                from . import trend_research
+                trend_research.intraday(run_day)
+            except Exception as exc:
+                daily.log(f'趋势盘中核对未更新：{type(exc).__name__} {str(exc)[:120]}')
         if source_path and source_path.is_file():
             msg = f'完成：{source_path.read_text(encoding="utf-8").strip()}'
     except daily.Skip as exc:

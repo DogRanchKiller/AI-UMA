@@ -245,6 +245,12 @@ def capture(*, clock=None):
                 radar.update(folder, plan, base, SLOTS[:i+1])
         except Exception as exc:
             _error(scheduled, f'主板轮巡或回放失败：{type(exc).__name__} {exc}')
+        if scheduled.minute % 15 == 0:
+            try:
+                from . import trend_research
+                trend_research.intraday(day)
+            except Exception as exc:
+                _error(scheduled, f'趋势盘中核对未更新：{type(exc).__name__} {exc}')
     return f'{day} {hm} 已采集 {len(rows)}/{len(codes)} 只（含异常）'
 
 

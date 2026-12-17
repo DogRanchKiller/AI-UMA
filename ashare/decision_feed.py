@@ -422,6 +422,12 @@ def main():
         raise
 
     # 本机日常补数已完成，研究只读存档；失败不能把已完成的 D1 结算报成失败。
+    if study['stocks']:
+        from . import trend_research
+        try:
+            daily.log('趋势研究 ' + trend_research.refresh(paths.DATA, paths.REPORTS))
+        except Exception as exc:
+            daily.log(f'趋势研究未更新：{type(exc).__name__} {str(exc)[:120]}')
     if not sys.argv[1:]:
         try:
             from .lab.__main__ import refresh as refresh_lab

@@ -1,0 +1,59 @@
+body:has(.wrap.tr){padding-left:0}
+.wrap.tr{max-width:1060px;margin:0 auto;padding:28px clamp(16px,4vw,44px) 60px;overflow-wrap:anywhere}
+.tr .top{align-items:center;gap:14px}
+.tr h2{margin:24px 0 12px;justify-content:space-between}
+.tr h3{font-size:15px;margin:16px 0 4px}
+.tr form,.tr .actions,.tr #modes,.tr .stats{display:flex;gap:10px;align-items:center}
+.tr .actions{flex-wrap:wrap;gap:6px 16px}
+.tr button,.tr input{background:var(--panel2);font:inherit;font-size:14px;color:var(--text);border:1px solid var(--line2);border-radius:var(--r2);padding:8px 12px;min-height:40px}
+.tr input{min-width:0;flex:1}
+.tr button,.tr summary{cursor:pointer}
+.tr button{color:var(--accent);white-space:nowrap}
+.tr button:hover,.tr button[aria-pressed=true]{background:var(--accent-bg)}
+.tr #modes{margin:18px 0 22px;gap:0 clamp(14px,3vw,32px);border-bottom:1px solid var(--line2);flex-wrap:wrap}
+.tr #modes a,.tr .actions a,.tr .back,.tr .top a{display:inline-flex;align-items:center;min-height:36px}
+.tr #modes a{color:var(--text2);padding:9px 0;border-bottom:2px solid transparent;font-weight:500}
+.tr #modes a[aria-current],.tr .actions a[aria-current]{color:var(--accent);border-color:currentColor;font-weight:650}
+.tr #count{margin-left:auto}
+.tr .stats{background:var(--panel2);padding:16px;border-radius:var(--r);margin-bottom:20px}
+.tr .stats a{flex:1;color:var(--text2);font-size:13px}
+.tr .stats b{display:block;color:var(--text);font-size:24px}
+.tr .lead,.tr .comparison{padding:18px 20px;margin:8px 0 18px}
+.tr .lead{display:grid;grid-template-columns:minmax(0,1fr) 34%;gap:6%;max-width:none}
+.tr .lead h2,.tr .comparison h2{margin-top:0}
+.tr .lead a:not(.actions a){color:var(--text)}
+.tr figure{margin:auto 0;text-align:center}
+.tr figcaption,.tr small,.tr .muted{color:var(--text2);font-size:13px;font-weight:400}
+.tr .lead svg{display:block;width:100%;margin-bottom:8px;overflow:visible}
+.tr .lead path{fill:none;stroke:var(--accent);stroke-width:2;stroke-linejoin:round}
+.tr .lead line{stroke:var(--text3);stroke-dasharray:4 4}
+.tr p{margin:6px 0 12px}
+.tr .stockrow{display:grid;grid-template-columns:1.1fr 1fr 1.6fr auto;gap:16px;align-items:center;border-top:1px solid var(--line);padding:12px 0;font-size:14px}
+.tr .stockrow div>small{display:block;font-size:12px}
+.tr .stockrow a{display:inline-block;min-height:25px;font-weight:600}
+.tr .stockrow div:nth-child(3){color:var(--text2)}
+.tr .tbl{margin:12px 0 16px;max-width:100%}
+.tr td:first-child,.tr th:first-child{text-align:left}
+.tr .comparison :is(td,th):first-child{position:sticky;left:0;background:var(--panel);z-index:1}
+.tr .comparison :is(td,th):not(:first-child){min-width:13em;text-align:left;white-space:normal}
+.tr .long{min-width:13em;max-width:24em;text-align:left;white-space:normal}
+.tr details{border-bottom:1px solid var(--line2);padding:6px 0}
+.tr summary{padding:10px 0;font-weight:550;line-height:1.65}
+.tr summary:hover{color:var(--accent)}
+.tr li{margin:5px 0}
+.tr ul{padding-left:20px}
+.tr footer{margin-top:32px}
+@media(max-width:680px){
+  .wrap.tr{padding-top:16px}
+  .tr form{width:100%}
+  .tr input{font-size:16px}
+  .tr #modes{font-size:14px;gap:0 14px;margin:12px 0 16px}
+  .tr .stats{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:14px 18px}
+  .tr .stats b{font-size:21px}
+  .tr .lead{display:block;padding:16px}
+  .tr figure{margin:16px auto 0;max-width:320px}
+  .tr .stockrow{grid-template-columns:1fr 1fr;gap:8px 12px}
+  .tr .stockrow button{justify-self:end}
+  .tr .stockrow div:nth-child(3){font-size:13px}
+  .tr .comparison{padding:14px}
+}

@@ -144,7 +144,7 @@ def page(data):
                        for key, name in VIEWS)
     day = escape(data['day'])
     body = f'''<main class="wrap desk">
-    <header class="top"><div><h1>投资决策</h1><p>{day} 收盘 · {len(data['stocks']):,} 只主板股票 · <a href="自动运行.html">自动运行核对</a></p></div>
+    <header class="top"><div><h1>投资决策</h1><p>{day} 收盘 · {len(data['stocks']):,} 只主板股票 · <a href="趋势研究.html">趋势研究</a> · <a href="自动运行.html">自动运行核对</a></p></div>
     <div class="desk-find"><form id="desk-search" role="search">
       <input type="search" aria-label="查股票代码或名称" id="desk-query" autocomplete="off" placeholder="股票名称或代码" required>
       <button class="more" type="submit">查看</button></form><div id="desk-results" class="panel" hidden></div></div></header>
@@ -169,7 +169,7 @@ def markdown(data):
     b = data['breadth']
     lines = [f"# 投资决策 · {data['day']} 收盘", '', '[打开本机交互页](决策.html) · [多周期行情](发现.html) · [候选证据](明日.html)', '',
               f"可查 {len(data['stocks']):,} 只主板股票。宽度统计按连续 61 个市场交易日有效的同一组股票计算。", '',
-              '[模型研究与亏损复盘](决策.html#lab) · [完整研究报告](模型研究.md) · [自动运行核对](自动运行.md)', '']
+              '[趋势研究](趋势研究.html) · [模型研究与亏损复盘](决策.html#lab) · [完整研究报告](模型研究.md) · [自动运行核对](自动运行.md)', '']
     if data.get('insights'):
         lines += ['## 综合研究', '']
         for key, report in data['insights'].items():
