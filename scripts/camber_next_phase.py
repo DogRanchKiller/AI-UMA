@@ -10,6 +10,8 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 TRACK = ROOT / 'data' / 'phase_progress' / 'upgrade.json'
+WATCH_INSTRUCTIONS = (' 已有自动中断巡查。认领本阶段交接后用 Python312 -X utf8 scripts/camber_next_phase.py --track 本阶段交接路径 阶段目标 更新断点。'
+                      '按 2334 的八阶段总目标连续推进，先完成本机，云地对接及 Git 最新版核验仅在最后进行。最终阶段结束用 --finish-watch 收尾。')
 
 
 def find_cli():
@@ -138,8 +140,7 @@ def start_next_phase(handoff, goal, *, resume=True, recovery=None, dispatch=None
         text = (f"用户要求报错后在新窗口继续『{goal}』。前一执行会话 {source_id} 出错。先读 {relative}，"
                 "找到本阶段在办交接，核对落盘改动、实际进程和回执，从断点继续；勿重做已通过项、重复开窗或重复发布。")
     if state.get('watch') and state['session'] == source_id:
-        text += (' 已有自动中断巡查。认领本阶段交接后用 Python312 -X utf8 scripts/camber_next_phase.py --track 本阶段交接路径 阶段目标 更新断点。'
-                 '按 2334 的八阶段总目标连续推进，先完成本机，云地对接及 Git 最新版核验仅在最后进行。最终阶段结束用 --finish-watch 收尾。')
+        text += WATCH_INSTRUCTIONS
         if resume and not prior:
             # 请求已送达但旧窗口未能保存回执时，巡查仍须重用原接班 ID。
             state = {**state, 'dispatch': dict(handoff=relative, goal=goal)}

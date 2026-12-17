@@ -43,7 +43,7 @@
       <div class="actions">${names ? `<select id="peer-open" aria-label="查看组内个股"><option value="">查看组内个股</option>${names}</select>` : ''}
       <button class="more" id="pin-stock">${manual.has(selected) ? '移除本页标记' : '加入本页对比'}</button></div>
       <p>${warning}我的选股合并同一浏览器可读取的当日复盘勾选、关注和本页标记。可标记本股后再查询另一只对照，刷新清除本页标记。</p>`;
-    if (names) $('peer-open').onchange = e => { if (e.target.value) { show(e.target.value); $('peer-view').open = true; $('peer-view').querySelector('summary').focus(); } };
+    if (names) $('peer-open').onchange = e => { if (e.target.value) show(e.target.value, true); };
     $('pin-stock').onclick = () => {
       if (manual.has(selected)) manual.delete(selected); else manual.add(selected);
       compare();
@@ -51,7 +51,7 @@
     };
   }
   window.addEventListener('storage', e => {
-    if (selected && [null, FOLLOW_KEY, 'ashare-picks:' + day].includes(e.key)) compare();
+    if ($('peer-view') && [null, FOLLOW_KEY, 'ashare-picks:' + day].includes(e.key)) compare();
   });
 
   function flowSummary(q) {
@@ -107,6 +107,9 @@
       const v = q.valuation[k];
       return [label, v == null ? '待核' : `${num(v)} 倍 · ${esc(q.valuation[k+'Source'])}`];
     });
+    if (q.valuation.rollingPe != null) {
+      valuation.push(['滚动市盈率估算', `${num(q.valuation.rollingPe)} 倍 · BaoStock ${esc(e.period)}`]);
+    }
     const fields = [['净资产收益率',pct(e?.roe)]];
     if (e?.label === '归母净利润') fields.push(['营收',money(e.revenue)],['扣非归母',money(e.core)],['经营现金净额',money(e.ocf)]);
     return {brief:flags.join('、'), html:`<section><h3>基本面与公告</h3>
@@ -116,7 +119,7 @@
         ${other ? `<p>BaoStock 存档 · ${other.published} 披露，同期净利润 ${money(other.profit)}，包含少数股东损益，与归母口径不同。</p>` : ''}
         ${other || e.label === '净利润' ? '<p class="note">BaoStock 历史快照可能含修订。净利润上年同期非正时不算增速。</p>' : ''}` : '<p>没有可核实的财报。</p>'}
       ${metrics(valuation)}
-      <p class="note">${day} 收盘估值。${Object.keys(q.valuation).length ? '非正倍数不能当作低估。' : '缺同日估值和可核算的每股数据。'}</p>
+      <p class="note">${day} 收盘估值。${q.valuation.rollingPe != null ? `滚动估算用收盘价除以近四季每股收益 ${esc(String(e.epsTtm))} 元，历史存档可能含修订。` : ''}${Object.keys(q.valuation).length ? '非正倍数不能当作低估。' : '缺同日估值和可核算的每股数据。'}</p>
       ${news ? `<p>${esc(news.source)} · ${news.start} 至 ${day}，${news.complete ? `${news.rows.length} 条公告` : '覆盖不全，仅列存档标题'}</p>
         ${links ? `<ul>${links}</ul>` : ''}` : '<p>未覆盖该股公告，解禁和异常波动待核。</p>'}
       <p class="note">${day} 决策补数：${esc(data.updated)}。披露无时刻按日终看。只核对公告标题，未覆盖媒体新闻；标题不能确认事项已发生或解释当天涨跌。</p></section>`};
@@ -229,13 +232,27 @@
     }
   }
 
-  function show(code) {
+  const loaded = new Set();
+  async function show(code, peer = false) {
     const q = stocks[code];
     syncLocation(code);
     selected = code;
     matches.replaceChildren();
     query.value = q.name;
     output.hidden = false;
+    if (data.detailTags) {
+      const group = Number(code.slice(2)) % data.detailTags.length;
+      if (!loaded.has(group)) {
+        output.innerHTML = `<h2>${esc(q.name)}<small>${code.slice(2)} · ${day}</small></h2><p class="note" role="status">正在加载个股详情和 K 线…</p>`;
+        const host = output.querySelector('p');
+        const part = await stockDetail(group, data.detailTags, host, () => show(code, peer));
+        if (!part) return;
+        for (const [c, fields] of Object.entries(part.stocks)) Object.assign(stocks[c], fields);
+        Object.assign(data.candles ??= {}, part.candles);
+        loaded.add(group);
+        if (!host.isConnected) return;
+      }
+    }
     const risk = risks(q), change = dailyChange(q.change), low = q.change?.[9];
     const trend = q.cross ? '收盘越过前 20 日高点' : low != null && q.close < low ? '收盘跌破前 20 日低点' : change.title;
     const volume = q.vx == null ? '量能待核' : `成交量为前 5 日均量的 ${num(q.vx)} 倍`;
@@ -253,8 +270,6 @@
       <p>${trend}，${volume}。${flow}${split ? '，' + split : ''}${divergence}。</p>
       ${risk.brief ? `<p class="stock-alert">需留意：${esc(risk.brief)}</p>` : ''}
       <p><strong>${cycleSummary(q)}</strong></p><a class="local" href="行情问答.html#${code}">追问这只股票</a></section>
-      <details id="peer-view"><summary>周期与横向对比</summary><div id="peer-body"></div></details>
-      ${entryPanel(q, code)}
       <div class="stock-layout"><section class="stock-chart"><div class="stock-head"><h3>量价走势</h3>
       <div class="seg" id="candle-period" role="group" aria-label="K 线周期">${[['day','日 K'],['week','周 K'],['month','月 K']].map(([k,v]) =>
         `<label><input type="radio" name="period" value="${k}" ${k === 'day' ? 'checked' : ''}><span>${v}</span></label>`).join('')}</div></div>
@@ -262,16 +277,19 @@
       <p>${change.title}</p><p>${change.lines[0] || '均线未核'}</p>
       <p class="note">${day} · ${esc(data.quote)}收盘快照，本机日线按当日前复权。成交 ${q.volume == null ? '待核' : q.volume.toLocaleString('zh-CN') + ' 手'}，量能对比不含当日。</p>
       ${metrics([20,60,120,250].map(n => [n+' 日涨跌',pct(q['r'+n])]))}</section>
-      <div><section><h3>持仓试算</h3><div class="stock-inputs"><label>成本（元）<input id="cost" type="number" inputmode="decimal" min="0" step="any" autocomplete="off"></label>
-      <label>当前仓位（%）<input id="weight" type="number" inputmode="decimal" min="0" max="100" step="any" autocomplete="off"></label></div>
-      <div id="stock-risk" role="status"></div><p class="note">仅在当前页试算，换股清空。按全天高低价核对，未扣费用，不假设触线时能成交。</p></section>
-      <section><h3>支撑与压力</h3><p>${level}。</p>${metrics([['参考支撑',num(support)],['参考压力',num(resistance)],
-        ['上一交易日低点',num(q.change?.[5])],['14 日平均真实波幅',num(q.atr)]])}
-      <p class="note">此前 20 日区间 ${num(low)} 至 ${num(q.high20)}，不含当日。突破或跌破后，区间外一侧不推算。图表和历史价按 ${day} 前复权。</p></section></div>
+      <div>
       <section><h3>主力资金</h3><p>${day} · ${q.splitIssue ? esc(q.splitIssue) + '，不拆分上下午' : `${esc(sources.at(-1))}上午 ${money(am)} · 下午 ${money(pm)}（收盘减午间）`}</p>
       ${q.ft == null ? '' : `<p>FTShare 同日 15:30 对照 ${money(q.ft)}，口径不同，不合并或补缺。</p>`}
       ${days.map((d,i) => `<div class="flow-day"><span>${d.slice(5)}</span><span>${esc(sources[i] || '未核')}</span><b class="${color(q.nets[i])}">${money(q.nets[i])}</b></div>`).join('')}
       <p class="note">只比较连续同源的东财净额，缺日或换源即中断。新浪只列各日快照，不跨日累加或判断连续流入。</p></section>
+      <section><h3>支撑与压力</h3><p>${level}。</p>${metrics([['参考支撑',num(support)],['参考压力',num(resistance)],
+        ['上一交易日低点',num(q.change?.[5])],['14 日平均真实波幅',num(q.atr)]])}
+      <p class="note">此前 20 日区间 ${num(low)} 至 ${num(q.high20)}，不含当日。突破或跌破后，区间外一侧不推算。图表和历史价按 ${day} 前复权。</p></section></div>
+      <details id="peer-view"><summary>周期与横向对比</summary><div id="peer-body"></div></details>
+      ${entryPanel(q, code)}
+      <section><h3>持仓试算</h3><div class="stock-inputs"><label>成本（元）<input id="cost" type="number" inputmode="decimal" min="0" step="any" autocomplete="off"></label>
+      <label>当前仓位（%）<input id="weight" type="number" inputmode="decimal" min="0" max="100" step="any" autocomplete="off"></label></div>
+      <div id="stock-risk" role="status"></div><p class="note">仅在当前页试算，换股清空。按全天高低价核对，未扣费用，不假设触线时能成交。</p></section>
       <section><h3>筹码分布估算</h3><div id="stock-bins">正在计算…</div><p class="note">按前复权收盘价归集整日成交量，最多取此前 120 日。反映成交密集区，不代表真实持仓成本。</p></section>
       ${context(q)}${risk.html}</div>
       <div class="actions"><button type="button" class="more pri" id="export-stock" disabled>导出报告</button>
@@ -308,6 +326,10 @@
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     };
     plot(code,q);
+    if (peer) {
+      $('peer-view').open = true;
+      $('peer-view').querySelector('summary').focus();
+    }
   }
 
   function search(submit) {

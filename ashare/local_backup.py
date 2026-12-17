@@ -27,6 +27,7 @@ PATTERNS = (
     'research/factor-study/p0/inputs-v2/market.csv', 'research/factor-study/p0/inputs-v2/auction.csv',
     'research/factor-study/paired/inputs/*.parquet', 'research/factor-study/paired/inputs/days.csv',
     'research/model-lab/versions/registry.json', 'research/model-lab/versions/three-day.json',
+    'research/model-lab/audit-protocol.json',
     'research/model-lab/blind/????-??-??/analyst.json', 'research/model-lab/blind/????-??-??/challenge.json',
     'research/model-lab/blind/????-??-??/seal.json', 'research/model-lab/blind/????-??-??/receipts/*.json',
     'research/model-lab/blind/????-??-??/answers/*.json', 'research/model-lab/latest.json',
@@ -144,7 +145,7 @@ def save(day):
         missing = sorted(p for p in missing if p in INCOME or p.startswith(('paper/', 'paper-a2/', 'decision/D1/', 'minute/20',
                          'factors/', 'income-forward/', 'focus-forward/', 'p0-forward/', 'dialogue/events/',
                          'research/factor-study/p0/inputs-v2/', 'research/factor-study/paired/inputs/', 'research/model-lab/blind/'))
-                         or p.endswith(('/midday.sha256', '/registration.json', '/registry.json', '/three-day.json')))
+                         or p.endswith(('/midday.sha256', '/registration.json', '/registry.json', '/three-day.json', '/audit-protocol.json')))
         if missing:
             raise ValueError(f'原档比上次少了 {missing[0]}')
     objects.mkdir(parents=True, exist_ok=True)

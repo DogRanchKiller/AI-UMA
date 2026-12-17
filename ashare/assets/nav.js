@@ -71,14 +71,25 @@
   // 手机上滚过标题后，顶栏仍能辨认当前栏目，尤其是从「更多」打开的页面。
   const brand = nav.querySelector('.brand'), phone = matchMedia('(max-width:640px)');
   if (brand && page) {
-    const title = brand.textContent;
     const label = () => {
       const current = views.querySelector('[aria-current=page]')?.dataset.v || page;
-      brand.textContent = phone.matches ? `${title} · ${names[current] || current}` : title;
+      const name = current === '复盘' ? '完整复盘' : names[current] || current;
+      brand.textContent = nav.querySelector('.tw-nav-home') ? name : phone.matches ? `UMA · ${name}` : 'UMA';
     };
     label();
     phone.addEventListener('change', label);
     new MutationObserver(label).observe(views, {subtree:true, attributes:true, attributeFilter:['aria-current']});
+  }
+  if (page === '复盘') {
+    const sectors = main.querySelector('#mood .focus-industries');
+    const tools = main.querySelector('#mood .close-tools');
+    if (sectors && tools) {
+      const details = document.createElement('details');
+      details.className = 'market-extras';
+      details.innerHTML = '<summary>行业与市场详情</summary>';
+      sectors.before(details);
+      details.append(sectors, tools);
+    }
   }
   if (!box) return;
   const secondary = {

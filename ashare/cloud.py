@@ -128,7 +128,9 @@ def _dependencies():
 
 
 def _history_files():
-    for pattern in ('research/model-lab/sources/*/index.json', 'research/model-lab/sources/csrc/????-??-??.pdf',
+    for pattern in ('brief/????-??-??.json', 'brief/industry/????-??-??.json',
+                    'brief/value/????-??-??/*.json', 'brief/value/????-??-??/latest.txt',
+                    'research/model-lab/sources/*/index.json', 'research/model-lab/sources/csrc/????-??-??.pdf',
                     'research/long-audit/indices/sha256.txt', 'research/factor-study/dividends/gbbq.zip',
                     'ai-runs/????-??-??/*.receipt.json', 'ai-runs/????-??-??/close-*.json', 'ai-runs/????-??-??/close-*.review'):
         yield from paths.DATA.glob(pattern)

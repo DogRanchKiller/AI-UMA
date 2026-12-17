@@ -249,6 +249,17 @@ def test_live_package_includes_paper_page(store):
     assert daily._pages()['模拟'] == '模拟页'
 
 
+def test_home_turnover_keeps_gaps_and_two_day_intraday_reference(store, monkeypatch):
+    monkeypatch.setattr(paths, 'NOTES', paths.DATA / 'notes.json')
+    for day, amount, partial in [('2026-12-15', 8352.59, False), ('2026-12-16', 3200, True),
+                                 ('2026-12-17', 7951.83, False)]:
+        summary = dict(day=day, amount=amount, partial_snapshot=partial)
+        daily._write_text(json.dumps(summary), paths.DAILY / day / 'summary.json')
+    data = daily.live_data(pages={})
+    assert data['turnover'] == [['2026-12-15', 8352.59], ['2026-12-16', None], ['2026-12-17', 7951.83]]
+    assert [s['day'] for s in data['days']] == ['2026-12-16', '2026-12-17']
+
+
 def test_command_state_and_page_version_at_upload(store, monkeypatch, tmp_path):
     from ashare import online, run_status, web
     monkeypatch.setattr(paths, 'NOTES', tmp_path / 'notes.json')

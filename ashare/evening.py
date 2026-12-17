@@ -182,7 +182,8 @@ def run(job):
     digest = paper._digest(source)
     if job in review.ROLES:
         instruction = (packet['prompt']+f' reviewer 固定 {job}。逐项填写 answers 全部 {len(packet["answers"])} 行，'
-                       '原样复制每行的 case_id、date、horizon 和 role，horizon 是整数。仅返回数组。')
+                       '原样复制每行的 case_id、date、horizon 和 role，horizon 是整数。仅返回数组。'
+                       '证据与反例中的事实用题面字段=原值引用，如 r1=1.234。推断另起一句。')
         answer = _infer(job,day,config,instruction,packet)
         if isinstance(answer,dict) and set(answer)=={'answers'}:
             answer = answer['answers']

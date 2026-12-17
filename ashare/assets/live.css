@@ -4,13 +4,55 @@
 body:has(#gate:not([hidden])){padding:0}
 body:has(#gate:not([hidden])) :is(.site,#main>.top){display:none}
 #main:has(#gate:not([hidden])){display:grid;grid-template-columns:minmax(0,1fr);min-height:85dvh;place-items:center}
-#main .gate{width:100%;padding:26px;border:1px solid var(--line);margin:0}
-#main .gate h2{font-size:23px}
+#main .gate{width:100%;max-width:408px;padding:32px 24px 24px;border:1px solid var(--line);margin:0;text-align:center;border-radius:22px}
+#main .gate h2{display:block;font-size:25px;margin:12px 0 4px}
+#main .gate-icon{color:var(--pri)}
+#main .gate .muted{font-size:14px;color:var(--text2)}
+#main .gate small{display:block;color:var(--text2);font-size:12px;margin-top:16px}
+#main .gate-row{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin:24px 0 0}
+#main .gate-row>*{border-radius:11px;padding:12px 14px}
+#main .gate .btn{background:var(--pri);color:var(--on-pri);font-weight:600}
 #main .gate input,#main .gate button{min-height:44px;font-size:16px}
 #main .gate-msg:empty{display:none}
 #app h2{margin-bottom:10px}
-#brief{margin-top:12px}
-#brief-lead{font-size:16px;margin:0 0 16px;line-height:1.65}
+#opening,.view-msg:not(:empty){display:grid;justify-items:center;gap:16px;padding:clamp(40px,18vh,180px) 20px 20px;color:var(--text2)}
+body:has(#opening:not([hidden])) :is(.site,#main>.top){display:none}
+#opening .btn,.view-msg .btn,#sync .btn{margin:0;min-height:44px}
+#sync{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 12px;background:var(--mid-bg);border-radius:var(--r);font-size:13px;margin-top:10px}
+#brief{margin-top:18px}
+#brief-lead{font-size:14px;color:var(--text2);margin:10px 2px 16px;line-height:1.55}
+#brief-lead:empty,.brief-overview:has(#breadth[hidden]):has(#brief-lead:empty):has(#brief-alert:empty):has(#brief-changes[hidden]){display:none}
+#brief-changes{margin:0 0 18px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#brief-changes h2{margin:0 2px 10px;display:flex;align-items:baseline;justify-content:space-between;gap:6px;font-size:19px}
+#brief-changes small,#brief-changes p{font-size:13px;color:var(--text2);font-weight:400}
+#brief-changes .panel{padding:0 14px}
+#brief-changes details+details,#brief-changes .change-items{border-top:1px solid var(--hair)}
+#brief-changes summary{cursor:pointer;padding:12px 0;line-height:1.5;font-size:14px;min-height:44px}
+#brief-changes summary::marker{color:var(--accent)}
+#brief-changes p{margin:0 0 10px;line-height:1.5}
+#brief-changes select{font:inherit;font-size:14px;background:var(--fill);color:var(--text);border:0;border-radius:var(--r2);padding:0 8px;min-height:44px;max-width:100%;margin-bottom:10px}
+#brief-changes .change-items{max-height:55vh;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
+#brief-changes a,#brief-changes button{display:inline-flex;align-items:center;min-height:44px;color:var(--accent);font-size:14px}
+#brief-changes .change-items summary{font-weight:550}
+#brief-changes summary small{display:block;padding-left:16px;margin-top:3px}
+#breadth{border-radius:16px;padding:16px 18px;border:1px solid var(--line)}
+.breadth-label{font-size:13px;font-weight:550;margin-bottom:12px}
+.breadth-counts{display:grid;grid-template-columns:repeat(3,1fr);color:var(--text2);font-size:13px}
+.breadth-counts strong{display:block;font-size:clamp(22px,6.4vw,29px);line-height:1.35;font-weight:630;letter-spacing:-.03em;color:var(--text)}
+.breadth-counts .up{color:var(--up)}.breadth-counts .down{color:var(--down)}
+.breadth-counts>div:nth-child(2){text-align:center}.breadth-counts>div:last-child{text-align:right}
+.breadth-bar{display:flex;height:6px;border-radius:4px;overflow:hidden;gap:2px;margin-top:14px}
+.breadth-bar i{background:var(--up)}.breadth-bar::after{content:'';background:var(--down);flex:1}
+.breadth-detail{display:none}
+#brief .sector-list h2{margin:0 0 10px;font-size:19px;font-weight:620}
+#brief .sector-list{min-width:0}
+@media(min-width:1060px){
+ #brief{display:grid;grid-template-columns:minmax(284px,2fr) minmax(400px,3fr);gap:24px;align-items:start}
+ #breadth{padding:20px} .breadth-counts strong{font-size:25px}
+ .breadth-detail{display:block;margin:22px 0 0}
+ .breadth-detail div{display:flex;justify-content:space-between;font-size:14px;padding:12px 0;border-top:1px solid var(--hair)}
+ .breadth-detail dt{color:var(--text2)}.breadth-detail dd{margin:0;font-weight:560}
+}
 #brief-alert:not(:empty){padding:10px 14px;margin:0 0 16px;background:var(--mid-bg);border-radius:var(--r);font-size:14px}
 #brief-alert p{margin:3px 0}
 #brief-alert summary{cursor:pointer;line-height:44px}
@@ -23,6 +65,10 @@ body:has(#gate:not([hidden])) :is(.site,#main>.top){display:none}
 #brief-groups summary{display:flex;align-items:center;gap:10px;min-height:51px;list-style:none;cursor:pointer}
 #brief-groups summary::-webkit-details-marker{display:none}
 #brief-groups summary strong{font-weight:560;margin-right:auto}
+#brief-groups{counter-reset:industry}
+#brief-groups summary::before{counter-increment:industry;content:counter(industry,decimal-leading-zero);color:var(--text3);font-size:12px;font-weight:500}
+#brief-groups details[open] summary::before{color:var(--accent)}
+#brief-groups details[open] .brief-stock{padding-left:24px}
 #brief-groups summary span,.brief-stock small,.brief-stock p{font-size:13px;color:var(--text2);font-weight:400}
 #brief-groups summary b{white-space:nowrap;font-size:14px;font-weight:500;color:var(--accent)}
 #brief-groups summary::after{content:'';width:7px;height:7px;flex:none;border:solid var(--text3);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg);margin-right:3px}
@@ -34,7 +80,7 @@ body:has(#gate:not([hidden])) :is(.site,#main>.top){display:none}
 .brief-stock p{margin:0;flex-basis:100%}
 #brief #brief-more{display:block;color:var(--accent);font-size:14px;width:100%}
 #brief #brief-more:not([hidden])+#brief-rule{margin-top:0}
-@media(max-width:480px){.brief-tabs{font-size:13px}#brief-groups{padding:0 12px}.brief-stock{padding-left:6px}#brief-lead{font-size:15px}}
+@media(max-width:480px){.brief-tabs{font-size:13px}#brief-groups{padding:0 12px}.brief-stock{padding-left:6px}#main #brief-title{font-size:26px}#main .top .meta{margin:0;font-size:12px;color:var(--text2)}#status .btn{min-height:44px}}
 @media(max-width:350px){.brief-tabs{grid-template-columns:repeat(2,1fr)}}
 #app .close-stats{padding:16px 18px}
 .close-links{display:flex;justify-content:space-between;padding:0 18px;font-size:14px}

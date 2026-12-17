@@ -1,8 +1,18 @@
 (() => {
   const $ = id => document.getElementById(id);
-  const R = research({...JSON.parse($('discover-data').textContent), changes:{}});
+  const input = JSON.parse($('discover-data').textContent);
+  for (const m of Object.values(input.market)) {
+    if (!m.trail) continue;
+    m.rows = {};
+    for (const [code, pair] of Object.entries(m.trail)) m.rows[code] = Array(5).concat(pair);
+    delete m.trail;
+  }
+  const R = research({...input, changes:{}});
   $('discover-data').textContent = '';
   const {market, days, dates, changes} = R;
+  const detailIndex = $('detail-index') && JSON.parse($('detail-index').textContent);
+  $('detail-index')?.remove();
+  const loaded = new Set();
   $('setup-options').innerHTML = Object.entries(R.setups).map(([key, [title]]) => `<option value="${key}">${title}</option>`).join('');
   const esc = s => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
   const pct = (v, n = 2, unit = '%') => v == null ? '—' : `<span class="${v > 0 ? 'up' : v < 0 ? 'down' : ''}">${v > 0 ? '+' : ''}${v.toFixed(n)}${unit}</span>`;
@@ -170,7 +180,7 @@
     $('found').innerHTML = stats(opportunity ? [['符合条件', enough ? yes.length : '—'], ['其中明显上行', enough ? yes.filter(r => r.rising).length : '—'],
       ['多类重叠', enough ? yes.filter(r => r.hits.length > 1).length : '—'], ['资料不足', missing.length]] :
       [['符合条件', yes.length], ['近五日均未上榜', count], ['当日上榜', market[day].complete ? yes.filter(r => r.list).length : '—'], ['缺少条件数据', missing.length]]) +
-      (info.length ? `<p class="note">${info.join(opportunity ? '' : ' · ')}</p>` : '');
+      (info.length ? `<details class="screen-notes" ${enough ? '' : 'open'}><summary>筛选说明与数据缺口</summary><p class="note">${info.join(opportunity ? '' : ' · ')}</p></details>` : '');
     $('save').disabled = !yes.length;
     renderRows();
     tracking();
@@ -430,6 +440,18 @@
     $('matches').innerHTML = found.length ? `<div class="actions"><span>${found.length} 只匹配</span>${found.slice(0, 10).map(r => name(r, day)).join('')}</div>` :
       empty('研究日没有匹配的有效主板行情。');
   }
+  async function loadDetails(group, host) {
+    const part = await stockDetail(group, detailIndex.tags, host, stock);
+    if (!part) return;
+    for (const [date, quotes] of Object.entries(part.changes)) Object.assign(changes[date] ??= {}, quotes);
+    for (const [date, quotes] of Object.entries(part.past || {})) {
+      if (market[date]?.archive) Object.assign(market[date].rows, quotes);
+    }
+    Object.assign(R.candles ??= {}, part.candles);
+    loaded.add(group);
+    // 切换研究日或股票时，旧请求只补缓存，不覆盖当前内容。
+    if (host.isConnected && mode === 'stock') stock();
+  }
   function stock() {
     if ($('detail-changes')) {
       Object.assign(changes, JSON.parse($('detail-changes').textContent));
@@ -442,7 +464,8 @@
     $('return').textContent = back?.view === 'review' ? '返回反向复盘' : '返回筛选结果';
     $('watch').innerHTML = trackedRows(held, watch, code => {
       const a = market[day].rows[code];
-      return {name: a?.[0], pct: a?.[2], values: changes[day]?.[code]};
+      const brief = detailIndex?.summaries[day]?.[code];
+      return {name: a?.[0], pct: a?.[2], values: changes[day]?.[code] || (brief && Array(10).concat(brief))};
     }, esc);
     const r = rows.find(s => s.code === active);
     const toggle = `<button class="more" id="follow">${watch.includes(active) ? '取消关注' : '加入关注'}</button>`;
@@ -451,6 +474,15 @@
         `<h2>当日成交量较大的股票</h2><div class="actions">${rows.filter(s => s.vol)
           .sort((a, b) => b.vol - a.vol).slice(0, 6).map(s => name(s, day)).join('')}</div>`;
       return;
+    }
+    const heading = `<h2>${esc(r.name)}<small>${r.code.slice(2)} · ${esc(r.ind || '行业不明')} · ${day}</small></h2>`;
+    if (detailIndex) {
+      const group = Number(r.code.slice(2)) % detailIndex.tags.length;
+      if (!loaded.has(group)) {
+        $('profile').innerHTML = `${heading}<p id="detail-status" class="note" role="status">正在加载个股详情和 K 线…</p>`;
+        loadDetails(group, $('detail-status'));
+        return;
+      }
     }
     const industry = groups.get(r.ind), i = dates.indexOf(day);
     const records = dates.slice(Math.max(0, i - 19), i + 1).reverse().filter(d => market[d]);
@@ -462,7 +494,7 @@
       return `<tr><td>${d.slice(5)}</td><td>${pct(a?.[2])}</td><td>${past?.stage ?? '待核'}<small>${esc(brief)}</small></td><td>${label(R.listed(r.code, d))}</td>
         <td>${flow(a?.[5])}<small>${a?.[5] != null ? m.flow : ''}</small></td><td>${ratio(a?.[4])}</td><td>${a?.[3].toFixed(2) ?? '—'}</td></tr>`;
     });
-    $('profile').innerHTML = `<div class="actions"><h2>${esc(r.name)}<small>${r.code.slice(2)} · ${esc(r.ind || '行业不明')} · ${day}</small></h2>${toggle}
+    $('profile').innerHTML = `<div class="actions">${heading}${toggle}
       <a href="个股分析.html#${r.code}" data-v="个股分析" data-stock="${r.code}">个股分析</a>
       <a class="local" href="决策.html#overview/${r.code}">打开决策分析</a>${day !== days.at(-1) ? '<span>个股分析和决策使用最新行情</span>' : ''}</div>
       ${stats([['收盘', r.close.toFixed(2)], ['当日涨幅', pct(r.pct)], ['五日涨幅', pct(trend?.recent)], ['主力净额', flow(r.net)]])}
@@ -525,9 +557,43 @@
       $('contrast').querySelector('button').focus({preventScroll: true});
     }
   }
-  $('review').onchange = () => { caseLimit = 30; reverse(); };
-  $('day').onchange = () => { setDay($('day').value); switchTo(mode); };
-  document.querySelector('.modes').onchange = e => { back = null; switchTo(e.target.value); };
+  // 切换日期前保留上次完整结果，避免把仅供跨日计算的摘要当成全量行情。
+  let request = 0;
+  function study(view, date = day) {
+    const stamp = ++request, start = $('start').value;
+    const needed = view === 'review' ? [start] : view === 'rotation' ?
+      dates.slice(Math.max(0, dates.indexOf(date) - 4), dates.indexOf(date) + 1) : [date];
+    const missing = needed.filter(d => market[d]?.archive);
+    const finish = () => {
+      back = null;
+      if (day !== date) setDay(date);
+      if (view === 'review') caseLimit = 30;
+      switchTo(view);
+    };
+    if (!missing.length) return finish();
+    $('coverage').textContent = `正在读取 ${missing.length} 个研究日…`;
+    $('day').value = day;
+    document.querySelector(`[name=view][value="${mode}"]`).checked = true;
+    Promise.all(missing.map(async d => {
+      const m = market[d], [name, tag] = m.archive;
+      const part = JSON.parse((await parent.getPages(name, tag))[name]);
+      if (part.day !== d || !part.rows) throw Error('old');
+      m.rows = part.rows;
+      delete m.archive;
+    })).then(() => {
+      if (stamp === request) finish();
+    }).catch(() => {
+      if (stamp !== request) return;
+      $('coverage').textContent = '研究日加载失败，仍显示上次结果。';
+      const b = document.createElement('button');
+      b.className = 'more'; b.textContent = '重新加载';
+      b.onclick = () => study(view, date);
+      $('coverage').append(b);
+    });
+  }
+  $('review').onchange = () => study('review');
+  $('day').onchange = () => study(mode, $('day').value);
+  document.querySelector('.modes').onchange = e => study(e.target.value);
   document.querySelector('.discover').addEventListener('click', e => {
     const b = e.target.closest('button');
     if (!b) return;

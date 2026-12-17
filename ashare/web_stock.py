@@ -38,7 +38,9 @@ def _earnings(day, reports):
     archive = paths.DATA / 'research/factor-study/quality/visible.csv.gz'
     if archive.is_file():
         try:
-            frame = pd.read_csv(archive, usecols=lambda c: c in ('code', 'period', 'published', 'net_profit', 'roe'))
+            frame = pd.read_csv(archive, usecols=lambda c: c in ('code', 'period', 'published', 'net_profit', 'roe', 'eps_ttm'))
+            # 历史长表可能含后续修订，文件晚于观察日时不能用于当时的估算。
+            available = date.fromtimestamp(archive.stat().st_mtime).isoformat() <= day
             frame = frame[(frame.period < frame.published) & (frame.published <= day)].copy()
             for field in ('net_profit', 'roe'):
                 if field in frame:
@@ -53,6 +55,10 @@ def _earnings(day, reports):
                 result[r.code] = dict(period=r.period, published=r.published, profit=r.net_profit,
                                       roe=roe * 100 if pd.notna(roe) else None,
                                       yoy=yoy, source='BaoStock 存档', label='净利润')
+                eps = getattr(r, 'eps_ttm', None)
+                if (available and r.published < day and isinstance(eps, (int, float))
+                        and math.isfinite(eps) and eps != 0):
+                    result[r.code]['epsTtm'] = eps
         except (OSError, ValueError, KeyError, TypeError):
             logging.getLogger(__name__).exception('个股分析：财报存档未读全')
     for code, r in reports.items():
@@ -72,6 +78,8 @@ def _earnings(day, reports):
                 continue
             if other.get('period') == r['period']:
                 summary['consolidated'] = dict(profit=other['profit'], published=other['published'])
+                if 'epsTtm' in other and other['published'] == r['published']:
+                    summary['epsTtm'] = other['epsTtm']
             result[code] = summary
     cutoff = str(date.fromisoformat(day) - timedelta(days=185))
     for r in result.values():
@@ -196,6 +204,8 @@ def build(data, study=None):
         e = earnings.get(code)
         basis = reports[code] if e and e['label'] == '归母净利润' and not e.get('stale') else {}
         valuation = decision_feed.multiples(q['close'], quotes.get(code, {}), basis)
+        if e and not e.get('stale') and e.get('epsTtm'):
+            valuation['rollingPe'] = round(q['close'] / e['epsTtm'], 2)
         stocks[code] = dict(quote, change=change, volume=volume, rank=ranks.get(code),
                             lists=market['lists'].get(code, '' if market['complete'] else None),
                             nets=nets, am=am, pm=pm, splitIssue=issue, ft=flow.get('ft'), profile=desk['overhead'].get(code),
@@ -216,7 +226,7 @@ def page(data, study=None, *, report=None):
     note = ' · 最新快照缺失，已回退' if report['fallback'] else ''
     body = f'''<main class="wrap discover stock-page">
     <header class="top"><div><h1>个股分析</h1><p>{day} 收盘 · 沪深主板 {len(report['stocks']):,} 只{note}</p></div>
-    <form role="search" id="stock-search"><input type="search" id="query" aria-label="股票名称或代码"
+    <form role="search" id="stock-search" data-split><input type="search" id="query" aria-label="股票名称或代码"
       placeholder="股票名称或代码" autocomplete="off" required><button type="submit" class="more pri">查询</button></form></header>
     <div id="matches" role="status"></div><noscript>请启用 JavaScript 查询个股。</noscript>
     <div id="analysis" hidden></div>

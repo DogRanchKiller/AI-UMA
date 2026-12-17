@@ -1,7 +1,7 @@
 ﻿param([switch]$Unregister, [switch]$WindowOnly)
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
-$Entry = Join-Path $PSScriptRoot 'run.cmd'
+$Entry = "$env:LOCALAPPDATA\Programs\Python\Python312\pythonw.exe"
 $Tasks = [ordered]@{
     'AI股市分析-时窗核对' = @{ Job = 'window'; At = @('09:28','09:33','11:43','12:15','15:55','18:05','18:25','18:35','18:55') }
     'AI股市分析-收取锁定' = @{ Job = 'morning'; At = @('09:05') }
@@ -32,7 +32,7 @@ foreach ($name in $Tasks.Keys) {
     $triggers = @($task.At | ForEach-Object {
         New-ScheduledTaskTrigger -Weekly -DaysOfWeek $days -At ([datetime]::ParseExact($_, 'HH:mm', $null))
     })
-    $action = New-ScheduledTaskAction -Execute $Entry -Argument "automation $($task.Job)" -WorkingDirectory $Root
+    $action = New-ScheduledTaskAction -Execute $Entry -Argument "scripts\run_background.pyw automation $($task.Job)" -WorkingDirectory $Root
     Register-ScheduledTask -TaskName $name -Action $action -Trigger $triggers -Settings $settings `
         -Principal $principal -Description "python -m ashare.automation $($task.Job)" -Force | Out-Null
     Write-Host "已注册 $name  $($task.At -join '、')"

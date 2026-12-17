@@ -62,6 +62,15 @@ def prepare():
         trend = PRE/'state/data/trend_research'
         if trend.is_dir() and not (root/'data/trend_research').exists():
             shutil.copytree(trend,root/'data/trend_research')
+        # 老试跑没有行业和估值版本。只补正式迁入档中已封存的原件，不覆盖试跑期间的新记录。
+        for pattern in ('brief/????-??-??.json', 'brief/industry/????-??-??.json',
+                        'brief/value/????-??-??/*.json', 'brief/value/????-??-??/latest.txt',
+                        'acceptance/wealth/R04/????-??-??/baskets.json', 'research/model-lab/audit-protocol.json'):
+            for src in (FORMAL/'data').glob(pattern):
+                dest = root/src.relative_to(FORMAL)
+                if not dest.exists():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src,dest)
         env = dict(os.environ,ASHARE_HOME=str(root))
         subprocess.run([sys.executable,'-B','-m','ashare.decision_feed','offline'],env=env,cwd=ROOT/'app',check=True,timeout=1500)
         # 离线重建可在趋势刷新失败时正常退出，直接用盘前程序复核封存日期、时间和报价。

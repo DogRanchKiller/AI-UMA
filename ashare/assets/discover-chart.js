@@ -15,6 +15,23 @@ function cycleDates(closed, end) {
   }).join(' · ');
 }
 
+// 仅线上分栏带校验码。由外层复用已校验的分组，网址不含股票代码。
+async function stockDetail(group, tags, host, retry) {
+  const name = `detail-${group}`;
+  try {
+    const pages = await parent.getPages(name, tags[group]);
+    return JSON.parse(pages[name]);
+  } catch (e) {
+    if (!host.isConnected) return;
+    host.textContent = e.message === 'old' ? '行情已更新，请刷新页面。' : '暂时无法加载详情和 K 线。';
+    const button = document.createElement('button');
+    button.className = 'more';
+    button.textContent = '再试一次';
+    button.onclick = retry;
+    host.append(button);
+  }
+}
+
 // 只展开选中股票，研究日之后的开高低收和因子都不进入图形。
 async function discoverBars(R, code, day) {
   const [encoded, turns] = R.candles[code], days = R.candleDays, n = days.length;

@@ -1055,6 +1055,11 @@ def refresh_live() -> bool:
         log(str(exc))
         return False
     write_local_live(data)
+    if datetime.now().hour >= 15:
+        try:
+            brief.seal_value(data.get('brief'), pages.get('个股分析', ''), _write_text, date.today())
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            log(f'价值简报版本未保存：{exc}')
     if paths.copy_dir():
         _copy_out(*(p.name for p in paths.REPORTS.glob('????-??-??.html') if (paths.day_dir(p.stem) / 'summary.json').is_file()),
                   *(name for name in web.COPY_PAGES if (paths.REPORTS / name).is_file()))
@@ -1099,8 +1104,8 @@ def _check_picks(picks, day, page):
 
 
 def live_data(pages=None) -> dict:
-    """盘中页的数据（见 live.page）：最近一次复盘的名单、最近两次复盘的情绪、agent 的点评。"""
-    done = sorted(p.parent.name for p in paths.DAILY.glob('????-??-??/summary.json'))[-2:]
+    """首页的主板成交走势、最近一次复盘的名单、最近两次复盘的情绪、agent 的点评。"""
+    done = sorted(p.parent.name for p in paths.DAILY.glob('????-??-??/summary.json'))[-20:]
     days = [json.loads((paths.DAILY / d / 'summary.json').read_text(encoding='utf-8')) for d in done]
     if any(not isinstance(s, dict) or s.get('day', d) != d for d, s in zip(done, days)):
         raise Skip('复盘摘要与交易日不符，暂缓打包')
@@ -1113,6 +1118,7 @@ def live_data(pages=None) -> dict:
     lists = [] if picks is None else [
         {'code': r.code, 'name': r.name, 'list': r.list, 'boards': int(r.boards) if r.boards == r.boards else 0,
          'close': _plain(round(float(r.close), 2)),
+         **{k: _plain(getattr(r, k, None)) for k in ('pct', 'net_am', 'net_pm', 'net_main')},
          'amount': _plain(float(getattr(r, 'amount', 'nan'))),     # 成交额（元），盘中页 9:25 算竞价成交占比
          **{k: _plain(getattr(r,k,None)) or '' for k in ('reason','top_concept','industry')}} for r in picks.itertuples()]
     spec = frozen.load()
@@ -1125,8 +1131,9 @@ def live_data(pages=None) -> dict:
     payload = json.dumps(pages, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
     version = hashlib.sha256(payload).hexdigest()[:16] if pages else ''
     return {'day': day, 'pages_v': version, 'made': f'{datetime.fromtimestamp(f.stat().st_mtime):%m-%d %H:%M}' if picks is not None else '',
-            'brief': brief.build(day, lists, summary, pages.get('个股分析', '')),
-            'lists': lists, 'days': [{k: _plain(s.get(k)) for k in LIVE_SUMMARY} for s in days], 'notes': _notes()}
+            'brief': brief.build(day, lists, summary, pages.get('个股分析', ''), complete=picks is not None),
+            'turnover': [[d, _plain(report.market_amount(s))] for d, s in zip(done, days)],
+            'lists': lists, 'days': [{k: _plain(s.get(k)) for k in LIVE_SUMMARY} for s in days[-2:]], 'notes': _notes()}
 
 
 def _notes() -> dict:

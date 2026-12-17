@@ -98,24 +98,32 @@ WATCH = """<section id="watch" aria-labelledby="watch-title">
 
 HEADER = ('<header class="top"><div><h1 id="brief-title">每日简报</h1></div><p class="meta">{meta}</p></header>\n')
 
-GATE = """<form id="gate" class="panel gate" hidden><h2>沪深主板</h2>
-<p class="muted">输入密码查看盘中行情和复盘。解锁后这台设备会记住。</p>
-<label for="pw" class="sr">密码</label><div class="gate-row"><input id="pw" type="password" autocomplete="current-password" required>
-<button type="submit" id="pw-go" class="btn">打开</button></div><p id="gate-msg" class="gate-msg" role="alert"></p></form>
+GATE = """<div id="opening" role="status"><span id="opening-text">正在打开简报…</span>
+<button type="button" class="btn" id="opening-retry" hidden>重新连接</button></div>
+<form id="gate" class="panel gate" hidden>
+<svg class="gate-icon" width="56" height="56" viewBox="0 0 56 56" aria-hidden="true"><rect width="56" height="56" rx="14" fill="currentColor"/>
+<path d="M12 37 23 25 31 31 44 16 M33 16H44V27" fill="none" stroke="var(--on-pri)" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.5"/></svg>
+<h2>沪深主板</h2><p class="muted">解锁后查看每日简报、行情与复盘</p>
+<label for="pw" class="sr">访问密码</label><div class="gate-row"><input id="pw" type="password" placeholder="访问密码" autocomplete="current-password" required>
+<button type="submit" id="pw-go" class="btn">打开简报</button></div><p id="gate-msg" class="gate-msg" role="alert"></p>
+<small>这台设备会记住密码，回访时可先看已保存的简报。</small></form>
 """
 
-BODY = """<section id="brief" aria-label="每日简报" hidden>
+BODY = """<div id="status" class="status idle"><span class="dot" aria-hidden="true"></span><span id="status-text">正在取数…</span>
+<span id="status-at" class="at"></span><button type="button" id="refresh" class="btn">现在刷新</button><ul id="status-errs" hidden></ul></div>
+<section id="brief" aria-label="每日简报" hidden>
+<div class="brief-overview"><div id="breadth" class="panel" hidden></div>
 <p id="brief-lead"></p><div id="brief-alert" role="status"></div>
+<section id="brief-changes" aria-label="每日变化" hidden></section></div>
+<div class="sector-list"><h2>行业观察</h2>
 <div class="brief-tabs" role="group" aria-label="观察方向">
 <button type="button" data-kind="short" aria-pressed="true">短线强势</button>
 <button type="button" data-kind="pull" aria-pressed="false">回调突破</button>
 <button type="button" data-kind="trend" aria-pressed="false">趋势波段</button>
 <button type="button" data-kind="value" aria-pressed="false">中长期价值</button></div>
-<p id="brief-count"></p><div class="panel" id="brief-groups"></div>
+<p id="brief-count"></p><div id="brief-value" hidden></div><div class="panel" id="brief-groups"></div>
 <button type="button" id="brief-more" aria-expanded="false" aria-controls="brief-groups" hidden></button>
-<p id="brief-rule"></p></section>
-<div id="status" class="status idle"><span class="dot" aria-hidden="true"></span><span id="status-text">正在取数…</span>
-<span id="status-at" class="at"></span><button type="button" id="refresh" class="btn">现在刷新</button><ul id="status-errs" hidden></ul></div>
+<p id="brief-rule"></p></div></section>
 <noscript><p class="warn">这个页面要在浏览器里开着 JavaScript 才能取数。</p></noscript>
 <section id="now"><h2><span id="now-title">现在的盘面</span><small>只描述盘面，不是买卖信号</small></h2>
 <div id="idx" class="panel idx" hidden></div><dl id="judge" class="panel judge"></dl></section>
@@ -135,7 +143,8 @@ BODY = """<section id="brief" aria-label="每日简报" hidden>
 """
 
 
-VIEW = """<div id="view" class="view" hidden><iframe id="view-f" title="栏目内容"></iframe>
+VIEW = """<main id="twilight" hidden></main>
+<div id="view" class="view" hidden><iframe id="view-f" title="栏目内容"></iframe>
 <p id="view-msg" class="view-msg" role="status"></p></div>
 """
 
@@ -155,14 +164,16 @@ def page(data: dict | None = None, online: bool = False) -> str:
     toc = TOC if online else (TOC[0], ('watch', '盘中变化'), *TOC[1:])
     toc = (('brief', '行业观察'), *toc)
     body = BODY.replace('{links}', links)
+    sync = ('<div id="sync" hidden><span id="sync-state" role="status"></span>'
+            '<button id="sync-retry" type="button" class="btn" hidden>重试</button></div>' if online else '')
     if not online:
         body = body.replace('<section id="comments"', WATCH + '<section id="comments"')
     html = ('<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
             f'{web.VIEWPORT}\n'
             + ('<meta name="robots" content="noindex">\n' if online else '') +
-            f'<title>盘中</title>\n<style>{web.CSS}{viz.CSS}{CSS}{"" if online else PLAN_CSS}</style>\n</head>\n<body>\n{web.nav("盘中", online, toc)}'
+            f'<title>盘中</title>\n<style>{web.CSS}{viz.CSS}{CSS}{TWILIGHT_CSS if online else PLAN_CSS}</style>\n</head>\n<body>\n{web.nav("盘中", online, toc)}'
             f'<main class="wrap" id="main">\n'
-            f'{HEADER.format(meta=meta)}{GATE if online else ""}<div id="app"{" hidden" if online else ""}>\n{body}'
+            f'{HEADER.format(meta=meta)}{GATE if online else ""}<div id="app"{" hidden" if online else ""}>\n{sync}{body}'
             f'<footer id="notes"><h2>说明</h2><ul>{notes}</ul></footer>\n</div>\n</main>\n{VIEW if online else ""}'
             f'{embed}<script>{web.NAV_SCRIPT}</script>\n<script>{web.A11Y_SCRIPT}</script>\n{viz.tag()}'
             f'<script>const CFG = {json.dumps(cfg)};\n{SCRIPT if online else LOCAL_SCRIPT}</script>\n</body>\n</html>\n')
@@ -185,13 +196,15 @@ SCRIPT_FETCH = assets.text('live-fetch.js')
 
 SCRIPT_JUDGE = assets.text('live-judge.js')
 
-SCRIPT_VIEW = assets.text('live-view.js') + assets.text('daily-change.js') + assets.text('live-brief.js')
+SCRIPT_VIEW = (assets.text('live-view.js') + assets.text('daily-change.js')
+               + assets.text('brief-changes.js') + assets.text('live-brief.js'))
 
 SCRIPT_BOOT = assets.text('live-boot.js')
 
-SCRIPT = SCRIPT_FETCH + SCRIPT_JUDGE + SCRIPT_VIEW + SCRIPT_BOOT
+SCRIPT = SCRIPT_FETCH + SCRIPT_JUDGE + SCRIPT_VIEW + assets.text('twilight.js') + SCRIPT_BOOT
 LOCAL_SCRIPT = (SCRIPT_FETCH + SCRIPT_JUDGE + SCRIPT_VIEW
                 + assets.text('watch-change.js') + assets.text('plan-review.js') + assets.text('live-watch.js') + SCRIPT_BOOT)
 
 CSS = assets.text('live.css')
+TWILIGHT_CSS = assets.text('twilight.css')
 PLAN_CSS = assets.text('plan-review.css')

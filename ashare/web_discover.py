@@ -8,8 +8,8 @@ from . import assets, web
 def page(data):
     payload = json.dumps({k: v for k, v in data.items() if k not in ('desk', 'changes', 'candles')}, ensure_ascii=False,
                          allow_nan=False, separators=(',', ':')).replace('<', '\\u003c')
-    details = ''.join(f'<script type="application/json" id="detail-{key}">{web._json(data[key])}</script>'
-                      for key in ('changes', 'candles'))
+    details = (f'<script type="application/json" id="detail-changes" data-split>{web._json(data["changes"])}</script>'
+               f'<script type="application/json" id="detail-candles">{web._json(data["candles"])}</script>')
     errors = ''.join(f'<p class="note">{escape(e)}</p>' for e in data['errors'])
     modes = ''.join(f'<label><input type="radio" name="view" value="{key}"'
                     f'{" checked" if key == "finder" else ""}><span>{name}</span></label>'

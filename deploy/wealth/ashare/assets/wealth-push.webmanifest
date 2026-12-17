@@ -1,0 +1,9 @@
+{
+  "id": "/desk.html",
+  "name": "私人财富助手",
+  "short_name": "财富助手",
+  "lang": "zh-CN",
+  "start_url": "/desk.html",
+  "scope": "/desk.html",
+  "display": "standalone"
+}

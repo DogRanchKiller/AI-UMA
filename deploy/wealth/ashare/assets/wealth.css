@@ -1,0 +1,13 @@
+.trial{max-width:840px;padding:24px clamp(16px,4vw,40px) 48px}
+.trial .top span,.trial p,.totals{color:var(--text2)}
+.steps,.totals{display:flex;gap:12px;margin:20px 0;flex-wrap:wrap}
+.steps select,.steps button,.trial summary{font:inherit;min-height:44px;margin:0;cursor:pointer}
+.steps select{flex:1;min-width:0;background:var(--panel);color:var(--text);border:1px solid var(--line2);border-radius:var(--r2);padding:0 10px}
+.totals{padding:18px;background:var(--panel2);border-radius:var(--r);font-size:14px}
+.totals div{flex:1 0 auto}
+.totals strong{display:block;color:var(--text);font-size:clamp(17px,3vw,23px);font-weight:600}
+.trial p{margin:5px 0}.trial h2{margin-bottom:6px;font-size:21px}
+.trial h3{font-size:16px;margin:18px 0 4px}.trial .task{color:var(--text);font-size:16px}
+.trial article{margin-bottom:0}.trial details{border-top:1px solid var(--line);padding:4px 0}
+.trial article details{margin-top:20px}.trial summary{padding:10px 0;color:var(--accent)}
+@media(max-width:530px){.totals div:first-child{flex-basis:100%}.totals div:first-child strong{font-size:25px}.trial .top{gap:6px}.trial .top span{font-size:13px}}

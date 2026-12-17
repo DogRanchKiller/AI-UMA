@@ -167,4 +167,13 @@ def write(day, checks):
             lines.extend([f'## {name} · 待核', '', reason, ''])
     text = '\n'.join(lines)+'\n'
     daily._write_text(text, paths.REPORTS/'模拟与归因.md')
+    research = checks.get('模型研究', {}).get('ok', False)
+    decision = checks.get('D1结算', {}).get('ok', False)
+    if research or decision:
+        from . import audit_report
+        try:
+            report = audit_report.write(day, frame, research=research, decision=decision)
+            checks['盲评与成交复核'] = dict(ok=not report['issues'], detail='、'.join(report['issues']) or '本机逐笔复核已生成')
+        except ERRORS as exc:
+            checks['盲评与成交复核'] = dict(ok=False, detail=str(exc) if type(exc) is ValueError else '原件或复核文件待核')
     return text

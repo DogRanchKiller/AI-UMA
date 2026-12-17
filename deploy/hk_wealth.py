@@ -58,9 +58,9 @@ def market(data, office, day, dest):
     root = dest.parents[3]
     if root != data:
         # 旧试跑没有简报模块。只在独立接续目录生成，保留来源目录的原件。
-        for name in ('daily','research'):
+        for name in ('daily','research','decision','bars.csv.gz'):
             if not (root/name).exists():
-                (root/name).symlink_to(data/name, target_is_directory=True)
+                (root/name).symlink_to(data/name, target_is_directory=(data/name).is_dir())
         if not (root.parent/'复盘').exists():
             (root.parent/'复盘').symlink_to(data.parent/'复盘',target_is_directory=True)
         (root/'brief').mkdir(exist_ok=True)

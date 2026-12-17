@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>盘前简报 · 主板复盘</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f4f9;--card:#fff;--ink:#171933;--sub:#64697e;--line:#1a17301a;--accent:#5752c6;--button:#5752c6;--on:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#0d101a;--card:#161a28;--ink:#f5f5fc;--sub:#a2a9be;--line:#ffffff1f;--accent:#b7baff;--button:#b7baff;--on:#171933}}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;overflow-wrap:anywhere}
+main{max-width:36rem;margin:auto;padding:28px 18px 60px}h1{margin:0;font-size:28px}h2{margin:0 0 4px;font-size:17px;color:var(--accent)}
+small,#status{display:block;color:var(--sub);font-size:15px}form,article{background:var(--card);margin:18px 0;border-radius:18px;padding:18px}
+input,button{box-sizing:border-box;display:block;width:100%;padding:11px;border-radius:12px;border:1px solid var(--line);font:inherit;margin-top:10px}
+input{background:var(--bg);color:var(--ink)}button{background:var(--button);color:var(--on);font-weight:600;cursor:pointer}
+section+section{border-top:1px solid var(--line);padding-top:16px;margin-top:16px}p{margin:0;white-space:pre-line;font-variant-numeric:tabular-nums}
+section:first-child p{font-size:19px;font-weight:600}a{display:inline-block;color:var(--accent);padding:10px 0}
+</style>
+<main>
+<h1>盘前简报</h1>
+<small id="date"></small>
+<form hidden><label>复盘网站密码<input type="password" required autocomplete="current-password" aria-describedby="status"></label><button>查看全文</button></form>
+<p id="status" role="status">请从微信盘前消息打开完整链接。</p>
+<article hidden></article>
+<a href="./">打开主板复盘</a>
+</main>
+<script>
+const form=document.querySelector('form'),pw=form.querySelector('input'),msg=document.querySelector('#status'),article=document.querySelector('article');
+const utf8=new TextEncoder(),decode=s=>Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));
+async function openBrief(){
+  const bytes=decode(location.hash.slice(1));
+  const iterations=new DataView(bytes.buffer).getUint32(0),salt=bytes.slice(4,20);
+  if(bytes.length<55||iterations<1||iterations>5000000)throw Error();
+  async function show(raw){
+    const mac=await crypto.subtle.importKey('raw',raw,{name:'HMAC',hash:'SHA-256'},false,['sign']);
+    const sub=await crypto.subtle.sign('HMAC',mac,utf8.encode('ashare-preopen-v1'));
+    const key=await crypto.subtle.importKey('raw',sub,'AES-GCM',false,['decrypt']);
+    const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:bytes.slice(20,32),additionalData:bytes.slice(0,20)},key,bytes.slice(32));
+    const stream=new Blob([plain]).stream().pipeThrough(new DecompressionStream('gzip'));
+    const [day,source,rows]=await new Response(stream).json();
+    const today=new Date(Date.now()+28800000).toISOString().slice(0,10);
+    document.querySelector('#date').textContent=day+(day<today?' · 历史简报':'')+' · 行情截至 '+source;
+    for(const [heading,text] of rows){
+      const section=document.createElement('section'),h=document.createElement('h2'),p=document.createElement('p');
+      h.textContent=heading;p.textContent=text;section.append(h,p);article.append(section);
+    }
+    form.hidden=true;article.hidden=false;pw.value='';msg.textContent='';window.scrollTo(0,0);
+  }
+  try{
+    const saved=JSON.parse(localStorage.getItem('ashare-live-key'));
+    if(saved?.salt===btoa(String.fromCharCode(...salt))&&saved.iter===iterations){await show(decode(saved.key));return;}
+  }catch{ /* 微信内置浏览器通常不共享 Safari 的登录信息。 */ }
+  form.hidden=false;msg.textContent='仅在此设备解密，密码不会上传。';
+  form.onsubmit=async e=>{
+    e.preventDefault();form.querySelector('button').disabled=true;msg.textContent='正在解密…';
+    try{
+      const secret=await crypto.subtle.importKey('raw',utf8.encode(pw.value),'PBKDF2',false,['deriveBits']);
+      await show(await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt,iterations},secret,256));
+    }catch{msg.textContent='密码不符或链接不完整，请检查密码或从微信重新打开。';pw.select();}
+    finally{form.querySelector('button').disabled=false;}
+  };
+}
+if(!globalThis.crypto?.subtle||!globalThis.DecompressionStream)msg.textContent='请用新版 Safari 打开微信里的完整链接。';
+else if(location.hash)openBrief().catch(()=>{msg.textContent='链接不完整，请从微信重新打开。';});
+</script>
+</html>

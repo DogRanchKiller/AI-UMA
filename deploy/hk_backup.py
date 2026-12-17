@@ -20,7 +20,8 @@ def business():
     from ashare import local_backup
     data = paths.DATA
     files = set(cloud._state_files(False)) | set(cloud._history_files()) | set(local_backup._sources())
-    for pattern in ('brief/????-??-??.json','trend_research/**/*.json','acceptance/wealth/W02/hongkong/*/*.json*',
+    for pattern in ('trend_research/**/*.json','acceptance/wealth/R04/????-??-??/baskets.json',
+                    'acceptance/wealth/W02/hongkong/*/*.json*',
                     'acceptance/wealth/W02/hongkong/*/*.done','minute/????-??-??/guard.jsonl',
                     'ai-trial/????-??-??/*.json','automation/????-??-??/*.json','online_receipt.json'):
         files.update(data.glob(pattern))
@@ -47,7 +48,7 @@ def sources():
     if OLD in homes:
         apps.append((OLD.parent/'app','previous-app'))
     for root, prefix in apps:
-        for pattern in cloud.APP+cloud.EXTRA_APP:
+        for pattern in cloud.APP+cloud.EXTRA_APP+('scripts/run_background.pyw', 'docs/趋势研究.md'):
             for p in root.glob(pattern):
                 yield p,prefix+'/'+p.relative_to(root).as_posix()
     for p in (finance/'data').glob('*-test/**/*'):
@@ -66,15 +67,19 @@ def sources():
             p = finance/'data/finance-local/batches'/batch/name
             yield p,p.relative_to(ROOT).as_posix()
     for pattern in ('hk_*.py','bin/git','reader/preopen.html','office/office.json','office/market.json',
+                    'app/runtime-versions.txt','app/docs/完整项目部署.md','app/deploy/hk_probe.py',
+                    'app/deploy/observer.py','app/deploy/recover_hk.py','app/deploy/test_observer.py',
+                    'app/deploy/install_hk.py','app/deploy/wealth/ashare/finance_db.py',
                     'state/data/wt/finance-1217/ashare/assets/wealth-push.webmanifest',
                     'state/data/wt/finance-1217/tests/wealth-push.test.cjs','state/data/review/p0-1217/pc-probe.json.gz',
                     'office/quotes.js','office/private-trial/desk.json','office/close-research/*.json',
                     'feed/data/acceptance/wealth/W02/hongkong/*/*.json*','feed/data/acceptance/wealth/W02/hongkong/*/*.done',
-                    'feed/data/brief/*.json','continuation/prepared',
+                    'feed/data/brief/*.json','feed/data/acceptance/wealth/R04/????-??-??/baskets.json',
+                    'continuation/prepared',
                     'replay/*/*.json*'):
         for p in ROOT.glob(pattern):
             yield p,p.relative_to(ROOT).as_posix()
-    for pattern in ('hk_preopen.py','reports/*.json'):
+    for pattern in ('hk_preopen.py','reports/*.json','app/docs/模拟账户完善讨论-2026-12-07.md'):
         for p in PRE.glob(pattern):
             yield p,'preopen/'+p.relative_to(PRE).as_posix()
     for pattern in ('analysis-*.json','wechat_hk.py'):

@@ -1051,3 +1051,4 @@ NAV_ICONS = {
 _SVG = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>{}</svg>"
 CSS += LIGHT_CSS + TABBAR_CSS + MAC_CSS + ''.join(
     f'.views a[data-v="{name}"]{{--ico:url("data:image/svg+xml,{quote(_SVG.format(body))}")}}\n' for name, body in NAV_ICONS.items())
+CSS += assets.text('site-twilight.css')

@@ -1,0 +1,136 @@
+from concurrent.futures import ThreadPoolExecutor
+import shutil
+
+import pytest
+
+from ashare.wealth_book import confirm, load, preview, replay
+
+
+A = 'sample-demo'
+C = 'sh600001'
+
+
+def evt(i, kind, **values):
+    day = 16 if i < 8 else 17
+    time = '15:00:00' if values.get('observation') == '收盘' else f'10:{i:02}:00'
+    return dict(account=A, confirmed=True, source='manual', id=str(i), kind=kind,
+                at=f'2026-12-{day}T{time}', **values)
+
+
+def sample():
+    return [evt(1, 'open', cash=2000000),
+            evt(2, 'order', side='buy', code=C, qty=300, price=10000, fee=500),
+            evt(3, 'fill', order='2', deal='a', qty=100, price=9900, fee=250),
+            evt(4, 'fill', order='2', deal='b', qty=100, price=9900, fee=250),
+            evt(5, 'cancel', order='2'),
+            evt(6, 'fee', day='2026-12-16', deal='a', fee=260),
+            evt(7, 'mark', prices={C: 10000}, observation='收盘'),
+            evt(8, 'order', side='sell', code=C, qty=100, price=11000, fee=600),
+            evt(9, 'fill', order='8', deal='c', qty=100, price=11000, fee=600),
+            evt(10, 'dividend', code=C, amount=1200, bonus=10, available=False),
+            evt(11, 'flow', amount=220000, prices={C: 10000}),
+            evt(12, 'flow', amount=-100000, prices={C: 10000}),
+            evt(13, 'reconcile', cash=2032090, positions={C: 110}),
+            evt(14, 'mark', prices={C: 10000}, observation='收盘')]
+
+
+# 独立手算，各列依次为现金、委托占款、持有、可卖、累计费用，金额为分。
+EXPECTED = [(2000000, 0, 0, 0, 0), (2000000, 300500, 0, 0, 0),
+            (1900750, 200250, 100, 0, 250), (1801500, 100000, 200, 0, 500),
+            (1801500, 0, 200, 0, 500), (1801490, 0, 200, 0, 510),
+            (1801490, 0, 200, 0, 510), (1801490, 0, 200, 100, 510),
+            (1910890, 0, 100, 100, 1110), (1912090, 0, 110, 100, 1110),
+            (2132090, 0, 110, 100, 1110), (2032090, 0, 110, 100, 1110),
+            (2032090, 0, 110, 100, 1110), (2032090, 0, 110, 100, 1110)]
+
+
+def walkthrough(root):
+    source, backup, restored = (root/name for name in ('source', 'backup', 'restored'))
+    events = sample()
+    for i, event in enumerate(events):
+        if i == 2:
+            with ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(lambda x: confirm(source, A, x), [event, dict(event, id='second')]))
+            assert sorted(results) == sorted(['已确认', '重复'])
+        else:
+            assert confirm(source, A, event) == '已确认'
+        if i == 6:
+            shutil.copytree(source, backup)
+    rows = [dict(events[2], id='bill', fee=260, source='statement'), dict(events[2], deal=''), events[2]]
+    checks = preview(events, rows)
+    assert [r['status'] for r in checks] == ['重复', '待匹配', '差异']
+    assert checks[1]['candidates'] == ['a', 'b']
+    assert confirm(source, A, rows[0]) == '重复'
+    actual, digest = load(source, A)
+    state = replay(A, actual)
+    assert [(r['cash'], r['reserved'], r['positions'].get(C, 0), r['sellable'].get(C, 0), r['fees'])
+            for r in state['history']] == EXPECTED
+    assert state['curve'][-1]['profit'] == 22090 and not state['disputes']
+    assert state['curve'][-1]['equity'] == 2142090
+    shutil.copytree(backup, restored)
+    for event in actual[7:]:
+        confirm(restored, A, event)
+    assert load(restored, A) == (actual, digest) and replay(A, load(restored, A)[0]) == state
+    return dict(expected=EXPECTED, actual=state, concurrent=results, preview=checks, restored_sha256=digest)
+
+
+def test_recovery(tmp_path):
+    walkthrough(tmp_path)
+
+
+def test_dispute_and_correction(tmp_path):
+    for e in sample()[:5]:
+        confirm(tmp_path, A, e)
+    conflict = dict(sample()[2], id='bill', at='2026-12-16T10:05:30', fee=260)
+    assert confirm(tmp_path, A, conflict) == '待对账'
+    assert confirm(tmp_path, A, conflict) == '重复'
+    confirm(tmp_path, A, sample()[5])
+    state = replay(A, load(tmp_path, A)[0]+[evt(8, 'mark', prices={C: 9800})])
+    assert state['cash'] == 1801490 and state['available'] == state['sellable'][C] == 0
+    confirm(tmp_path, A, evt(8, 'reconcile', resolves=['dispute-bill'], cash=1801490, positions={C: 200}))
+    assert replay(A, load(tmp_path, A)[0])['sellable'][C] == 200
+    assert confirm(tmp_path, A, evt(9, 'reconcile', cash=1801490, positions={C: 199})) == '待对账'
+    assert replay(A, load(tmp_path, A)[0])['sellable'][C] == 0
+
+
+def test_fractional_units_and_missing_marks():
+    records = [evt(1, 'open', cash=0, lots=[dict(code=C, qty=2000, cost=2000000, sellable=2000)], prices={C: 10000}),
+               evt(2, 'mark', prices={C: 11000}), evt(3, 'flow', amount=220000, prices={C: 11000}),
+               evt(4, 'flow', amount=-220000, prices={C: 11000}), evt(5, 'mark', prices={C: 9900}), evt(6, 'mark')]
+    curve = replay(A, records)['curve']
+    assert [r['units'] for r in curve[1:4]] == ['20000', '22000', '20000']
+    assert all((r['gain'], r['drawdown']) == (.1, 0) for r in curve[1:4])
+    assert curve[4]['maximum'] == .1 and curve[4]['risk'] == '停止新增'
+    assert curve[5]['nav'] is None and curve[5]['risk'] == '待核'
+
+
+def test_fail_closed(tmp_path):
+    for event in sample()[:3]:
+        confirm(tmp_path, A, event)
+    for patch in [dict(confirmed=False, source='screenshot'), dict(source='simulation'), dict(kind='expired_plan'),
+                  dict(account='sample-other'), dict(deal=''), dict(qty=300), dict(price=-1)]:
+        with pytest.raises(ValueError):
+            confirm(tmp_path, A, dict(sample()[3], **patch))
+    with pytest.raises(ValueError, match='可卖'):
+        confirm(tmp_path, A, evt(5, 'order', code=C, side='sell', qty=100, price=10100, fee=500))
+    assert len(load(tmp_path, A)[0]) == 3
+
+
+def test_late_bill_and_partial_cancel(tmp_path):
+    for item in sample()[:3]:
+        confirm(tmp_path, A, item)
+    assert confirm(tmp_path, A, dict(sample()[2], trade_day='2026-12-16', at='2026-12-17T15:10:00',
+                                     id='bill', source='statement')) == '重复'
+    confirm(tmp_path, A, evt(4, 'cancel', order='2'))
+    state = replay(A, load(tmp_path, A)[0])
+    assert (state['positions'], state['reserved'], state['available']) == ({C: 100}, 0, 1900750)
+    assert state['orders']['2']['status'] == '已撤'
+    assert replay(A, sample())['reconciliation'] == '已核对'
+
+
+def test_pending_fee_and_rounding():
+    events = sample()[:2]+[evt(3, 'fill', order='2', deal='x', qty=101, price=9905, fee=250),
+                          evt(4, 'fee', day='2026-12-16', deal='x', fee=300)]
+    state = replay(A, events)
+    assert state['cash'] == 1899659 and state['reserved'] == 199200
+    assert replay(A, sample()[:1]+[sample()[1], evt(3, 'reject', order='2')])['available'] == 2000000

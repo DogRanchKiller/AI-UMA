@@ -521,8 +521,18 @@ function render() {
   const d = S.data;
   // 线上版另写这一版几点更新（GitHub Pages 给的 Last-Modified）：名单、点评是哪天的，和网站最近一次更新分开看
   const made = d?.brief && d.made?.startsWith(d.day.slice(5) + ' ') ? d.made.slice(6) : d?.made;
+  const published = CFG.online && S.sent > 0;
+  const sameDay = d?.brief && published && bj(S.sent).day === d.day;
   $('made').textContent = [d && d.day ? '名单 ' + md(d.day) + (made ? ' · 生成于 ' + made : '') : '',
-                           CFG.online && S.sent > 0 ? '线上这一版 ' + stamp(S.sent) + ' 更新' : ''].filter(Boolean).join(' · ');
+                           sameDay ? '更新于 ' + hm(S.sent) : published ? '线上这一版 ' + stamp(S.sent) + ' 更新' : ''].filter(Boolean).join(' · ');
+  if (CFG.online) {
+    const offline = window.navigator?.onLine === false;
+    $('sync').hidden = !S.cached && !S.dataError && !offline;
+    $('sync-state').textContent = (offline ? '当前离线' : S.dataError ? '更新失败' : '正在更新') +
+      ` · 显示 ${d?.day || ''} 保存的简报`;
+    $('sync-retry').hidden = !S.dataError && !offline;
+    if (typeof twilight !== 'undefined') twilight.sync();
+  }
   statusBox();
   briefView();
   judgeBox();

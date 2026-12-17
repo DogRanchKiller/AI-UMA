@@ -276,6 +276,75 @@ def test_pages_seal_round_trip_and_stable_ciphertext(site, remotes):
     assert _git_at(public, 'rev-parse', 'main') == head
 
 
+def test_large_brief_round_trip_and_worker_version():
+    data = {'pages_v': 'sample', 'brief': {'groups': ['行业观察'] * 1200}}
+    key = bytes(32)
+    files = online.site_files(data, {'复盘': '<p>复盘</p>'}, key, 'AAAA', 1000)
+    box = json.loads(files['data.json'])
+    shell = live.shell(files['index.html'])
+    assert box['z'] == 'gzip' and len(files['data.json']) < 4096
+    assert _open(box, key) == {**data, 'shell': shell}
+    assert shell and shell in files['brief-worker.js']
+
+
+def test_lazy_pages_share_authenticated_details_and_keep_offline_copy():
+    key = bytes(32)
+    values = list(range(15))
+    bars = {'sh600001': ['bars-A', []], 'sh600002': ['bars-B', []]}
+    report = dict(stocks={c: dict(name=c, events=['notice'], close=8) for c in bars}, candles=bars)
+    pages = {'发现': online.DETAIL_START + json.dumps({'day': {'sh600001': values}}) +
+             '</script><script type="application/json" id="detail-candles">' + json.dumps(bars) + '</script>',
+             '个股分析': '<form id="stock-search" data-split></form><script type="application/json" id="stock-data">' +
+             json.dumps(report) + '</script>'}
+    files = online.site_files({'pages_v': 'v1'}, pages, key, 'AAAA', 1)
+    tags = _open(json.loads(files['pages-index.json']), key)['tags']
+
+    def get(name):
+        box = json.loads(files[f'page-{name}.json'])
+        assert box['tag'] == tags[name]
+        return _open(box, key)['pages'][name]
+
+    discovery, stock = get('发现'), get('个股分析')
+    assert not any(s in discovery + stock for s in ('bars-A', 'bars-B', 'notice'))
+    index = json.loads(discovery.split('id="detail-index">')[1].split('</script>')[0])
+    assert index['summaries']['day']['sh600001'] == values[10:]
+    assert index['tags'] == json.loads(stock.split('id="stock-data">')[1].split('</script>')[0])['detailTags']
+    assert index['tags'][1] == tags['detail-1']
+    part = json.loads(get('detail-1'))
+    assert part['candles'] == {'sh600001': bars['sh600001']}
+    assert part['changes']['day']['sh600001'] == values
+    assert part['stocks'] == {'sh600001': {'events': ['notice']}}
+    assert _open(json.loads(files['pages.json']), key)['pages'] == pages
+
+
+def test_market_archive_preserves_turns_and_stock_history():
+    from ashare import web_discover
+
+    key = bytes(32)
+    code = 'sh600001'
+    old = ['甲', '家电', -3, 10, 1.1, -25000, False, 21]
+    current = ['甲', '家电', 2, 10.2, 1.4, 5000, True, 22]
+    market = {'2026-12-16': {'rows': {code: old}}, '2026-12-17': {'rows': {code: current}}}
+    html = web_discover.page(dict(market=market, dates=list(market), errors=[], changes={}, candles={}))
+    files = online.site_files({'pages_v': 'v1'}, {'发现': html}, key, 'AAAA', 1)
+    tags = _open(json.loads(files['pages-index.json']), key)['tags']
+
+    def opened(name):
+        box = json.loads(files['page-' + name + '.json'])
+        assert box['tag'] == tags[name]
+        return _open(box, key)['pages'][name]
+
+    data = online._market_data(opened('发现'))['market']
+    assert data['2026-12-17'] == market['2026-12-17']
+    first = data['2026-12-16']
+    assert 'rows' not in first and first['trail'][code] == [-25000, False]
+    name, tag = first['archive']
+    assert tag == tags[name]
+    assert json.loads(opened(name)) == {'day': '2026-12-16', 'rows': {code: old}}
+    assert json.loads(opened('detail-1'))['past']['2026-12-16'][code] == old
+    assert json.loads(opened('directory')) == {'day':'2026-12-17','rows':{code:['甲', '家电', 2, 10.2]}}
+
+
 def test_page_index_tracks_only_changed_ciphertext(site, monkeypatch):
     monkeypatch.setattr(paths, 'DAILY', site / 'daily')
     monkeypatch.setattr(paths, 'NOTES', site / 'notes.json')

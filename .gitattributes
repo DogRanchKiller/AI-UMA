@@ -2,3 +2,6 @@
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
 ashare/assets/* text eol=lf
+deploy/wealth/ashare/assets/* text eol=lf
+deploy/reader/preopen.html -text
+deploy/hk_git.py text eol=lf

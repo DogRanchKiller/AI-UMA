@@ -23,12 +23,14 @@ import subprocess
 from datetime import datetime
 from time import monotonic
 
-from . import live, paths, run_status
+from . import assets, live, paths, run_status
 
 REPO = 'https://github.com/DogRanchKiller/ashare-live.git'   # 可用环境变量 ASHARE_SITE_REPO 换一个
 ITER = 600_000
 MIN_LEN = 8
 CHANNELS = ('复盘', '历史', '体检', '规则', '模拟', '因子', '发现', '个股分析')
+DETAIL_GROUPS = 32
+DETAIL_START = '<script type="application/json" id="detail-changes" data-split>'
 
 
 def _b64(b: bytes) -> str:
@@ -203,11 +205,81 @@ def retry_pending(log):
         _finished(log, 'error', f'线上页补推失败：{exc}')
 
 
+def _discover_parts(html):
+    """首屏只留关注表的日线摘要字段，完整变化和 K 线按同一代码分组。"""
+    head, _, tail = html.partition(DETAIL_START)
+    raw, sep, tail = tail.partition('</script><script type="application/json" id="detail-candles">')
+    candles, end, tail = tail.partition('</script>')
+    if not sep or not end:
+        raise ValueError('发现页详情段不完整')
+    groups = [dict(changes={}, candles={}, stocks={}) for _ in range(DETAIL_GROUPS)]
+    summaries = {}
+    for day, rows in json.loads(raw).items():
+        summaries[day] = {code: values[10:] for code, values in rows.items()}
+        for code, values in rows.items():
+            groups[int(code[2:]) % DETAIL_GROUPS]['changes'].setdefault(day, {})[code] = values
+    for code, bars in json.loads(candles).items():
+        groups[int(code[2:]) % DETAIL_GROUPS]['candles'][code] = bars
+    return head, tail, summaries, groups
+
+
+def _stock_parts(html, groups):
+    """两页实际使用相同的 K 线才共享；搜索、同行及自选对比仍由设备本地完成。"""
+    if 'id="stock-search" data-split' not in html:
+        return None
+    head, marker, tail = html.partition('<script type="application/json" id="stock-data">')
+    raw, end, tail = tail.partition('</script>')
+    data = json.loads(raw)
+    bars = data.pop('candles')
+    if any(groups[int(c[2:]) % DETAIL_GROUPS]['candles'].get(c) != v for c, v in bars.items()):
+        return None
+    keep = {'name', 'industry', 'theme', 'lists', 'pct', 'week', 'month', 'r5', 'r20', 'r60',
+            'vx', 'nets', 'high20', 'close', 'earnings'}
+    for code, row in data['stocks'].items():
+        group = groups[int(code[2:]) % DETAIL_GROUPS]
+        group['stocks'][code] = {k: row.pop(k) for k in list(row) if k not in keep}
+    return head + marker, data, end + tail
+
+
+def _market_data(content):
+    raw = content.partition('id="discover-data">')[2].partition('</script>')[0]
+    return json.loads(raw) if raw else {}
+
+
+def _market_days(data):
+    return sorted(day for day, quote in data.get('market', {}).items() if quote.get('rows'))
+
+
+def _split_market(data, groups, add, tags):
+    """研究日按需还原。首日筛选依赖前几天的涨跌标记、资金和四榜记录。"""
+    from . import web_discover
+
+    days = _market_days(data)
+    market = data['market']
+    current = market[days[-1]]['rows']
+    compact = lambda obj: json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
+    add('directory', compact({'day': days[-1], 'rows': {c: r[:4] for c, r in current.items()}}))
+    for i, day in enumerate(days[:-1]):
+        m = market[day]
+        rows = m.pop('rows')
+        name = f'market-{i}'
+        add(name, compact({'day': day, 'rows': rows}))
+        m['archive'] = [name, tags[name]]
+        m['trail'] = {c: r[5:7] for c, r in rows.items()}
+        # 个股的逐日趋势需要同一代码的历史行，不必下载过往每一天的全市场。
+        for code, row in rows.items():
+            group = groups[int(code[2:]) % DETAIL_GROUPS]
+            group.setdefault('past', {}).setdefault(day, {})[code] = row
+    # 旧存档也使用本次与分包协议配套的脚本。本地存档及兼容整包仍然自包含。
+    html = web_discover.page({**data, 'changes': {}, 'candles': {}})
+    return html.partition(DETAIL_START)[0], html.partition('id="detail-candles">')[2].partition('</script>')[2]
+
+
 def site_files(data: dict, pages: dict | None, key: bytes, salt: str, iterations: int) -> dict:
     def box(obj, compress=False):
         plain = json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
         header = {'v': 1, 'salt': salt, 'iter': iterations}
-        if compress:
+        if compress or len(plain) > 4096:
             plain = gzip.compress(plain, mtime=0)
             header['z'] = 'gzip'
         return {**header, **seal(key, plain)}
@@ -215,18 +287,46 @@ def site_files(data: dict, pages: dict | None, key: bytes, salt: str, iterations
     index = live.page(online=True)
     # data.json 里带上页面的版本号：开着的旧页面比对后自己重新载入换新（live-boot.js 的 upgrade）
     shell = live.shell(index)
-    boxes = {'data.json': box({**data, 'shell': shell} if shell else data)}
+    files = {'index.html': index, '.nojekyll': ''}
+    entry = {**data, 'shell': shell} if shell else data
+    boxes = {'data.json': box(entry)}
     if pages:
+        files['brief-worker.js'] = assets.text('brief-worker.js').replace('__SHELL__', shell)
         # 旧外壳还会读整包。分栏不带全站版号，只有内容或密钥变化才换校验码。
         boxes['pages.json'] = box({'v': data['pages_v'], 'pages': pages}, compress=True)
         tags = {}
+        def add(name, content):
+            part = box({'pages': {name: content}}, compress=True)
+            boxes[f'page-{name}.json'] = part
+            tags[name] = part['tag']
+
+        channels = dict(pages)
         for name in CHANNELS:
-            if name in pages:
-                part = box({'pages': {name: pages[name]}}, compress=True)
-                boxes[f'page-{name}.json'] = part
-                tags[name] = part['tag']
+            if name not in channels:
+                continue
+            content = channels[name]
+            if name == '发现' and DETAIL_START in content:
+                head, tail, summaries, groups = _discover_parts(content)
+                market = _market_data(head)
+                if _market_days(market):
+                    head, tail = _split_market(market, groups, add, tags)
+                stock = _stock_parts(channels.get('个股分析', ''), groups)
+                checks = []
+                for i, group in enumerate(groups):
+                    label = f'detail-{i}'
+                    add(label, json.dumps(group, ensure_ascii=False, separators=(',', ':')))
+                    checks.append(tags[label])
+                manifest = json.dumps(dict(tags=checks, summaries=summaries), ensure_ascii=False, separators=(',', ':'))
+                content = (head + '<script type="application/json" id="detail-index">'
+                           + manifest.replace('<', '\\u003c') + '</script>' + tail)
+                if stock:
+                    start, report, end = stock
+                    report['detailTags'] = checks
+                    raw = json.dumps(report, ensure_ascii=False, separators=(',', ':'))
+                    channels['个股分析'] = start + raw.replace('<', '\\u003c') + end
+            add(name, content)
         boxes['pages-index.json'] = box({'v': data['pages_v'], 'tags': tags})
-    return {'index.html': index, '.nojekyll': '', **{name: json.dumps(b) + '\n' for name, b in boxes.items()}}
+    return {**files, **{name: json.dumps(b) + '\n' for name, b in boxes.items()}}
 
 
 def _digest(text):
@@ -280,7 +380,13 @@ def check_receipt(day, feed):
             return False, '共享栏目已变化，需重打包'
         if proof['pages'] == current['pages'] and proof['pages_v'] != data['pages_v']:
             return False, '栏目版本不符'
-        files = {'.nojekyll','index.html','data.json','pages.json','pages-index.json',*(f'page-{k}.json' for k in CHANNELS)}
+        files = {'.nojekyll','index.html','brief-worker.js','data.json','pages.json','pages-index.json',*(f'page-{k}.json' for k in CHANNELS)}
+        if DETAIL_START in pages['发现']:
+            files.update(f'page-detail-{i}.json' for i in range(DETAIL_GROUPS))
+            days = _market_days(_market_data(pages['发现']))
+            if days:
+                files.add('page-directory.json')
+                files.update(f'page-market-{i}.json' for i in range(len(days)-1))
         if set(proof['files']) != files or not proof['pages_v'] or set(proof['pages']) != set(CHANNELS):
             return False, '回执不完整'
         _check_remote(_git,_remote())

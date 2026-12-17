@@ -17,7 +17,7 @@ param([switch]$Unregister)
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
-$Entry = Join-Path $Root 'scripts\run.cmd'
+$Entry = "$env:LOCALAPPDATA\Programs\Python\Python312\pythonw.exe"
 $Old = @('AI股市分析-收盘资金日报', 'AI股市分析-每日收盘流程')
 $Tasks = [ordered]@{
     'AI股市分析-竞价' = @{ Cmd = 'auction'; At = @('09:26') }
@@ -40,7 +40,7 @@ $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" 
 
 foreach ($name in $Tasks.Keys) {
     $t = $Tasks[$name]
-    $action = New-ScheduledTaskAction -Execute $Entry -Argument $t.Cmd -WorkingDirectory $Root
+    $action = New-ScheduledTaskAction -Execute $Entry -Argument "scripts\run_background.pyw $($t.Cmd)" -WorkingDirectory $Root
     $triggers = @($t.At | ForEach-Object {
         New-ScheduledTaskTrigger -Weekly -DaysOfWeek $days -At ([datetime]::ParseExact($_, 'HH:mm', $null))
     })
