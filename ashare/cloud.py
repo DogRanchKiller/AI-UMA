@@ -166,16 +166,23 @@ def _minutes(work):
         clean.update(codes=kept, extra=len(set(kept)-listed))
         paper._write(out/'plan.json',clean)
         yield out/'plan.json'
+        mixed = set(plan['codes']) - allowed
         for slot in folder.glob('slots/????.json'):
-            data = paper._read(slot)
+            raw = slot.read_bytes()
+            data = json.loads(raw)
             if data['day'] != day or data['minute'].replace(':','') != slot.stem:
                 raise ValueError(f'{day} 分钟档错时 {slot.name}')
-            data['rows'] = {c:data['rows'][c] for c in kept if c in data['rows']}
             target = out/'slots'/slot.name
-            paper._write(target,{k:data[k] for k in ('day','minute','source','rows')})
+            # 金融查询按原件字节核对来源。仅纯公开计划且无需删字段、删行时保留原件。
+            if (not mixed and not plan.keys()-clean.keys() and data.keys()=={'day','minute','source','rows'}
+                    and data['rows'].keys()<=set(kept)):
+                target.parent.mkdir(parents=True,exist_ok=True)
+                target.write_bytes(raw)
+            else:
+                data['rows'] = {c:data['rows'][c] for c in kept if c in data['rows']}
+                paper._write(target,{k:data[k] for k in ('day','minute','source','rows')})
             yield target
         # 分组的补集可以反推出个人自选，混合时不得连分组、事件和通知一起照搬。
-        mixed = set(plan['codes']) - allowed
         if mixed and (folder/'radar-base.json').exists():
             # 只保留真实轮巡报价；分组、回放须在隔离端按公开范围重算，不能还原个人补集。
             for src in folder.glob('radar/????.json'):

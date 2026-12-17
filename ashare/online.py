@@ -285,9 +285,17 @@ def check_receipt(day, feed):
             return False, '回执不完整'
         _check_remote(_git,_remote())
         commit = proof['commit']
-        if _git('rev-parse','refs/heads/main','refs/remotes/origin/main').stdout.splitlines() != [commit,commit]:
+        local, tracked = _git('rev-parse','refs/heads/main','refs/remotes/origin/main').stdout.splitlines()
+        if local != tracked or not re.fullmatch('[0-9a-f]{40}',commit):
             return False, '本地或跟踪分支与推送回执不符'
-        _verify_files(commit,proof['files'])
+        if local != commit:
+            if _git('merge-base','--is-ancestor',commit,local,check=False).returncode:
+                return False, '推送回执不在当前分支历史中'
+            changes = _git('diff','--no-renames','--name-status',commit,local).stdout.splitlines()
+            if not changes or not all(re.fullmatch(r'A\t(?:preopen|b[0-9]{8})\.html',line) for line in changes):
+                return False, '推送回执之后有非盘前简报变更'
+            _verify_files(commit,proof['files'])
+        _verify_files(local,proof['files'])
         return True, f"Git 已接收 {commit[:12]}，补数 {current['updated']}，{len(pages)} 栏；未核 Pages 加载"
     except (OSError, ValueError, KeyError, TypeError, AttributeError, daily.Skip, subprocess.SubprocessError):
         return False, '缺可核对的推送回执或批次文件'

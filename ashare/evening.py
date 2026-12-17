@@ -181,8 +181,21 @@ def run(job):
         model_info = ai_relay.settings()
     digest = paper._digest(source)
     if job in review.ROLES:
-        answer = _infer(job,day,config,packet['prompt']+f' reviewer 固定 {job}。',packet)
-        review.validate_submission(packet,day,job,answer)
+        instruction = (packet['prompt']+f' reviewer 固定 {job}。逐项填写 answers 全部 {len(packet["answers"])} 行，'
+                       '原样复制每行的 case_id、date、horizon 和 role，horizon 是整数。仅返回数组。')
+        answer = _infer(job,day,config,instruction,packet)
+        if isinstance(answer,dict) and set(answer)=={'answers'}:
+            answer = answer['answers']
+        try:
+            review.validate_submission(packet,day,job,answer)
+        except ValueError as exc:
+            if not isinstance(answer,list):
+                raise ValueError(f'{exc}，返回类型 {type(answer).__name__}') from exc
+            expected = {(r['case_id'],r['horizon']) for r in packet['answers']}
+            invalid = [i for i,r in enumerate(answer,1) if not review._valid(r,day)
+                       or r['reviewer']!=job or r['date']!=day or r['role']!=role
+                       or (r['case_id'],r['horizon']) not in expected]
+            raise ValueError(f'{exc}，应答 {len(expected)} 行，实收 {len(answer)} 行，字段异常行 {invalid}，请核题号重复或缺失') from exc
         if day >= blind.START:
             blind.validate_checks(answer)
     else:

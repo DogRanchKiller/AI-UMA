@@ -74,7 +74,10 @@ def test_one_eastmoney_quote_does_not_suppress_verified_sina(env, monkeypatch, m
 def test_qq_time_filtered_before_join_and_coverage(env, monkeypatch, qq, window, valid, invalid):
     _use(monkeypatch, _snap().iloc[:1])
     reply = _quote(CODES[1], invalid) + _quote(CODES[2], '092501')
-    qq[0].extend([(200, reply + _quote(CODES[1], valid)), (200, reply)])
+    qq[0].append((200, reply + _quote(CODES[1], valid)))
+    if window == daily.MIDDAY_WINDOW:
+        qq[0].append((200, reply))
+    qq[0].append((200, reply))
     frame, _ = daily.take_snapshot(TODAY, True, window)
     assert set(frame.code) == set(CODES[:2])
     assert set(bars.from_snapshot(frame, TODAY).code) == set(CODES[:2])
@@ -97,7 +100,10 @@ def test_tencent_must_be_available_at_snapshot_time(env, monkeypatch, qq, noon, 
     _use(monkeypatch, _snap().iloc[:1])
     qq[0].append((200, _quote(CODES[1], later) + _quote(CODES[2], at)))
     if noon:
+        # 补询仍返回晚一秒的报价，不能越过本次快照的截止时刻。
+        qq[0].append((200, _quote(CODES[1], later)))
         daily.midday(clock=lambda: _at(TODAY, 11, 35))
+        assert len(qq[1]) == 2 and set(qq[1][1]) == {CODES[0], CODES[1]}
     else:
         _pool_has(monkeypatch, TODAY, _snap())
         monkeypatch.setattr(daily, '_catch_up', lambda *a, **kw: None)

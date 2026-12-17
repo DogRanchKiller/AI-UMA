@@ -327,6 +327,16 @@ def snapshot_qq(codes: list[str], window: tuple[str, str] | None = None) -> pd.D
                 else:
                     # 定时快照留住前后成功的批次，行情覆盖门槛由 take_snapshot 按用途检查。
                     first_exc = first_exc or exc
+    if rows and window == ('113000', '130000'):
+        # 午间部分批次有返回但缺行。仅补询缺少的代码，仍按原快照时刻筛选。
+        received = {row['code'] for row in rows}
+        missing = [c for c in codes if c not in received]
+        for i in range(0, len(missing), 60):
+            try:
+                rows.extend(_qq(missing[i:i+60], window))
+            except (requests.RequestException, ValueError) as exc:
+                first_exc = first_exc or exc
+                break
     if not rows and first_exc is not None:
         raise first_exc
     if not rows:
