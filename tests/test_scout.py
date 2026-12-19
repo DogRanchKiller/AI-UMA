@@ -16,6 +16,7 @@ PEER = 'sz000001'
 def archive(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, 'DATA', tmp_path)
     monkeypatch.setattr(paths, 'DAILY', tmp_path/'daily')
+    monkeypatch.setattr(paths, 'SEED', tmp_path/'raw')
     folder = paths.day_dir(DAY)
     folder.mkdir(parents=True)
     (folder/'summary.json').write_text(json.dumps(dict(day=DAY, zt=1)), encoding='utf8')
@@ -179,6 +180,25 @@ def test_retrospective_without_d1_uses_only_unchanged_replay(sealed):
     plan.write_bytes(plan.read_bytes()+b' ')
     with pytest.raises(ValueError):
         scout_review.packet(DAY, PEER)
+
+
+def test_authorized_research_without_relay(sealed, monkeypatch, tmp_path):
+    clock, _, _, _, version = sealed
+    monkeypatch.setattr(paths, 'HOME', tmp_path)
+    for flag in ('formal', 'private_jobs', 'research_jobs'):
+        (tmp_path / f'{flag}_enabled').touch()
+    monkeypatch.setattr(store.ai_relay, 'settings', lambda: pytest.fail('未授权读取模型配置'))
+    monkeypatch.setattr(store.ai_relay, 'ask', lambda *args: pytest.fail('未授权模型调用'))
+    for role in ('study', 'review'):
+        with pytest.raises(ValueError, match='外部模型'):
+            store.run(DAY, version, LEADER, role)
+    with pytest.raises(ValueError, match='选股日之后'):
+        store.run(DAY, version, LEADER, 'missed')
+    clock[0] += timedelta(days=1)
+    with pytest.raises(ValueError, match='往日'):
+        store.freeze(DAY, 'seal')
+    replay = store.freeze(DAY, 'replay')
+    assert store.run(DAY, replay, LEADER, 'missed') == '已登记错过'
 
 
 def test_independent_checks_require_verified_bound_receipts(sealed):

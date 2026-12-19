@@ -127,11 +127,10 @@ def test_independent_relay_submission_captures_matching_proof(batch,monkeypatch,
     rows = paper._read(target)
     target.unlink()
     monkeypatch.setattr(evening.ai_relay,'settings',lambda:dict(model='fixture'))
-    monkeypatch.setattr(evening.ai_relay,'ask',lambda *a,**k:[dict(rows[0],check=None)])
-    with pytest.raises(ValueError,match='失效条件'):
-        evening.run('Maple')
-    assert not target.exists()
-    monkeypatch.setattr(evening.ai_relay,'ask',lambda *a,**k:rows)
+    def reply(instruction, packet, **kwargs):
+        assert not target.exists()
+        return rows if '缺可复核的次日失效条件' in instruction else [dict(rows[0],check=None)]
+    monkeypatch.setattr(evening.ai_relay,'ask',reply)
     assert '已核 1 题' in evening.run('Maple')
     assert '已有有效答卷' in evening.run('Maple')
     assert blind.load(ctx) == rows

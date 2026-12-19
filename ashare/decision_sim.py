@@ -57,6 +57,10 @@ def _market(day):
                                               or '快照只取到' in (summary.get('source') or '')):
         return {}
     frame = sources.saved_table(folder / 'market.csv', require_date=True)
+    return _market_bars(frame)
+
+
+def _market_bars(frame):
     if frame is None or frame.empty or not {'preclose','open','high','low','close','volume','name'} <= set(frame):
         return {}
     bars = {}

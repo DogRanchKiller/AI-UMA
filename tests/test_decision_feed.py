@@ -95,6 +95,27 @@ def test_late_feed_and_repeated_sealed_run_preserve_evidence(tmp_path, monkeypat
         feed.main()
 
 
+def test_independent_feed_seals_once_and_respects_deadline(tmp_path, monkeypatch):
+    from ashare import scout_archive as store
+    monkeypatch.setattr(feed.paths, 'HOME', tmp_path)
+    monkeypatch.setattr(feed.paths, 'DATA', tmp_path/'data')
+    monkeypatch.setattr(feed.paths, 'DAILY', tmp_path/'data/daily')
+    monkeypatch.setattr(store, '_now', lambda: datetime.fromisoformat(DAY+'T20:55:00+08:00'))
+    monkeypatch.setattr(store.scout, 'build', lambda day: dict(day=day, universe={'sh600000': {}}))
+    feed._seal_scan(DAY, print)
+    assert not (tmp_path/'data/scout').exists()
+    for key in ('private_jobs', 'formal', 'research_jobs'):
+        (tmp_path/f'{key}_enabled').touch()
+    feed._seal_scan(DAY, print)
+    monkeypatch.setattr(store, '_now', lambda: datetime.fromisoformat(DAY+'T20:56:00+08:00'))
+    feed._seal_scan(DAY, print)
+    original, = (tmp_path/'data/scout'/DAY).glob('*/scan.json')
+    assert store.load(DAY, original.parent.name)['mode'] == 'seal'
+    monkeypatch.setattr(store, '_now', lambda: datetime.fromisoformat('2026-12-14T21:38:00+08:00'))
+    with pytest.raises(ValueError, match='21:38'):
+        feed._seal_scan('2026-12-14', print)
+
+
 def test_wrong_codes_and_partial_bulletins(monkeypatch):
     rows = [dict(secCode='600356', adjunctUrl='finalpage/2026-12-11/122.PDF', announcementTitle='权益分派')]
     pages = [dict(totalAnnouncement=2, hasMore=True, announcements=rows),

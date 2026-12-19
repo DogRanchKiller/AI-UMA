@@ -6,8 +6,8 @@ from . import local_refresh, overseas, paths, supplement_close
 
 
 def main():
-    if paths.HOME != paths.ROOT or not paths.private_jobs():
-        raise RuntimeError('仅限本机私有任务目录')
+    if not paths.research_jobs():
+        raise RuntimeError('未授权盘前研究任务')
     for name, status in overseas.refresh().items():
         print(name, status)
     page = paths.REPORTS / '个股分析.html'

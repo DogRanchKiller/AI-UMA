@@ -30,9 +30,13 @@ def _slot(hm='09:34', **changes):
 
 
 @pytest.fixture
-def setup(tmp_path, monkeypatch):
+def setup(tmp_path, monkeypatch, request):
     monkeypatch.setattr(paths, 'DATA', tmp_path)
     monkeypatch.setattr(paths, 'DAILY', tmp_path / 'daily')
+    if getattr(request, 'param', None) == 'formal':
+        monkeypatch.setattr(paths, 'HOME', tmp_path)
+        for flag in ('formal', 'private_jobs', 'research_jobs', 'relay'):
+            (tmp_path / f'{flag}_enabled').touch()
     clock = [datetime.fromisoformat(DAY + 'T14:00:00+08:00')]
     monkeypatch.setattr(store, '_now', lambda: clock[0])
     gate.record('strategy', _strategy())
@@ -82,6 +86,7 @@ def test_research_connects_next_day_valuation_to_sealed_day(setup):
     assert days[TARGET]['scout']['eligibility']['plans'] == {}
 
 
+@pytest.mark.parametrize('setup', ['local', 'formal'], indirect=True)
 def test_complete_flow_read_only_later_upgrade_and_withdrawal(setup):
     batch, clock, *_ = setup
     assert '缺本机' in _read(batch)['reasons'][0]
@@ -99,6 +104,29 @@ def test_complete_flow_read_only_later_upgrade_and_withdrawal(setup):
     clock[0] += timedelta(seconds=5)
     gate.record('plan', batch | {'plans': {}})
     assert '撤回' in _read(batch)['reasons'][0]
+
+
+@pytest.mark.parametrize('flags', [(), ('formal', 'publish'), ('private_jobs', 'research_jobs', 'relay'),
+                                   ('formal', 'research_jobs'), ('formal', 'private_jobs')])
+def test_unauthorized_instance_stops_before_reading_research(tmp_path, monkeypatch, flags):
+    monkeypatch.setattr(paths, 'HOME', tmp_path)
+    monkeypatch.setattr(paths, 'DATA', tmp_path / 'data')
+    for flag in flags:
+        (tmp_path / f'{flag}_enabled').touch()
+    monkeypatch.setattr(store, '_sources', lambda *args: pytest.fail('提前读取原件'))
+    monkeypatch.setattr(store, 'load', lambda *args: pytest.fail('提前读取封存'))
+    with pytest.raises(ValueError, match='研究授权'):
+        store.freeze(DAY, 'seal')
+    for role in ('study', 'review', 'missed'):
+        with pytest.raises(ValueError, match='研究授权'):
+            store.run(DAY, 'version', CODE, role)
+    with pytest.raises(ValueError, match='研究授权'):
+        gate.prepare(DAY, 'version', CODE, 'test')
+    for kind in ('strategy', 'plan'):
+        with pytest.raises(ValueError, match='研究授权'):
+            gate.record(kind, {})
+    assert gate.evaluate({}, {}, TODAY) == dict(reasons=['当前实例未获研究授权'], plans={})
+    assert not paths.DATA.exists()
 
 
 @pytest.mark.parametrize('field', ['history', 'holdout', 'forward', 'stress', 'review'])

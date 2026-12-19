@@ -828,7 +828,7 @@ def run(job, now):
         try:
             _call('ashare','reveal')
         finally:
-            if paths.HOME == paths.ROOT and paths.private_jobs():
+            if paths.research_jobs():
                 _call('ashare.premarket')
         return 'ok', '盘前流程完成'
     elif job == 'noon' and '11:35' <= clock < '13:00':

@@ -73,8 +73,10 @@ def build(dest):
     sources.update({FINANCE+'/'+n: p for n,p in wealth.items()})
     sources.update({'preopen/app/'+n: p for n,p in common.items()})
     # 观察端从另一台机器运行，恢复旧备份时也需同版金融索引模块。
-    for name in ('hk_probe.py', 'hk_preopen.py', 'hk_runtime.py', 'hk_backup.py', 'observer.py', 'recover_hk.py', 'test_observer.py',
-                 'install_hk.py', 'wealth/ashare/finance_db.py'):
+    for name in ('hk_probe.py', 'hk_preopen.py', 'hk_runtime.py', 'hk_backup.py', 'observer.py', 'recover_hk.py',
+                 'hk_pages.py', 'hk_git.py', 'hk_repos.py', 'hk_schedule.py', 'install_hk.py', 'wealth/ashare/finance_db.py',
+                 'test_observer.py', 'test_hk_repos.py', 'test_preopen_status.py', 'test_hk_pages.py',
+                 'test_hk_schedule.py', 'test_recover_hk.py'):
         sources['app/deploy/'+name] = DEPLOY/name
     sources['app/docs/完整项目部署.md'] = ROOT/'docs/完整项目部署.md'
     discussion = 'docs/模拟账户完善讨论-2026-12-07.md'

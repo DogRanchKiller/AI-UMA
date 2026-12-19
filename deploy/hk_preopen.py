@@ -13,7 +13,6 @@ import subprocess
 import sys
 
 import requests
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 ROOT = Path(__file__).resolve().parent
 STATE = ROOT/'state'
@@ -124,6 +123,7 @@ def analyse(packet):
 
 
 def link(report, material):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     header, key = material[:20], material[20:]
     iv = os.urandom(12)
     data = gzip.compress(json.dumps(report,ensure_ascii=False,separators=(',',':')).encode())
@@ -182,7 +182,7 @@ def send(today, text, url, *, retry=False):
         dump(receipt,record)
         raise RuntimeError('微信发送结果未知，待核对实收') from None
     code=reply.get('errcode')
-    accepted=result.ok and type(code) is int and code==0 and bool(reply.get('msgid'))
+    accepted=result.status_code==200 and type(code) is int and code==0 and bool(reply.get('msgid'))
     record.update(status='accepted' if accepted else 'rejected' if type(code) is int and code else 'unknown',
                   has_msgid=bool(reply.get('msgid')),
                   http=result.status_code,errcode=code if type(code) is int else None,finish=now().isoformat())

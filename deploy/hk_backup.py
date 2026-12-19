@@ -1,5 +1,5 @@
 """香港私有冷备。校验后轮换，恢复沿用 ashare.cloud.restore 的清单校验。"""
-from datetime import date
+from datetime import date, datetime
 import hashlib
 import io
 import json
@@ -23,7 +23,9 @@ def business():
     for pattern in ('trend_research/**/*.json','acceptance/wealth/R04/????-??-??/baskets.json',
                     'acceptance/wealth/W02/hongkong/*/*.json*',
                     'acceptance/wealth/W02/hongkong/*/*.done','minute/????-??-??/guard.jsonl',
-                    'ai-trial/????-??-??/*.json','automation/????-??-??/*.json','online_receipt.json'):
+                    'ai-trial/????-??-??/*.json','ai-trial/????-??-??/attempts/*/*.json',
+                    'ai-runs/????-??-??/*.json','ai-runs/????-??-??/attempts/*/*.json',
+                    'automation/????-??-??/*.json','online_receipt.json','pages_readback.json'):
         files.update(data.glob(pattern))
     files.update(paths.REPORTS.glob('*.html'))
     files.update(paths.REPORTS.glob('*.md'))
@@ -36,6 +38,10 @@ def sources(work):
     OLD = None
     if (ROOT/'handover.json').is_file():
         OLD,last,_ = handover()
+        if (OLD.parent/'trial-ended').read_text('utf8').strip() != hashlib.sha256((OLD.parent/'manifest.json').read_bytes()).hexdigest():
+            raise ValueError('退场回执与旧实例清单不符')
+        for name in ('trial-ended', 'manifest.json'):
+            yield OLD.parent/name, 'previous-source/'+name
         reference = work/'handover.reference.json'
         reference.write_text(json.dumps(dict(source=str(OLD), last=str(last))),encoding='utf8')
         yield reference,reference.name
@@ -76,8 +82,8 @@ def sources(work):
             yield p,p.relative_to(ROOT).as_posix()
     for pattern in ('hk_*.py','bin/git','reader/preopen.html','office/office.json','office/market.json',
                     'app/runtime-versions.txt','app/docs/完整项目部署.md','app/deploy/hk_probe.py',
-                    'app/deploy/observer.py','app/deploy/recover_hk.py','app/deploy/test_observer.py',
-                    'app/deploy/hk_runtime.py','app/deploy/hk_backup.py','app/deploy/hk_preopen.py',
+                    'app/deploy/observer.py','app/deploy/recover_hk.py','app/deploy/test_*.py',
+                    'app/deploy/hk_*.py',
                     'app/deploy/install_hk.py','app/deploy/wealth/ashare/finance_db.py',
                     'state/data/wt/finance-1217/ashare/assets/wealth-push.webmanifest',
                     'state/data/wt/finance-1217/tests/wealth-push.test.cjs','state/data/review/p0-1217/pc-probe.json.gz',
@@ -116,7 +122,9 @@ def save():
                 tar.add(src,arcname=name,recursive=False)
                 if src.stat().st_mtime_ns!=before.st_mtime_ns:
                     raise ValueError('备份期间发生变化 '+name)
-            schedule = ''.join(s+'\n' for s in (ROOT/'cron.installed').read_text().splitlines() if s.endswith('# uma-full-hk')).encode()
+            cron = ROOT/'cron.installed'
+            lines = cron.read_text().splitlines() if cron.is_file() else []
+            schedule = ''.join(s+'\n' for s in lines if s.endswith('# uma-full-hk')).encode()
             item = tarfile.TarInfo('hongkong.cron')
             item.size = len(schedule)
             tar.addfile(item,io.BytesIO(schedule))
@@ -138,9 +146,9 @@ def save():
         for home in ('state','previous','continuation'):
             if (check/home).is_dir():
                 # 用恢复出的程序和模拟账本复核封存原件，禁止借用在线目录。
-                inventory = subprocess.check_output([sys.executable,'-B',check/'hk_backup.py','inventory'],
-                               env=dict(os.environ,ASHARE_HOME=str(check/home)),cwd=check,timeout=300)
-                print('恢复业务核验',home,len(json.loads(inventory)))
+                books = subprocess.check_output([sys.executable,'-I','-B',check/'app/deploy/recover_hk.py','books'],
+                               env=dict(os.environ,ASHARE_HOME=str(check/home)),cwd=check/'app',timeout=300)
+                print('恢复业务核验',home,json.loads(books.splitlines()[-1])['day'])
         # DuckDB 视图绑定原机绝对路径。用恢复件在内存重建视图，避免误读在线文件。
         finance = check/'state/data/wt/finance-1217'
         subprocess.run([sys.executable,'-B','-c','''
@@ -159,6 +167,12 @@ with db.duckdb.connect(':memory:',config=db._CONFIG) as conn:
         proof.write_text(f'{digest}  {target.name}\n')
         archive.replace(target)
         proof.replace(target.with_suffix('.sha256'))
+        record = dict(day=str(day), name=target.name, sha256=digest, files=len(entries),
+                      bytes=target.stat().st_size, mtime=target.stat().st_mtime_ns,
+                      verified=datetime.now().astimezone().isoformat())
+        receipt = Path(t)/'verified.json'
+        receipt.write_text(json.dumps(record), encoding='utf8')
+        receipt.replace(folder/receipt.name)
         print(day,target.name,len(entries),target.stat().st_size,digest)
 
 

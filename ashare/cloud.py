@@ -43,8 +43,8 @@ PAPER = ('account.json', 'ledger.json', 'hs300.csv', 'settled.csv', 'corrections
          'inputs/????-??-??/k_????????.md')
 
 
-def _state_files(personal):
-    from . import backup, local_backup
+def _state_files(personal, *, research=False):
+    from . import backup, local_backup, overseas
 
     # 只复用业务备份中明确允许迁移的研究类别，分钟和浏览器选择不在其中。
     allowed = ('decision/', 'income-forward/', 'focus-forward/', 'p0-forward/', 'position_study/',
@@ -52,6 +52,14 @@ def _state_files(personal):
                'dialogue/close.json', 'dialogue/events/',
                'research/method-study.json', 'research/factor-study/', 'research/model-lab/')
     patterns = [*backup.FILES, *STATE, *(p for p in local_backup.PATTERNS if p.startswith(allowed))]
+    patterns.extend(f'overseas/{symbol}.csv' for symbol in overseas._MARKETS)
+    patterns.append(f'overseas/{overseas._US_SNAPSHOT}')
+    if research:
+        # 仅带扫描和事后研究。个人错过登记、执行确认和资格计划仍按个人档授权。
+        patterns.extend(p for p in local_backup.RESEARCH if p.endswith('/scan.json') or
+                        p.startswith(('scout-reviews/', 'research-evidence/', 'supplement-close/')))
+        for name in ('AI研究.html', '????-??-??-事后复盘.html'):
+            yield from paths.REPORTS.glob(name)
     if personal:
         patterns.extend(PERSONAL)
         patterns.extend(local_backup.RESEARCH)
@@ -114,7 +122,8 @@ def _check_state():
 
 EXTRA_APP = ('README.md','LICENSE','docs/模块.md','docs/RETROSPECTIVE.md','pytest.ini','conftest.py',
              'scripts/*.py','scripts/*.cmd','scripts/*.ps1','scripts/run_background.pyw','tests/*.py','tests/clock_vm.cjs',
-             'tests/data/ths_20261204/*.json','tests/data/ths_20261204/*.csv','deploy/*.cron')
+             'tests/data/ths_20261204/*.json','tests/data/ths_20261204/*.csv','deploy/*.cron',
+             'deploy/replay_settlement.py')
 RESEARCH = ('long-audit/identity','long-audit/indices','long-audit/entries','long-audit/ranks','long-audit/paths',
             'factor-study/quality','factor-study/dividends','factor-study/income','factor-study/lists',
             'factor-study/lots','factor-study/market','factor-study/p0','factor-study/paired','factor-study/panel',
@@ -231,14 +240,14 @@ def _manifest(archive, day, entries):
     print(f'版本 {version}，程序 {len(app)}，业务 {len(entries)-len(app)}')
 
 
-def pack(personal=False, *, release=False):
+def pack(personal=False, *, release=False, research=False):
     data = _check_state()
     folder = paths.DATA / 'cloud'
     folder.mkdir(parents=True, exist_ok=True)
     file = folder / f'ashare-{datetime.now():%Y%m%d-%H%M%S-%f}.tar.gz'
     app = (path for pattern in APP + (EXTRA_APP if release else ()) for path in paths.ROOT.glob(pattern))
     with tempfile.TemporaryDirectory(dir=folder) as work, tarfile.open(file.with_suffix('.partial'), 'x:gz', compresslevel=1) as archive:
-        sources = [('app', paths.ROOT, app), ('state', paths.HOME, _state_files(personal))]
+        sources = [('app', paths.ROOT, app), ('state', paths.HOME, _state_files(personal, research=research))]
         if release:
             sources.extend([('state',paths.HOME,_history_files()),('state',Path(work),_minutes(Path(work)))])
         entries = {}
@@ -348,7 +357,9 @@ def main(argv=None):
     bundle.add_argument('--with-picks', action='store_true', help='另带个人锁定文件、对账记录、自选和分钟存档')
     commands.add_parser('verify', help='在独立试跑目录检查存档、重出历史和盘中页')
     commands.add_parser('rebuild', help='在隔离恢复目录离线重出分钟、消息、研究和自动运行报告')
-    commands.add_parser('release',help='完整私有冷备，含测试、运行版本及非个人分钟历史')
+    release = commands.add_parser('release',help='完整私有冷备，含测试、运行版本及非个人分钟历史')
+    for command in (bundle, release):
+        command.add_argument('--with-research', action='store_true', help='另带扫描、研究证据、事后复盘及研究页')
     recovery = commands.add_parser('restore',help='核对整包及逐文件摘要并还原至新目录')
     recovery.add_argument('file',type=Path)
     recovery.add_argument('target',type=Path)
@@ -356,9 +367,9 @@ def main(argv=None):
     args = p.parse_args(argv)
     try:
         if args.cmd == 'pack':
-            pack(args.with_picks)
+            pack(args.with_picks, research=args.with_research)
         elif args.cmd == 'release':
-            pack(release=True)
+            pack(release=True, research=args.with_research)
         elif args.cmd == 'restore':
             restore(args.file,args.target,args.sha256)
         elif args.cmd == 'rebuild':

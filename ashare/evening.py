@@ -1,10 +1,10 @@
 """独立目录晚班：只给无工具模型发送本角色的封包，收单沿用原校验。"""
 import argparse
-import hashlib
 import http.client
 import json
 import re
 from datetime import datetime
+from uuid import uuid4
 
 from . import ai_relay, automation, deadlines, exchange_calendar, paper, paths
 from .lab import blind, review
@@ -123,6 +123,127 @@ def _submit(job,day,folder,target):
     return result
 
 
+class _ReviewStructure(ValueError):
+    """仅此类已收到的答卷校验失败可定向重问。"""
+
+
+_FIELD = re.compile(r'(?<![a-zA-Z0-9_])([a-zA-Z][a-zA-Z0-9_]*)\s*[=＝]\s*')
+_VALUE = re.compile(r'([+−-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)(?![a-zA-Z0-9_]|\.\d)', re.I)
+
+
+def _check_references(text, facts, label):
+    references = list(_FIELD.finditer(text))
+    for ref in references:
+        name = ref[1]
+        value = _VALUE.match(text, ref.end())
+        if not value or name not in facts:
+            raise ValueError(f'{label} 引用字段或数值无法与题面对照')
+        raw = value[1].lower().replace('−', '-')
+        claimed = json.loads(raw) if raw in ('true', 'false', 'null') else float(raw)
+        if claimed != facts[name] or isinstance(claimed, bool) != isinstance(facts[name], bool):
+            raise ValueError(f'{label} 引用与题面原值不符')
+    return bool(references)
+
+
+def _review_answer(packet, day, job, answer):
+    rows = answer['answers'] if isinstance(answer, dict) and set(answer) == {'answers'} else answer
+    expected = {r['case_id']: r for r in packet['answers']}
+    problems = []
+    seen = set()
+    # 先排除错包、冒名和与原值冲突的引用，即使同一答卷还有可纠正的缺项。
+    if isinstance(rows, dict) and 'case_id' in rows:
+        rows = [rows]
+        problems.append('最外层须为 answers 数组')
+    if not isinstance(rows, list):
+        raise ValueError('未识别到本题包的答卷行')
+    for i, row in enumerate(rows, 1):
+        if not isinstance(row, dict):
+            raise ValueError(f'第 {i} 行无法核对题号和身份')
+        case = row.get('case_id')
+        if not isinstance(case, str) or case not in expected:
+            raise ValueError(f'第 {i} 行题号与题包不符')
+        template = expected[case]
+        for key, value in (('reviewer', job), ('role', template['role']), ('date', day), ('horizon', template['horizon'])):
+            actual = row.get(key)
+            if key == 'horizon' and actual == str(value):
+                problems.append(f'第 {i} 行 horizon 须为整数')
+            elif actual != value:
+                raise ValueError(f'第 {i} 行 {key} 与题包或身份不符')
+        if case in seen:
+            problems.append(f'第 {i} 行题号重复')
+        seen.add(case)
+        for field in ('evidence', 'risk'):
+            text = row.get(field)
+            if not isinstance(text, str):
+                continue
+            cited = _check_references(text, packet['facts'][case], f'第 {i} 行 {field}')
+            if day >= blind.START and field == 'evidence' and not cited:
+                problems.append(f'第 {i} 行 evidence 缺字段=原值引用')
+        if not review._valid(row, day):
+            fields = [k for k in ('evidence', 'risk', 'invalidate') if not isinstance(row.get(k), str)
+                      or not row[k].strip() or len(row[k]) > 500]
+            problems.append(f'第 {i} 行请核对 ' + '、'.join(fields or ['horizon', 'p_net_positive']))
+        if day >= blind.START:
+            try:
+                blind.validate_checks([row])
+            except (TypeError, ValueError):
+                problems.append(f'第 {i} 行 check 缺可复核的次日失效条件')
+    missing = expected.keys() - seen
+    if missing:
+        problems.append('缺少题号 ' + '、'.join(sorted(missing)))
+    if problems:
+        raise _ReviewStructure('；'.join(problems))
+    return review.validate_submission(packet, day, job, rows)
+
+
+def _blind_inference(job, day, config, model_info, packet, source, digest, seal_digest, out, preview):
+    def check_context():
+        _window(job, day)
+        if not paths.private_jobs() or paths.enabled('blind') == preview:
+            raise ValueError('独立研究或盲评授权变化')
+        config_path = paths.HOME/'inference.json'
+        if (config_path.is_file() != (config is not None) or
+                (config is not None and paper._read(config_path) != config) or
+                (config is None and (not paths.enabled('relay') or ai_relay.settings() != model_info))):
+            raise ValueError('模型配置或中转授权变化')
+        if paper._digest(source) != digest:
+            raise ValueError('推理期间封包变化')
+        if seal_digest is not None and (paper._digest(source.parent/'seal.json') != seal_digest or
+                blind.packets(source.parent)[review.ROLES[job]] != packet):
+            raise ValueError('推理期间题包封存变化')
+
+    instruction = (packet['prompt']+f' reviewer 固定 {job}。逐项填写 answers 全部 {len(packet["answers"])} 行，'
+                   '原样复制每行的 case_id、date、horizon 和 role，horizon 是整数。仅返回数组。'
+                   '证据与反例中的事实用题面字段=原值引用，如 r1=1.234。推断另起一句。')
+    attempts = out/'attempts'/job
+    correction = attempts/'correction.json'
+    if correction.exists():
+        raise ValueError('本题包已定向重问，请核对失败记录')
+    run_id = uuid4().hex
+    for attempt in (1, 2):
+        started = paper._now().isoformat()
+        record = dict(run_id=run_id, attempt=attempt, started_at=started, reviewer=job, role=review.ROLES[job],
+                      input_sha256=digest, seal_sha256=seal_digest, trial=preview, model=model_info['model'],
+                      instruction=instruction, expected_rows=len(packet['answers']))
+        try:
+            check_context()
+            if attempt == 2:
+                paper._write(correction, record, exclusive=True)
+            raw = _infer(job, day, config, instruction, packet)
+            # 保留解析后的失败输出。字符串也能保留模型返回的非有限数值供核对。
+            record['response_json'] = json.dumps(raw, ensure_ascii=False)
+            check_context()
+            answer = _review_answer(packet, day, job, raw)
+            _window(job, day)
+            return answer
+        except (ValueError, OSError, KeyError, IndexError, TypeError, http.client.HTTPException) as exc:
+            record.update(at=paper._now().isoformat(), error=str(exc), error_type=type(exc).__name__)
+            paper._write(attempts/f'{attempt}-{run_id}.json', record, exclusive=True)
+            if attempt == 2 or not isinstance(exc, _ReviewStructure):
+                raise
+            instruction += f' 上次结构校验失败：{exc}。仅修正所列问题，按原题包返回完整数组。'
+
+
 def run(job):
     if not paths.private_jobs():
         raise ValueError('未启用独立研究')
@@ -141,6 +262,8 @@ def run(job):
     if job in review.ROLES:
         role = review.ROLES[job]
         source = root/f'{role}.json'
+        digest = paper._digest(source)
+        seal_digest = paper._digest(root/'seal.json') if day >= blind.START else None
         packet = blind.packets(root)[role] if day >= blind.START else paper._read(source)
         target = (out if preview else root/'answers')/f'{job}.json'
         if not packet['answers'] and not packet['facts']:
@@ -167,7 +290,7 @@ def run(job):
                 proof.get('output_sha256') != paper._digest(target) or proof.get('trial') != preview):
             raise ValueError('已有产物和推理回执不一致，需核对原件')
         if job in review.ROLES:
-            review.validate_submission(packet,day,job,paper._read(target))
+            _review_answer(packet, day, job, paper._read(target))
             if not preview and day >= blind.START:
                 blind.verified(root,job,packet,capture=True)
             return '已有有效答卷'
@@ -181,27 +304,10 @@ def run(job):
         if not paths.enabled('relay'):
             raise ValueError('独立目录未启用外部模型')
         model_info = ai_relay.settings()
-    digest = paper._digest(source)
     if job in review.ROLES:
-        instruction = (packet['prompt']+f' reviewer 固定 {job}。逐项填写 answers 全部 {len(packet["answers"])} 行，'
-                       '原样复制每行的 case_id、date、horizon 和 role，horizon 是整数。仅返回数组。'
-                       '证据与反例中的事实用题面字段=原值引用，如 r1=1.234。推断另起一句。')
-        answer = _infer(job,day,config,instruction,packet)
-        if isinstance(answer,dict) and set(answer)=={'answers'}:
-            answer = answer['answers']
-        try:
-            review.validate_submission(packet,day,job,answer)
-        except ValueError as exc:
-            if not isinstance(answer,list):
-                raise ValueError(f'{exc}，返回类型 {type(answer).__name__}') from exc
-            expected = {(r['case_id'],r['horizon']) for r in packet['answers']}
-            invalid = [i for i,r in enumerate(answer,1) if not review._valid(r,day)
-                       or r['reviewer']!=job or r['date']!=day or r['role']!=role
-                       or (r['case_id'],r['horizon']) not in expected]
-            raise ValueError(f'{exc}，应答 {len(expected)} 行，实收 {len(answer)} 行，字段异常行 {invalid}，请核题号重复或缺失') from exc
-        if day >= blind.START:
-            blind.validate_checks(answer)
+        answer = _blind_inference(job, day, config, model_info, packet, source, digest, seal_digest, out, preview)
     else:
+        digest = paper._digest(source)
         answer = _draft(job,day,config,folder,state)
     if paper._digest(source) != digest:
         raise ValueError('推理期间封包变化')

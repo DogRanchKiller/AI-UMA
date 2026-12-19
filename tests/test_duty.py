@@ -27,6 +27,11 @@ def at(hm,day='2026-12-16'):
     return datetime.fromisoformat(day+'T'+hm+':36+08:00')
 
 
+def quote(hm, issues=()):
+    return dict(issues=list(issues), collected_at=at(hm).isoformat(), quote_at=at(hm).strftime('%Y%m%d%H%M%S'),
+                name='测试', price=10, volume=100, amount=100000)
+
+
 def test_schedule_clock_lunch_and_simultaneous_jobs():
     with pytest.warns(RuntimeWarning,match='2027'):
         assert duty.due(at('09:26','2027-01-04')) == []
@@ -49,7 +54,7 @@ def test_guard_never_fills_old_or_repeats_present_slot(tmp_path,monkeypatch):
     (root/'plan.json').write_text(json.dumps(dict(day=root.name,codes=['a','b'])))
     calls = []
     monkeypatch.setattr(guard,'_restart',calls.append)
-    (root/'slots/0931.json').write_text(json.dumps(dict(day=root.name,minute='09:31',rows={'a':dict(issues=[])})))
+    (root/'slots/0931.json').write_text(json.dumps(dict(day=root.name,minute='09:31',source='腾讯',rows={'a':quote('09:31')})))
     with pytest.raises(ValueError,match='09:30'):
         guard.check(at('09:31'))
     guard.check(at('09:31'))
@@ -71,9 +76,9 @@ def test_guard_reports_future_quotes_without_accepting_them(tmp_path,monkeypatch
     root = tmp_path/'minute/2026-12-16'
     (root/'slots').mkdir(parents=True)
     (root/'plan.json').write_text(json.dumps(dict(day=root.name,codes=['a','b','c'])))
-    rows = {'a':dict(issues=['未来报价']),'b':dict(issues=['过期报价']),'c':dict(issues=[])}
+    rows = {'a':dict(issues=['未来报价']),'b':dict(issues=['过期报价']),'c':quote('11:30')}
     slot = root/'slots/1130.json'
-    slot.write_text(json.dumps(dict(day=root.name,minute='11:30',rows=rows)))
+    slot.write_text(json.dumps(dict(day=root.name,minute='11:30',source='腾讯',rows=rows)))
     with pytest.raises(ValueError,match='固定缺2/3.*1 条报价时间领先.*校时'):
         guard.check(at('11:31'))
     log = json.loads((root/'guard.jsonl').read_bytes())
@@ -88,8 +93,8 @@ def test_guard_reports_stale_then_records_recovery(tmp_path,monkeypatch):
     (root/'slots').mkdir(parents=True)
     (root/'plan.json').write_text(json.dumps(dict(day=root.name,codes=['a','b'])))
     for hm,issues in [('13:44',['过期报价']),('13:45',[])]:
-        rows = {'a':dict(issues=issues),'b':dict(issues=[])}
-        (root/'slots'/(hm.replace(':','')+'.json')).write_text(json.dumps(dict(day=root.name,minute=hm,rows=rows)))
+        rows = {'a':quote(hm, issues),'b':quote(hm)}
+        (root/'slots'/(hm.replace(':','')+'.json')).write_text(json.dumps(dict(day=root.name,minute=hm,source='腾讯',rows=rows)))
     with pytest.raises(ValueError,match='固定缺1/2（过期报价 1 条）'):
         guard.check(at('13:45'))
     guard.check(at('13:46').replace(second=10))

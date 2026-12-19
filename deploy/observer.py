@@ -15,20 +15,25 @@ LABELS = {'00': '香港连接', 'clock': '两端时钟偏差超过两分钟', 'c
           '01': '竞价任务', '02': '午间任务', '03': '首次收盘任务', '04': '晚间收盘任务',
           '05': '日终巡检', '06': '分钟采集任务', '07': '收盘行情日期与发布标记', '08': '分钟报价时效',
           '09': '盘前微信受理（阅读待本人核实）', '10': '正式推送回执',
-          '11': '财富早盘', '12': '财富午间', '13': '财富收盘', '14': '财富晚间'}
+          '11': '财富早盘', '12': '财富午间', '13': '财富收盘', '14': '财富晚间',
+          '15': '盘前微信缺全文链接', 'runtime': '香港运行目录或交接配置',
+          '16': '分钟采样质量', '17': '匿名盲评结果', '18': '香港冷备与隔离恢复', '19': '公开站点逐文件回读'}
 # 预定时分和允许完成时间（分钟）。财富各档含两次补办。
 SLOTS = {'01': (926, 7), '02': (1135, 15), '03': (1540, 40), '04': (1800, 35),
          '05': (2215, 30), '07': (1540, 40), '09': (845, 40), '10': (2045, 90),
-         '11': (946, 20), '12': (1236, 20), '13': (1626, 20), '14': (1936, 20)}
+         '11': (946, 20), '12': (1236, 20), '13': (1626, 20), '14': (1936, 20), '15': (845, 40),
+         '16': (2215, 30), '17': (2215, 30), '19': (2145, 15)}
 
 
 def schedule(now, formal=False):
-    if exchange_calendar.is_session(now.date()) is not True:
-        return {}
     plan = {}
+    if formal and (now.hour, now.minute) >= (23, 45):
+        plan['18'] = now.replace(hour=22, minute=45, second=0, microsecond=0).isoformat()
+    if exchange_calendar.is_session(now.date()) is not True:
+        return plan
     for key, (hm, grace) in SLOTS.items():
         due = now.replace(hour=hm//100, minute=hm%100, second=0, microsecond=0)
-        if now >= due + timedelta(minutes=grace) and (key != '10' or formal):
+        if now >= due + timedelta(minutes=grace) and (key not in ('10', '19') or formal):
             plan[key] = due.isoformat()
     minute = (now - timedelta(minutes=2)).replace(second=0, microsecond=0)
     hm = minute.strftime('%H%M')
@@ -43,7 +48,9 @@ def probe(ssh, plan, instance='ashare-accept-1215/full-1218'):
     result = subprocess.run([*ssh, command], input=Path(__file__).with_name('hk_probe.py').read_bytes(),
                             capture_output=True, timeout=100, check=True)
     records = json.loads(result.stdout)
-    if not isinstance(records, dict) or records.keys() != set(plan) | {'00'}:
+    if not isinstance(records, dict) or type(records.get('runtime')) is not bool:
+        raise ValueError('缺少运行目录检查结果')
+    if records.keys() != ({'00', 'runtime'} | (set(plan) if records['runtime'] else set())):
         raise ValueError('观察回包缺项')
     stamp(records['00'][1])
     return records
@@ -57,6 +64,9 @@ def assess(now, plan, records):
     checks['clock'] = abs(remote - now) <= timedelta(minutes=2)
     if not checks['clock']:
         return checks
+    checks['runtime'] = records.get('runtime', True)
+    if not checks['runtime']:
+        return checks
     for key, expected in plan.items():
         try:
             planned, last = records[key]
@@ -66,7 +76,7 @@ def assess(now, plan, records):
         except (KeyError, ValueError, TypeError):
             checks[key] = False
     # 任务未成功时它的输出无法另作判断，保留已有报警直到再次验到有效产物。
-    for task, product in [('06', '08'), ('03', '07')]:
+    for task, product in [('06', '08'), ('03', '07'), ('09', '15')]:
         if checks.get(task) is False:
             checks.pop(product, None)
     return checks

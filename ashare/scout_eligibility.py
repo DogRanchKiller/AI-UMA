@@ -1,4 +1,4 @@
-"""本机市场资格。evaluate 只读。python -X utf8 -m ashare.scout_eligibility：
+"""市场资格。evaluate 只读。python -X utf8 -m ashare.scout_eligibility：
 
 strategy 文件.json  逐策略追加凭证。id 为小写英文数字和连字符，name、revision、group、
 status（active/limited/paused/retired）、reason 必填。active 还需 owner、expires（含时区）、
@@ -29,6 +29,10 @@ class _Blocked(ValueError):
 def _require(ok, reason):
     if not ok:
         raise _Blocked(reason)
+
+
+def _require_research():
+    _require(paths.research_jobs(), '当前实例未获研究授权')
 
 
 def _text(row, *keys):
@@ -238,7 +242,6 @@ def _batch_fields(rows, at):
 
 
 def _eligible(data, result, through, now):
-    _require(paths.HOME == paths.ROOT, '仅限本机')
     _require(data['mode'] == 'seal', '历史重演或程序初筛不具备市场资格')
     _require(not data['changed'] and not result['invalid'], '原始资料或回执变动，待核')
     _require(through == now.date() and data['target'] == str(through), '仅在封存对应的下一交易日核验市场资格')
@@ -248,6 +251,7 @@ def evaluate(data, result, through):
     """只接受 scout_archive.load 和 results 的原始结果。仅 reasons 为空的计划可参评。"""
     now = store._now()
     try:
+        _require_research()
         _eligible(data, result, through, now)
         at, _, batch = _latest(_plan_dir(data), '市场计划及策略准入依据', now)
         _require(all(batch[k] == data[k] for k in ('day', 'target', 'version')) and at.date() == through,
@@ -273,6 +277,7 @@ def evaluate(data, result, through):
 
 
 def prepare(day, version, code, key):
+    _require_research()
     data = store.load(day, version)
     now = store._now()
     result = store.results(data, now.date())
@@ -288,7 +293,7 @@ def prepare(day, version, code, key):
 
 def record(kind, payload):
     """手动录入，不接受自填的录入时点。只追加，不覆盖历史版本。"""
-    _require(paths.HOME == paths.ROOT, '仅限本机')
+    _require_research()
     now = store._now()
     if kind == 'strategy':
         folder = _strategy_dir(payload['id'])
@@ -325,6 +330,7 @@ if __name__ == '__main__':
             cmd.add_argument('id')
     args = parser.parse_args()
     try:
+        _require_research()
         if args.kind in ('strategy', 'plan'):
             print(record(args.kind, json.loads(args.file.read_bytes(), object_pairs_hook=_unique)))
         elif args.kind == 'prepare':

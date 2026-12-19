@@ -21,6 +21,35 @@ def stamp(text):
 
 def success(key, due, data, wealth, wx):
     day = str(due.date())
+    if key == '19':
+        proof = json.loads((data/'online_receipt.json').read_bytes())
+        result = json.loads((data/'pages_readback.json').read_bytes())
+        files = result['files']
+        if (result['status'] == 'finished' and result['ok'] is True and proof['day'] == result['day'] == day
+                and result['commit'] == proof['commit'] and not (data/'online_repack.pending').exists()
+                and files and set(files) == set(proof['files']) - {'.nojekyll'}
+                and all(r['ok'] is True and r['http'] == 200 and r['sha256'] == proof['files'][name]
+                        for name,r in files.items())):
+            checked = datetime.fromisoformat(result['checked_at'])
+            if checked.tzinfo is not None:
+                return checked.astimezone(BJ)
+        return None
+    if key in ('16', '17'):
+        report_path = data/'automation/latest.json'
+        report = json.loads(report_path.read_bytes())
+        name = '分钟采样与核对' if key == '16' else '匿名盲评'
+        if report['day'] == day and report['checks'][name]['ok'] is True:
+            return datetime.fromtimestamp(report_path.stat().st_mtime, BJ)
+        return None
+    if key == '18':
+        folder = data.parent.parent/'private-backup'
+        proof = json.loads((folder/'verified.json').read_bytes())
+        archive = folder/f'hongkong-{due.date().toordinal()%3}.tar.gz'
+        if (proof['day'] == day and proof['name'] == archive.name and proof['files'] > 0
+                and proof['bytes'] == archive.stat().st_size and proof['mtime'] == archive.stat().st_mtime_ns
+                and archive.with_suffix('.sha256').read_text().split() == [proof['sha256'], archive.name]):
+            return stamp(proof['verified'])
+        return None
     if key in JOBS:
         job = JOBS[key]
         r = json.loads((data/'automation'/day/f'{due:%H%M}-{job}.json').read_bytes())
@@ -46,11 +75,13 @@ def success(key, due, data, wealth, wx):
             times = [datetime.strptime(row['quote_at'], '%Y%m%d%H%M%S').replace(tzinfo=BJ)
                      for row in slot['rows'].values() if row.get('quote_at') and not row.get('issues')]
             return max((t for t in times if due <= t < due + timedelta(minutes=1)), default=None)
-    if key == '09':
+    if key in ('09', '15'):
         r = json.loads((wx/f'analysis-{due:%Y%m%d}-preopen.json').read_bytes())
         start, end = stamp(r['time']), stamp(r['finish'])
-        if (due <= start < due.replace(hour=9, minute=25) and end >= start and r['status'] == 'accepted'
+        if (due <= start <= end < due.replace(hour=9, minute=25) and r['status'] == 'accepted'
                 and type(r['errcode']) is int and r['errcode'] == 0 and r['has_msgid'] is True):
+            if key == '15' and not (r.get('http') == 200 and type(r.get('length')) is int and r['length'] > 0):
+                return None
             return end
     if key in STAGES:
         stage = STAGES[key]
@@ -76,14 +107,22 @@ def collect(plan, data, wealth, wx):
     return result
 
 
+def snapshot(plan, current_home):
+    try:
+        home = current_home()
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        records = {'runtime': False}
+    else:
+        os.environ['ASHARE_HOME'] = str(home)
+        data = home/'data'
+        records = collect(plan, data, data/'acceptance/wealth/W02/hongkong', Path.home()/'.ashare-wechat')
+        records['runtime'] = True
+    now = datetime.now(BJ).isoformat()
+    records['00'] = [now, now]
+    return records
+
+
 if __name__ == '__main__':
     from hk_runtime import ROOT, current_home
     sys.path.insert(0, str(ROOT/'app'))
-    home = current_home()
-    os.environ['ASHARE_HOME'] = str(home)
-    data = home/'data'
-    plan = json.loads(sys.argv[1])
-    records = collect(plan, data, data/'acceptance/wealth/W02/hongkong', Path.home()/'.ashare-wechat')
-    now = datetime.now(BJ).isoformat()
-    records['00'] = [now, now]
-    print(json.dumps(records))
+    print(json.dumps(snapshot(json.loads(sys.argv[1]), current_home)))

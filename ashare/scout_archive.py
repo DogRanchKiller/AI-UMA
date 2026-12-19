@@ -1,4 +1,4 @@
-"""本机收盘初筛封存、历史重演和逐股盲审。重建网页只读，不调用模型。"""
+"""收盘初筛封存、历史重演和逐股盲审。重建网页只读，不调用模型。"""
 import argparse
 import hashlib
 import json
@@ -90,9 +90,11 @@ def _company(day, target, at, universe):
 
 
 def freeze(day, mode):
+    if not paths.research_jobs():
+        raise ValueError('当前实例未获研究授权')
     target = exchange_calendar.next_session(_date(day))
-    if not target or paths.HOME != paths.ROOT:
-        raise ValueError('仅限本机且须已知下一交易日')
+    if not target:
+        raise ValueError('须已知下一交易日')
     _check_time(day, _now(), mode)
     sources = _sources(day, target)
     scan = scout.build(day)
@@ -178,11 +180,15 @@ def _append(data, record):
 
 
 def run(day, version, code, role):
+    if not paths.research_jobs():
+        raise ValueError('当前实例未获研究授权')
+    if role in ROLES and not paths.enabled('relay'):
+        raise ValueError('当前实例未启用外部模型')
     data = load(day, version)
     payload = packet(data, code)
     start = _now()
-    if start < _stamp(data['at']) or paths.HOME != paths.ROOT:
-        raise ValueError('时间或运行目录不符')
+    if start < _stamp(data['at']):
+        raise ValueError('研究时间早于封存')
     record = dict(day=day, version=version, code=code, role=role, started=start.isoformat())
     if role == 'missed':
         if start.date() <= date.fromisoformat(day):

@@ -80,7 +80,7 @@ def test_review_uses_requested_relay_and_records_only_public_settings(endpoint, 
     proof = paper._read(out/'Birch.receipt.json')
     assert proof['requested_group'] == 'Test Group' and proof['reasoning_effort'] == 'high'
     assert paper._read(out/'Birch.json') == rows
-    assert all(b'fixture-credential' not in p.read_bytes() for p in out.iterdir())
+    assert all(b'fixture-credential' not in p.read_bytes() for p in out.rglob('*') if p.is_file())
 
 
 @pytest.mark.parametrize('status,body,expected', [

@@ -1,9 +1,11 @@
 from datetime import datetime
+import json
+from unittest.mock import Mock
 
 import pytest
 
 from ashare import automation, deadlines, evening, paper, paths
-from ashare.lab import review
+from ashare.lab import blind, review
 from test_online import site, remotes
 from test_paper_a2 import DAY, CODES, market, proposal
 
@@ -85,4 +87,83 @@ def test_response_arriving_after_deadline_cannot_be_accepted(independent,monkeyp
     monkeypatch.setattr(evening,'_infer',infer)
     with pytest.raises(ValueError,match='21:38'):
         evening.run('Birch')
-    assert not (paths.DATA/'ai-trial').exists()
+    out = paths.DATA/'ai-trial'/DAY
+    assert not (out/'Birch.json').exists() and not (out/'Birch.receipt.json').exists()
+    failure, = (out/'attempts/Birch').glob('1-*.json')
+    assert '21:38' in paper._read(failure)['error']
+
+
+@pytest.fixture
+def sealed_review(independent, monkeypatch):
+    day = '2026-12-17'
+    root = paths.DATA/'research/model-lab/blind'/day
+    cases = {review._case_id(day, code, 3): dict(code=code, date=day, horizon=3, facts={'r1':value})
+             for code, value in (('sh600001', 2.5), ('sh600002', -1.5))}
+    packets = review._packets(cases)
+    blind.publish(root, dict(packets=packets, case_index=cases), 'fixture', datetime.fromisoformat(day+'T20:01+08:00'))
+    monkeypatch.setattr(paper, '_now', lambda:datetime.fromisoformat(day+'T21:37+08:00'))
+    (independent/'blind_enabled').touch()
+    rows = [dict(r, reviewer='Cedar', evidence=f'r1={cases[r["case_id"]]["facts"]["r1"]}', risk='成交受阻',
+                 invalidate='次日下跌', check=dict(field='r1', op='<', value=0)) for r in packets['analyst']['answers']]
+    return root, rows, paths.DATA/'ai-runs'/day
+
+
+def test_corrects_once_with_same_packet_and_preserves_first_failure(sealed_review, monkeypatch):
+    root, rows, out = sealed_review
+    infer = Mock(side_effect=[[rows[0], rows[0]], rows])
+    monkeypatch.setattr(evening, '_infer', infer)
+    assert '已核 2 题' in evening.run('Cedar')
+    first, second = (call.args for call in infer.call_args_list)
+    assert first[-1] == second[-1] == paper._read(root/'analyst.json')
+    assert '题号重复' in second[-2] and f'缺少题号 {rows[1]["case_id"]}' in second[-2]
+    failure, = (out/'attempts/Cedar').glob('1-*.json')
+    record = paper._read(failure)
+    assert json.loads(record['response_json']) == [rows[0], rows[0]]
+    assert record['instruction'] == first[-2] and record['input_sha256'] == paper._digest(root/'analyst.json')
+    assert record['at'] == record['started_at'] == paper._now().isoformat()
+    assert record['seal_sha256'] == paper._digest(root/'seal.json')
+    assert paper._read(root/'answers/Cedar.json') == rows and (root/'receipts/Cedar.json').exists()
+    assert '已有' in evening.run('Cedar') and infer.call_count == 2
+
+
+def test_second_invalid_answer_keeps_both_failures_without_submission(sealed_review, monkeypatch):
+    root, rows, out = sealed_review
+    infer = Mock(side_effect=[[dict(r, horizon='3') for r in rows], [dict(r, risk='') for r in rows]])
+    monkeypatch.setattr(evening, '_infer', infer)
+    with pytest.raises(ValueError, match='risk'):
+        evening.run('Cedar')
+    failures = sorted((out/'attempts/Cedar').glob('[12]-*.json'))
+    assert [paper._read(f)['attempt'] for f in failures] == [1, 2]
+    assert 'horizon 须为整数' in paper._read(failures[1])['instruction']
+    with pytest.raises(ValueError, match='已定向重问'):
+        evening.run('Cedar')
+    assert infer.call_count == 2 and not (root/'answers/Cedar.json').exists()
+    assert not (out/'Cedar.receipt.json').exists() and not (root/'receipts/Cedar.json').exists()
+
+
+@pytest.mark.parametrize('reason', ['case_id', 'date', 'horizon', 'role', 'reviewer', 'evidence', 'risk',
+                                     'network', 'seal', 'source', 'config', 'private_jobs', 'blind', 'late'])
+def test_ineligible_failure_never_reasks_or_submits(sealed_review, monkeypatch, reason):
+    root, rows, out = sealed_review
+    wrong = dict(case_id='c'*16, date='2026-12-16', horizon=5, role='challenge', reviewer='Birch',
+                 evidence='r1=-1.5', risk='r1=0')
+    def respond(*args):
+        if reason in wrong:
+            return [dict(rows[0], **{reason:wrong[reason]})]  # 同时缺行，也不能重问
+        if reason == 'network':
+            raise TimeoutError('连接超时')
+        if reason in ('seal', 'source', 'config'):
+            file = {'seal':root/'seal.json', 'source':root/'analyst.json', 'config':paths.HOME/'inference.json'}[reason]
+            paper._write(file, dict(paper._read(file), changed=True))
+        elif reason == 'late':
+            monkeypatch.setattr(paper, '_now', lambda:datetime.fromisoformat(root.name+'T21:38+08:00'))
+        else:
+            (paths.HOME/f'{reason}_enabled').unlink()
+        return [rows[0]]
+    infer = Mock(side_effect=respond)
+    monkeypatch.setattr(evening, '_infer', infer)
+    with pytest.raises((ValueError, TimeoutError)):
+        evening.run('Cedar')
+    failure, = (out/'attempts/Cedar').glob('*.json')
+    assert paper._read(failure)['attempt'] == infer.call_count == 1
+    assert not (out/'Cedar.receipt.json').exists() and not (root/'answers/Cedar.json').exists()

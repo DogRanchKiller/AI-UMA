@@ -80,6 +80,24 @@ def test_pack_then_verify_from_extracted_app(trial, monkeypatch):
     assert automation._embedded(live.read_text('utf-8'), 'page-data')['pages_v'] == daily._live_payload()[0]['pages_v']
 
 
+def test_research_pack_excludes_personal_events_and_execution(trial):
+    include = {'data/scout/2026-12-14/v1/scan.json', 'data/research-evidence/2026-12-14/notice/raw/123.PDF',
+               'data/scout-reviews/2026-12-14/sh600000-20261215-010203-123456.json',
+               'data/supplement-close/2026-12-18-sources/market.candidate.csv',
+               '复盘/AI研究.html', '复盘/2026-12-18-事后复盘.html',
+               'data/overseas/.N225.csv', 'data/overseas/us-intraday.json'}
+    exclude = {'data/scout/2026-12-14/v1/event-user.json', 'data/scout-execution/confirmed.json',
+               'data/scout-eligibility/plans/2026-12-14/v1/test.json', 'data/minute/watch.txt',
+               'data/user_picks/receipts.jsonl', 'data/overseas/private.csv'}
+    for rel in include | exclude:
+        (trial/rel).parent.mkdir(parents=True, exist_ok=True)
+        (trial/rel).touch()
+    assert cloud.main(['pack', '--with-research']) == 0
+    with tarfile.open(next((paths.DATA/'cloud').glob('*.tar.gz'))) as bundle:
+        packed = {name.removeprefix('state/') for name in bundle.getnames()}
+    assert include <= packed and not exclude & packed
+
+
 def test_private_study_is_opt_in_and_personal_cohorts_block_migration(trial):
     assert not paths.private_jobs()
     (trial / 'private_jobs_enabled').touch()

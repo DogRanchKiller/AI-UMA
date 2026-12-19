@@ -87,6 +87,30 @@ def test_independent_research_scope(close_batch,monkeypatch):
     assert data['recoveredDay']==close_batch and set(daily.online.RESEARCH_CHANNELS)<=pages.keys()
 
 
+def test_independent_morning_needs_research_authorization(tmp_path, monkeypatch):
+    from ashare import premarket
+    monkeypatch.setattr(paths, 'HOME', tmp_path)
+    monkeypatch.setattr(paths, 'REPORTS', tmp_path/'reports')
+    calls = []
+    monkeypatch.setattr(automation, '_call', lambda *args: calls.append(args))
+    monkeypatch.setattr(premarket.overseas, 'refresh', lambda: calls.append('indices') or {})
+    monkeypatch.setattr(daily, 'write_discover_page', lambda log: daily.reports_only.get())
+    for key in ('private_jobs', 'research_pages', 'publish'):
+        (tmp_path/f'{key}_enabled').touch()
+    morning = datetime(2026, 12, 18, 8, 15)
+    automation.run('morning', morning)
+    assert calls == [('ashare', 'reveal')]
+    (tmp_path/'research_jobs_enabled').touch()
+    with pytest.raises(RuntimeError, match='未授权'):
+        premarket.main()
+    assert local_refresh.main() == 1
+    (tmp_path/'formal_enabled').touch()
+    automation.run('morning', morning)
+    assert calls[-1] == ('ashare.premarket',)
+    assert premarket.main() == 0 and calls[-1] == 'indices'
+    assert not daily.reports_only.get()
+
+
 def test_local_rebuild_only_changes_reports_and_uses_one_close(close_batch):
     day = close_batch
 

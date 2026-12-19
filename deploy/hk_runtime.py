@@ -1,10 +1,10 @@
 """香港独立目录的 cron 入口。行情沿用 duty，试跑数据与迁入的正式存档分开。"""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import argparse
 import csv
 from datetime import datetime, timezone, timedelta, date
 from pathlib import Path
-import fcntl
 import hashlib
 import json
 import os
@@ -26,44 +26,140 @@ os.environ.update(TZ='Asia/Shanghai', OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS=
 
 
 def handover():
+    path = ROOT/'handover.json'
+    if not path.is_file():
+        raise ValueError(f'缺少 {path}，请核对 source（旧实例 state 绝对路径）和 last（最后完整正式收盘日）；可用 check-handover --source 路径 --last YYYY-MM-DD 只读核对')
+    try:
+        config = json.loads(path.read_bytes())
+    except ValueError as exc:
+        raise ValueError('handover.json 无法解析') from exc
+    if not isinstance(config, dict):
+        raise ValueError('handover.json 需要 source 和 last')
+    return handover_dates(config.get('source'), config.get('last'))
+
+
+def handover_dates(source, stamp):
     from ashare import exchange_calendar
-    config = json.loads((ROOT/'handover.json').read_bytes())
-    old = Path(config['source'])
-    if not old.is_absolute() or old.resolve() in (FORMAL.resolve(),ACTIVE.resolve()) or not old.is_dir():
-        raise ValueError('请核对接续来源实例')
-    last = date.fromisoformat(config['last'])
+    if not isinstance(source, str) or not Path(source).is_absolute():
+        raise ValueError('请核对接续来源 source，须为旧实例 state 的绝对路径')
+    old = Path(source).resolve()
+    if (old.name != 'state' or not old.is_dir() or FORMAL.is_symlink() or ACTIVE.is_symlink()
+            or any(old.is_relative_to(home.resolve()) or home.resolve().is_relative_to(old) for home in (FORMAL, ACTIVE))):
+        raise ValueError('请核对接续来源实例和独立目录')
+    if not isinstance(stamp, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', stamp):
+        raise ValueError('请核对接续日期 last，格式为 YYYY-MM-DD')
+    last = date.fromisoformat(stamp)
     start = exchange_calendar.next_session(last)
     if exchange_calendar.is_session(last) is not True or start is None:
         raise ValueError('接续交易日历待核')
-    return old.resolve(),last,start
+    return old,last,start
+
+
+def verify_close(home, day):
+    # 选定 ASHARE_HOME 前不能导入 daily 等业务模块，它们在导入时绑定账本路径。
+    from ashare import board
+    day = str(day)
+    folder = home/'data/daily'/day
+    page = home/'复盘'/f'{day}.html'
+    required = [folder/name for name in ('market.csv','source.txt','picks.csv','summary.json','published.txt')]
+    required.extend((page,page.with_suffix('.md')))
+    missing = [p.name for p in required if (p.resolve() != p or not p.is_file() or not p.stat().st_size)]
+    reason = f'{home.name} 未补齐香港收盘日 {day}'
+    if missing:
+        raise ValueError(reason+'：'+ '、'.join(missing))
+    try:
+        summary = json.loads((folder/'summary.json').read_bytes())
+        with (folder/'market.csv').open(encoding='utf-8-sig', newline='') as stream:
+            market = csv.DictReader(stream)
+            if not {'trade_date','code','name','pct','amount','close'} <= set(market.fieldnames or ()):
+                raise ValueError('行情列不齐')
+            codes = set()
+            for row in market:
+                code = row['code'] or ''
+                if row['trade_date'] != day or not board.is_main(code) or code in codes:
+                    raise ValueError('行情日期或代码不符')
+                codes.add(code)
+        groups = {}
+        with (folder/'picks.csv').open(encoding='utf-8-sig', newline='') as stream:
+            picks = csv.DictReader(stream)
+            if not {'code','list','name','close','boards'} <= set(picks.fieldnames or ()):
+                raise ValueError('名单列不齐')
+            for row in picks:
+                group = groups.setdefault(row['list'], [])
+                if row['code'] not in codes or row['code'] in group or not row['name']:
+                    raise ValueError('名单代码不符')
+                group.append(row['code'])
+        title, _, body = page.with_suffix('.md').read_text('utf8').partition('\n')
+        stamp = date.fromisoformat(day)
+        heading = f"# {stamp.month}月{stamp.day}日（周{'一二三四五六日'[stamp.weekday()]}） 主板复盘"
+        block = page.read_text('utf8').partition('<script type="application/json" id="universe">')[2]
+        universe = json.loads(block.partition('</script>')[0])
+        if ((folder/'published.txt').read_text('utf8').strip() != '已发布' or (folder/'rebuild_snapshot.pending').exists()
+                or not (folder/'source.txt').read_text('utf8').strip() or summary.get('day') != day or summary.get('partial_snapshot')
+                or not codes or title != heading or not body.strip() or universe.get('day') != day or universe.get('lists') != groups):
+            raise ValueError('日期、行情或日期页不符')
+    except (csv.Error, ValueError, TypeError, AttributeError, KeyError) as exc:
+        raise ValueError(reason+'：日期、行情或名单与日期页待核') from exc
+
+
+def published_after(home, last):
+    return sorted(p.parent.name for p in (home/'data/daily').glob('????-??-??/published.txt')
+                  if p.parent.name > str(last) and p.read_text('utf8').strip() == '已发布')
+
+
+def verify_baseline(old, last):
+    batch = old.parent
+    ended, manifest = batch/'trial-ended', batch/'manifest.json'
+    if (os.path.lexists(batch/'trial-active') or not ended.is_file() or ended.is_symlink()
+            or not manifest.is_file() or manifest.is_symlink()
+            or ended.read_text('utf8').strip() != hashlib.sha256(manifest.read_bytes()).hexdigest()):
+        raise RuntimeError('缺少同批试跑退场回执或来源仍活跃')
+    if ((old/'formal_enabled').exists() or (old/'publish_enabled').exists()
+            or not (old/'private_jobs_enabled').is_file()):
+        raise RuntimeError('旧目录运行模式变化')
+    newer = published_after(old, last)
+    if newer:
+        raise ValueError('来源已有更新的收盘日 '+newer[-1]+'，请重新核定 last')
+    verify_close(old, last)
+    verify_close(FORMAL, last)
+    if not (FORMAL/'formal_enabled').is_file():
+        newer = published_after(FORMAL, last)
+        if newer:
+            raise ValueError('正式档已有更新的收盘日 '+newer[-1]+'，请重新核定 last')
+
+
+def trial_permissions():
+    flags = [p.name for p in ACTIVE.glob('*_enabled') if p.name != 'private_jobs_enabled']
+    if flags or (ACTIVE/'data/backup_enabled').exists():
+        raise RuntimeError('接续试跑目录存在额外授权开关，请核对')
+    flag = ACTIVE/'private_jobs_enabled'
+    if not flag.is_file() or flag.is_symlink():
+        raise RuntimeError('接续目录未启用独立任务 private_jobs_enabled')
 
 
 def ready():
     if not (ACTIVE/'prepared').is_file():
         return False
     old,last,start = handover()
-    return (ACTIVE/'prepared').read_text() == f'{old}\n{last}\n{start}' and all((ACTIVE/key).is_file() for key in (
+    return (ACTIVE/'prepared').read_text('utf8') == f'{old}\n{last}\n{start}' and all((ACTIVE/key).is_file() for key in (
         'prepared', 'private_jobs_enabled', 'data/bars.csv.gz', 'data/picks.csv', 'data/track.csv',
         f'data/decision/D1/plans/{start}.json', '复盘/趋势研究.html'))
 
 
 def prepare():
-    if (FORMAL/'formal_enabled').is_file() or ready():
+    import fcntl
+    if (FORMAL/'formal_enabled').is_file():
         return
-    if ACTIVE.exists() and (not ACTIVE.is_dir() or any(ACTIVE.iterdir())):
-        raise RuntimeError('接续目录不完整，保留原件待核')
     OLD,LAST,START = handover()
     if NOW.date() < LAST or (NOW.date()==LAST and NOW.hour<15):
         raise RuntimeError('来源交易日尚未收盘')
-    if (OLD.parent/'trial-active').exists() or not (OLD.parent/'trial-ended').is_file():
-        raise RuntimeError('缺旧试跑退场回执')
-    if (OLD/'publish_enabled').exists() or not (OLD/'private_jobs_enabled').is_file():
-        raise RuntimeError('旧目录运行模式变化')
+    verify_baseline(OLD,LAST)
+    trial_permissions()
+    if ready():
+        return
+    if any(p.name != 'private_jobs_enabled' for p in ACTIVE.iterdir()):
+        raise RuntimeError('接续目录不完整，保留原件待核')
     source = OLD/'data'
-    if any(p.parent.name>str(LAST) and p.read_text()=='已发布' for p in (source/'daily').glob('????-??-??/published.txt')):
-        raise ValueError('来源已有更新的收盘日，请重新核定接续日期')
-    if (source/'daily'/str(LAST)/'published.txt').read_text()!='已发布':
-        raise ValueError(f'缺香港 {LAST} 收盘原件')
     for name in ('bars.csv.gz','picks.csv','track.csv','info.csv','paper/account.json',
                  'paper-a2/account.json', f'decision/D1/plans/{START}.json'):
         if not (source/name).is_file() or not (source/name).stat().st_size:
@@ -74,12 +170,13 @@ def prepare():
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         root = Path(tmp)/'state'
         for name in ('data','复盘'):
-            shutil.copytree(OLD/name, root/name, ignore=shutil.ignore_patterns('cloud','local-backup','site','backup','site_key.json','backup_enabled','*.lock'))
-        (root/'private_jobs_enabled').touch()
+            shutil.copytree(OLD/name, root/name, ignore=shutil.ignore_patterns('cloud','local-backup','site','backup','site_key.json','*_enabled','*.lock'))
+        # 离线重建只使用目标目录已经授予的权限。临时目录不会把任何授权标记迁回。
+        (root/'private_jobs_enabled').hardlink_to(ACTIVE/'private_jobs_enabled')
         (root/'inbox').mkdir()
         trend = PRE/'state/data/trend_research'
         if trend.is_dir() and not (root/'data/trend_research').exists():
-            shutil.copytree(trend,root/'data/trend_research')
+            shutil.copytree(trend,root/'data/trend_research',ignore=shutil.ignore_patterns('*_enabled'))
         # 老试跑没有行业和估值版本。只补正式迁入档中已封存的原件，不覆盖试跑期间的新记录。
         for pattern in ('brief/????-??-??.json', 'brief/industry/????-??-??.json',
                         'brief/value/????-??-??/*.json', 'brief/value/????-??-??/latest.txt',
@@ -97,8 +194,14 @@ def prepare():
                         'p.STATE=p.Path(sys.argv[2]); p.DATA=p.STATE/"data"; '
                         'sys.exit(0 if p.inputs(p.date.fromisoformat(sys.argv[3]))["source"]==sys.argv[4] else 1)',
                         str(PRE),str(root),str(START),str(LAST)],check=True,timeout=90)
-        (root/'prepared').write_text(f'{OLD}\n{LAST}\n{START}')
-        root.rename(ACTIVE)
+        (root/'prepared').write_text(f'{OLD}\n{LAST}\n{START}',encoding='utf8')
+        trial_permissions()
+        # prepared 最后落地，其他任务只能选取整套已核副本。
+        with ExitStack() as rollback:
+            for name in ('data','复盘','inbox','prepared'):
+                (root/name).rename(ACTIVE/name)
+                rollback.callback((ACTIVE/name).rename, root/name)
+            rollback.pop_all()
     print('香港独立副本已建立', NOW.isoformat())
 
 
@@ -142,32 +245,41 @@ def current_home():
     old,last,start = handover()
     if NOW.date()<start:
         raise RuntimeError('未到接续交易日')
+    verify_baseline(old,last)
     if (FORMAL/'formal_enabled').is_file():
-        days = {str(last)}
-        for home in (old,ACTIVE):
-            days.update(p.parent.name for p in (home/'data/daily').glob('????-??-??/published.txt')
-                        if p.parent.name>=str(last) and p.read_text()=='已发布')
-        for day in sorted(days):
-            target = FORMAL/'data/daily'/day
-            if (not all((target/name).is_file() and (target/name).stat().st_size for name in ('published.txt','market.csv','summary.json','picks.csv'))
-                    or (target/'published.txt').read_text(encoding='utf8')!='已发布'
-                    or (target/'rebuild_snapshot.pending').exists()):
-                raise RuntimeError('正式档未补齐香港收盘日 '+day)
-            summary = json.loads((target/'summary.json').read_bytes())
-            with (target/'market.csv').open(encoding='utf-8-sig', newline='') as stream:
-                dates = {row.get('trade_date') for row in csv.DictReader(stream)}
-            if dates != {day} or summary.get('day') != day or summary.get('partial_snapshot'):
-                raise RuntimeError('正式档未补齐香港收盘日 '+day)
+        if (FORMAL/'prepared').exists() or (FORMAL/'formal_enabled').is_symlink():
+            raise RuntimeError('正式目录含试跑接续标记或授权来源不符')
+        for day in published_after(ACTIVE,last):
+            verify_close(FORMAL,day)
         return FORMAL
+    trial_permissions()
     if not ready():
         raise RuntimeError('接续目录未就绪，请核对来源和退场记录')
-    if (ACTIVE/'publish_enabled').exists():
-        raise RuntimeError('禁止从试跑目录正式发布')
     return ACTIVE
 
 
-def run(mode):
+def run(mode, args=()):
     sys.path.insert(0,str(ROOT/'app'))
+    if mode=='check-handover':
+        parser = argparse.ArgumentParser(description='只读核对接续基准，不选择运行目录')
+        parser.add_argument('--source')
+        parser.add_argument('--last')
+        options = parser.parse_args(args)
+        configured = (ROOT/'handover.json').is_file()
+        candidate = options.source is not None or options.last is not None
+        result = dict(configured=configured, candidate=candidate, formal_enabled=(FORMAL/'formal_enabled').is_file(),
+                      continuation_private_jobs_enabled=(ACTIVE/'private_jobs_enabled').is_file())
+        try:
+            old,last,start = handover_dates(options.source,options.last) if candidate else handover()
+            result.update(source=str(old), last=str(last), start=str(start))
+            verify_baseline(old,last)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(json.dumps(dict(result,baseline_ok=False,issue=str(exc)),ensure_ascii=False))
+            raise SystemExit(1) from None
+        print(json.dumps(dict(result,baseline_ok=True),ensure_ascii=False))
+        return
+    if args:
+        raise ValueError('只有 check-handover 接受候选来源参数')
     if mode=='prepare':
         return prepare()
     source = current_home()
@@ -178,6 +290,7 @@ def run(mode):
         # 接续后统一由 duty 采集。
         return
     if mode=='preopen':
+        import fcntl
         sys.path.insert(0,str(PRE))
         import hk_preopen as pre
         pre.STATE,pre.DATA = source,source/'data'
@@ -212,4 +325,4 @@ def run(mode):
 
 
 if __name__=='__main__':
-    run(sys.argv[1])
+    run(sys.argv[1],sys.argv[2:])

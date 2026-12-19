@@ -839,7 +839,11 @@ def run(job, now):
         daily.log(f'{day} window {detail}')
         return status, detail
     elif job == 'morning' and '08:00' <= clock < '09:15':
-        _call('ashare','reveal')
+        try:
+            _call('ashare','reveal')
+        finally:
+            if paths.research_jobs():
+                _call('ashare.premarket')
     elif job == 'noon' and '11:35' <= clock < '13:00':
         _note(day,'noon')
     elif job == 'close' and '15:40' <= clock < '20:45':

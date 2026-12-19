@@ -39,6 +39,11 @@ def enabled(feature: str) -> bool:
     return HOME == ROOT or (HOME / f'{feature}_enabled').is_file()
 
 
+def research_jobs() -> bool:
+    """正式实例明确授权后才允许盘前更新和研究封存。"""
+    return private_jobs() and enabled('formal') and enabled('research_jobs')
+
+
 def day_dir(day) -> Path:
     return DAILY / str(day)
 

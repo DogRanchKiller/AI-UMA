@@ -386,6 +386,19 @@ def refresh(data, log):
     return cache
 
 
+def _seal_scan(day, log):
+    from . import scout_archive
+    if paths.HOME == paths.ROOT or not paths.research_jobs():
+        return
+    for file in (paths.DATA/'scout'/day).glob('*/scan.json'):
+        saved = scout_archive.load(day, file.parent.name)
+        if saved['mode'] == 'seal' and not saved['changed']:
+            log(f'{day} 已有可核的事前扫描')
+            return
+    version = scout_archive.freeze(day, 'seal')
+    log(f'{day} 事前扫描已封存 {version}')
+
+
 def main():
     from . import daily, discover, method_study, web_decision
 
@@ -404,6 +417,8 @@ def main():
             if str(datetime.now(BJ).date()) != data['desk']['day']:
                 raise ValueError('尚无今天的收盘截面，跳过旧日补数')
             if refresh(data, daily.log) is None:
+                if str(datetime.now(BJ).date()) == data['desk']['day']:
+                    _seal_scan(data['desk']['day'], daily.log)
                 return
         study = web_decision.build(data, update=sys.argv[1:] in ([], ['settle']))
         sim = study['simulation']
@@ -419,6 +434,9 @@ def main():
     except Exception as exc:
         daily.log(f'决策更新失败：{type(exc).__name__} {str(exc)[:120]}')
         raise
+
+    if not sys.argv[1:] and plan.get('sealed'):
+        _seal_scan(plan['day'], daily.log)
 
     # 本机日常补数已完成，研究只读存档；失败不能把已完成的 D1 结算报成失败。
     if study['stocks']:
