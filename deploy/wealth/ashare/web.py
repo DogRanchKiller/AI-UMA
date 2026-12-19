@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import pandas as pd
 
-from . import assets, frozen, relay, report, rules, user_picks, viz, web_factors
+from . import assets, exchange_calendar, frozen, relay, report, rules, user_picks, viz, web_factors
 # 既有调用方从 web 取这些入口；各页在调用时才取公共外壳。
 from .web_doc import DOC_NOTE, NUMERIC_CELL, SIGNED_PCT, _md_cell, doc_page, md_html
 from .web_history import (HISTORY_TOC, SOURCE_KIND, STATUS_TASKS, STATUS_TEXT, _hist_chart,
@@ -61,8 +61,12 @@ def _e(v) -> str:
     return escape(str(v))
 
 
+RESEARCH_LINK = '<a class="research-link" href="AI研究.html"><strong>AI 每日研究</strong><span>依据、复核与我的计划 ›</span></a>'
+
+
 def copy_page(page, available):
     """日期版可能保留旧导航，只去掉同步目录不提供的入口。"""
+    page = page.replace(RESEARCH_LINK, '')
     head, marker, tail = page.partition('<div class="views">')
     links, end, body = tail.partition('</div>')
     if not end:
@@ -1012,7 +1016,7 @@ CARD = """<dialog id="card" class="card" aria-labelledby="card-name"><div class=
 <button type="button" class="more" data-step="1">下一只</button></div></div></dialog>
 """
 
-SCRIPT = assets.text('recap.js')
+SCRIPT = assets.text('recap.js').replace('/*休市安排*/{}',json.dumps(exchange_calendar.HOLIDAYS))
 assert SCRIPT.count('__SHOW__') == 1
 SCRIPT = SCRIPT.replace('__SHOW__', str(report.SHOW))
 

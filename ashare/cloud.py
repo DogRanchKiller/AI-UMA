@@ -54,6 +54,8 @@ def _state_files(personal):
     patterns = [*backup.FILES, *STATE, *(p for p in local_backup.PATTERNS if p.startswith(allowed))]
     if personal:
         patterns.extend(PERSONAL)
+        patterns.extend(local_backup.RESEARCH)
+        patterns.append('brief/????-??-??.json')
         # 因子页内嵌已揭晓的个人对账归因，默认包只带研究登记和非个人缓存。
         for name in ('分钟核对.md', '盘中变化.md', '因子研究.html'):
             yield from paths.REPORTS.glob(name)
@@ -111,7 +113,7 @@ def _check_state():
 
 
 EXTRA_APP = ('README.md','LICENSE','docs/模块.md','docs/RETROSPECTIVE.md','pytest.ini','conftest.py',
-             'scripts/*.py','scripts/*.cmd','scripts/*.ps1','tests/*.py','tests/clock_vm.cjs',
+             'scripts/*.py','scripts/*.cmd','scripts/*.ps1','scripts/run_background.pyw','tests/*.py','tests/clock_vm.cjs',
              'tests/data/ths_20261204/*.json','tests/data/ths_20261204/*.csv','deploy/*.cron')
 RESEARCH = ('long-audit/identity','long-audit/indices','long-audit/entries','long-audit/ranks','long-audit/paths',
             'factor-study/quality','factor-study/dividends','factor-study/income','factor-study/lists',

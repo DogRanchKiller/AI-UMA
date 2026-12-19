@@ -6,6 +6,53 @@ from ashare import backup, online, paths, run_status
 from test_online import PW, _ask, _git_at, site, remotes
 
 
+def test_daily_receipt_rechecks_unchanged_commit(site,remotes):
+    (site/'backup_enabled').touch()
+    day = '2026-12-17'
+    root = paths.day_dir(day)
+    root.mkdir(parents=True,exist_ok=True)
+    repo = site/'backup'
+    repo.mkdir()
+    _git_at(repo,'init','-q','-b','main')
+    _git_at(repo,'remote','add','origin',str(remotes[1]))
+    _git_at(repo,'config','core.autocrlf','true')
+    (repo/'daily'/day).mkdir(parents=True)
+    for file in ('market.csv','summary.json','picks.csv'):
+        (root/file).write_bytes(b'line\r\n')
+        (repo/'daily'/day/file).write_bytes(b'line\r\n')
+    _git_at(repo,'add','daily')
+    _git_at(repo,'commit','-qm','legacy')
+    assert subprocess.check_output(['git','show',f'HEAD:daily/{day}/market.csv'],cwd=repo)==b'line\n'
+    backup.sync(print,day)
+    assert backup.check_receipt(day)[0]
+    proof = paths.DATA/'backup-receipts'/f'{day}.json'
+    proof.unlink()
+    backup.sync(print,day)
+    assert backup.check_receipt(day)[0]
+    _git_at(repo,'rm','-q',f'daily/{day}/picks.csv')
+    _git_at(repo,'commit','-qm','missing file in newer backup')
+    _git_at(repo,'push','-q','origin','main')
+    assert not backup.check_receipt(day)[0]
+    backup.sync(print,day)
+    assert backup.check_receipt(day)[0]
+    (root/'picks.csv').write_bytes(b'other')
+    assert not backup.check_receipt(day)[0]
+
+
+def test_retired_channels_leave_independent_briefs(site,remotes):
+    online.set_password(_ask(PW,PW))
+    data = dict(day='2026-12-17',pages_v='1')
+    assert online.publish(data,print,{'复盘':'first','AI研究':'study'})
+    for name in ('page-market-15.json','b20261218.html'):
+        (paths.SITE/name).write_text('archived')
+        _git_at(paths.SITE,'add',name)
+    _git_at(paths.SITE,'commit','-qm','fixture')
+    assert online.publish(dict(data,pages_v='2'),print,{'复盘':'second'})
+    names = _git_at(remotes[0],'ls-tree','--name-only','main')
+    assert 'b20261218.html' in names and 'page-market-15.json' not in names
+    assert not (paths.SITE/'page-AI研究.json').exists()
+
+
 def test_skipped_close_retries_failed_precommit_backup(site, remotes, monkeypatch):
     monkeypatch.setenv('GIT_ALLOW_PROTOCOL', 'file')
     day = '2026-12-04'

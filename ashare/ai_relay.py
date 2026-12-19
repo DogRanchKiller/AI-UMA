@@ -87,6 +87,9 @@ def _key(config):
 
 
 def ask(instruction, packet, *, timeout=240):
+    from . import paths
+    if not paths.enabled('relay'):
+        raise ValueError('独立目录未启用外部模型')
     config = settings()
     key = _key(config)
     body = dict(model=config['model'], reasoning_effort=config['reasoning_effort'], stream=False, messages=[
@@ -160,7 +163,7 @@ def scheduled_close(day):
     """两次收评共用当日事前记录；隔离恢复和显式本机推理不外发。"""
     from . import paper, paths
 
-    if not paths.PUSH_ENABLED or (paths.HOME/'inference.json').is_file():
+    if not paths.enabled('relay') or (paths.HOME/'inference.json').is_file():
         return '隔离或本机模式，未调用中转'
     if not PROFILE.is_file() or not _key_file(settings()).is_file():
         return '中转参数或密钥未就绪，未调用'

@@ -4,6 +4,10 @@
   const data = JSON.parse($('stock-data').textContent);
   $('stock-data').textContent = '';
   const {day, days, stocks, sources} = data;
+  window.desk.bookDates.push(...data.bookDates);
+  const prefix = 'ashare.decision.v1.';
+  const read = (key, fallback) => JSON.parse(localStorage.getItem(prefix + key)) ?? fallback;
+  let copy = null;
   const codes = Object.keys(stocks).sort();
   const esc = v => String(v ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
   const num = n => n == null ? '—' : n.toFixed(2);
@@ -134,15 +138,16 @@
     return `<section id="entry-panel"><h3>建仓时机</h3>${rows}
       <p class="note">${day} 收盘 ${num(q.close)} 元，20 日涨跌 ${pct(q.r20)}，20 日线 ${num(q.ma20)}，量比前 5 日 ${q.vx == null ? '待核' : num(q.vx)+' 倍'}。${flowSummary(q)}。</p>
       <p class="note">按收盘价一手含费比较，突破前高后用 14 日平均真实波幅估算上行情景。历史名单未明显胜过随机，涨停可能买不到。</p>
-      <details id="entry-trial"><summary>新建仓试算<span>仓位与风险预算</span></summary>
-      <p>按空仓试算，单股上限含买费，所有批次共用单笔亏损预算。换股清空。</p>
-      <div class="stock-inputs">${field('cash','可用资金（元）')}${field('cap','单股上限（元）')}
+      <details id="entry-trial" open><summary>新建仓试算<span id="entry-mode"></span></summary>
+      <div id="entry-result" role="status"></div><p id="entry-note" class="note"></p>
+      <details><summary>调整试算参数</summary>
+      <div class="stock-inputs">${field('cash','试算资金（元）')}${field('cap','投入上限（元）')}
       ${field('budget','亏损预算（元）')}${field('drop','压力跌幅（%）',.01,.01,'max="99.99"')}
       ${field('entry','假设买价（元）',.01,.01,`value="${num(q.close)}"`)}${field('batch','每批最多几手',1,1)}
       ${field('shares','自定股数（选填）',100,100,'placeholder="留空按上限"')}</div>
-      <div id="entry-result" role="status"></div>
-      <p class="note">7%–10% 指个股买入后的股价跌幅。压力跌幅由你填写。每手 100 股，各批假设同价买入，按每批上限拆分，余数放末批。佣金万 2.5，每单至少 5 元，过户费 0.001%，卖出另收印花税 0.05%。</p>
-      <p class="note">今日买入最早下个交易日卖出。假设全部可卖后合并卖出，跳空或连续跌停可能使实际亏损超过预算。账户回撤与已有持仓另核。</p>
+      <button class="more" id="reset-entry">恢复自动试算</button>
+      <p class="note">各批同价，默认每批一手，共用亏损预算。佣金万 2.5，每单至少 5 元，过户费 0.001%，卖出另收印花税 0.05%。</p>
+      <p class="note">今日买入最早下个交易日卖出。假设全部可卖后合并卖出，跳空或连续跌停可能使实际亏损超过预算。</p></details>
       <p class="local"><a href="决策.html#risk/${code}">核对本股持仓与组合风险</a></p></details></section>`;
   }
 
@@ -157,12 +162,18 @@
       if (input.value) values[input.name] = input.valueAsNumber;
       else if (input.name !== 'shares') missing.push(label.split('（')[0]);
     }
-    if (missing.length) { result.textContent = `待填：${missing.join('、')}。`; return; }
     const yuan = v => (v / 100).toFixed(2);
     try {
+      if (missing.length) {
+        const x = entryBudget({cash:0,cap:0,budget:0,...values,shares:values.shares??100}).chosen;
+        result.innerHTML = `<p><strong>假设 ${x.qty} 股，含费 ${yuan(x.cost)} 元</strong> · 买价 ${num(values.entry)} 元</p>
+          <p>股价跌 7% / 10%，含费约亏 ${yuan(x.seven)} / ${yuan(x.ten)} 元。</p>
+          <p class="note">${missing.join('、')}待核，暂不计算资金上限。</p>`;
+        return;
+      }
       const {max, next, chosen:x} = entryBudget(values);
       const batches = [x.full && `${x.full} 批各 ${values.batch*100} 股`, x.rest && `1 批 ${x.rest*100} 股`].filter(Boolean);
-      result.innerHTML = `<p><strong>动态上限 ${max} 股</strong> · 试算买价 ${num(values.entry)} 元</p>` +
+      result.innerHTML = `<p><strong>情景上限 ${max} 股</strong> · 试算买价 ${num(values.entry)} 元</p>` +
         (x.reasons.length ? `<p class="stock-alert">自定 ${x.qty} 股超限：${x.reasons.join('、')}。</p>` : '') +
         (x.qty ? `<p>${x.qty} 股分 ${x.full + Number(x.rest > 0)} 批，${batches.join('，')}。含费占用 ${yuan(x.cost)} 元，其中买费 ${yuan(x.fee)} 元。</p>
           <p>股价跌 ${values.drop}% 至 ${yuan(x.stress)} 元，含费约亏 <strong>${yuan(x.pressure)} 元</strong>，预算 ${num(values.budget)} 元。</p>
@@ -174,7 +185,8 @@
   function position(q) {
     const cost = $('cost').valueAsNumber, size = $('weight').valueAsNumber, result = $('stock-risk');
     if (!$('cost').value && !$('weight').value) {
-      result.textContent = '填入成本和当前仓位，核对浮盈亏、止损线与账户影响。';
+      const cents = Math.round(q.close*100);
+      result.textContent = `假设按 ${num(q.close)} 元持有一手，股价再跌 7% / 10%，市值约减少 ${num(cents-Math.round(cents*.93))} / ${num(cents-Math.round(cents*.90))} 元。`;
       return;
     }
     if (!(cost > 0) || $('weight').validity.badInput || ($('weight').value && !(size > 0 && size <= 100))) {
@@ -192,6 +204,40 @@
       ${signals.length ? `<p>需留意：${signals.join('、')}。</p>` : ''}
       <p>${size > 0 ? `当前仓位 ${num(size)}%，股价再跌 10%，账户约损失 ${num(size * .1)}%。` +
         (!breached ? `从收盘跌到 −7% 线，账户约再损失 ${num((1 - stop / q.close) * size)}%。` : '') : '补充仓位可估算账户影响。'}</p>`;
+  }
+
+  function fillAccount(reset = 'both') {
+    const q = stocks[selected];
+    let a;
+    try { a = stockAccount(data,selected,read,copy); }
+    catch (err) { a = {entry:q.close,drop:10,batch:1,notes:[],blocked:`账本待核 · ${err.message}`}; }
+    if (!copy && a.blocked==='未读到账本') {
+      try {
+        const manual = JSON.parse(localStorage.getItem(ADV_KEY))?.[selected];
+        if (manual?.cost>0 && Number.isFinite(+manual.cost)) {
+          a.cost=+manual.cost;
+          if (Number.isInteger(+manual.size) && manual.size>0 && manual.size<=10) a.weight=manual.size*10;
+          a.holding='取自复盘手动持仓标记，股数与日期待核';
+        }
+      } catch { a.blocked='本机持仓标记待核'; }
+    }
+    const inputs = [...$('entry-trial').querySelectorAll('input')];
+    if (reset!=='position') {
+      for (const input of inputs) input.value = a[input.name] ?? '';
+      $('entry-mode').textContent = a.blocked?'独立情景':a.cost?'新增仓位':'账本情景';
+      $('entry-note').textContent = [a.stale && `${day} 收盘，仅供回看`,a.blocked,...a.notes].filter(Boolean).join('。')+'。';
+      updateEntry();
+    }
+    if (reset!=='entry') {
+      $('cost').value = a.cost ?? '';
+      $('weight').value = a.weight ?? '';
+      $('position-note').textContent = `${day} · ${a.holding || a.blocked}${copy?' · 临时副本':''}`;
+      position(q);
+    }
+    $('supplement-mark').textContent = supplementalMark(data.supplement,selected,a.qty);
+    $('supplement-mark').hidden = !$('supplement-mark').textContent;
+    $('trial-link').textContent = a.cost ? `查看持仓试算 · 成本 ${num(a.cost)} 元` : '查看建仓和持仓试算';
+    $('remove-copy').hidden = !copy;
   }
 
   function distribution(q, bars) {
@@ -269,7 +315,7 @@
       <div class="stock-price"><b>${num(q.close)}</b> <span class="${color(q.pct)}">${pct(q.pct)}</span></div></div>
       <p>${trend}，${volume}。${flow}${split ? '，' + split : ''}${divergence}。</p>
       ${risk.brief ? `<p class="stock-alert">需留意：${esc(risk.brief)}</p>` : ''}
-      <p><strong>${cycleSummary(q)}</strong></p><a class="local" href="行情问答.html#${code}">追问这只股票</a></section>
+      <p><strong>${cycleSummary(q)}</strong></p><p id="supplement-mark" hidden></p><button class="more" id="trial-link"></button>　<a class="local" href="行情问答.html#${code}">追问这只股票</a></section>
       <div class="stock-layout"><section class="stock-chart"><div class="stock-head"><h3>量价走势</h3>
       <div class="seg" id="candle-period" role="group" aria-label="K 线周期">${[['day','日 K'],['week','周 K'],['month','月 K']].map(([k,v]) =>
         `<label><input type="radio" name="period" value="${k}" ${k === 'day' ? 'checked' : ''}><span>${v}</span></label>`).join('')}</div></div>
@@ -287,18 +333,31 @@
       <p class="note">此前 20 日区间 ${num(low)} 至 ${num(q.high20)}，不含当日。突破或跌破后，区间外一侧不推算。图表和历史价按 ${day} 前复权。</p></section></div>
       <details id="peer-view"><summary>周期与横向对比</summary><div id="peer-body"></div></details>
       ${entryPanel(q, code)}
-      <section><h3>持仓试算</h3><div class="stock-inputs"><label>成本（元）<input id="cost" type="number" inputmode="decimal" min="0" step="any" autocomplete="off"></label>
+      <section><h3>持仓试算</h3><p id="position-note"></p><div id="stock-risk" role="status"></div>
+      <details><summary>调整成本与仓位</summary><div class="stock-inputs"><label>成本（元）<input id="cost" type="number" inputmode="decimal" min="0" step="any" autocomplete="off"></label>
       <label>当前仓位（%）<input id="weight" type="number" inputmode="decimal" min="0" max="100" step="any" autocomplete="off"></label></div>
-      <div id="stock-risk" role="status"></div><p class="note">仅在当前页试算，换股清空。按全天高低价核对，未扣费用，不假设触线时能成交。</p></section>
+      <button class="more" id="reset-position">恢复自动持仓</button></details>
+      <p class="note">账本成本含买费，浮盈亏未扣卖费。全天最低可能早于买入，触线不保证成交。手改仅本页有效，换股重算。</p>
+      <details class="local"><summary>浏览器未共享账本？</summary><p>可从<a href="决策.html#journal">成交归因</a>导出账本，临时读取后仅本页使用。</p>
+      <label>读取账本副本<input id="stock-book" type="file" accept=".json"></label><button class="more" id="remove-copy" hidden>恢复本机记录</button></details></section>
       <section><h3>筹码分布估算</h3><div id="stock-bins">正在计算…</div><p class="note">按前复权收盘价归集整日成交量，最多取此前 120 日。反映成交密集区，不代表真实持仓成本。</p></section>
       ${context(q)}${risk.html}</div>
       <div class="actions"><button type="button" class="more pri" id="export-stock" disabled>导出报告</button>
       <a class="local" href="决策.html#overview/${code}">投资决策</a><span>报告包含已填的试算结果</span></div>`;
     compare();
-    $('entry-trial').oninput = updateEntry;
-    updateEntry();
-    for (const id of ['cost','weight']) $(id).oninput = () => position(q);
-    position(q);
+    fillAccount();
+    $('trial-link').onclick = () => { $('entry-trial').open=true; $('entry-trial').querySelector('summary').focus(); $('entry-trial').scrollIntoView({block:'center'}); };
+    $('entry-trial').oninput = () => { $('entry-mode').textContent='手动情景'; $('entry-note').textContent='本页手动假设，未核对账户约束。'; updateEntry(); };
+    for (const id of ['cost','weight']) $(id).oninput = () => { $('position-note').textContent='本页手动假设'; position(q); };
+    $('reset-entry').onclick = () => fillAccount('entry');
+    $('reset-position').onclick = () => fillAccount('position');
+    $('stock-book').onchange = async e => {
+      const file = e.target.files[0];
+      if (!file) return;
+      try { copy = JSON.parse(await file.text()) ?? {}; } catch { copy = {}; }
+      fillAccount();
+    };
+    $('remove-copy').onclick = () => { copy=null; $('stock-book').value=''; fillAccount(); };
     $('export-stock').onclick = () => {
       const lines = [`${q.name} ${code} · ${day} 收盘`];
       for (const section of output.querySelectorAll('section, #peer-view')) {
@@ -372,5 +431,8 @@
     }
   }
   window.addEventListener('hashchange', openStock);
+  window.addEventListener('storage', e => {
+    if ($('entry-trial') && !copy && (!e.key || e.key===ADV_KEY || ['journal','plans','sizing'].some(k=>e.key===prefix+k))) fillAccount();
+  });
   openStock();
 })();

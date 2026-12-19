@@ -13,13 +13,13 @@ import math
 import re
 import time
 from contextvars import ContextVar
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pandas as pd
 import requests
 from requests import HTTPError
 
-from . import board
+from . import board, exchange_calendar
 from .net import RETRIES, TIMEOUT, get_json
 
 ULIST = 'https://push2.eastmoney.com/api/qt/ulist.np/get'
@@ -552,12 +552,14 @@ class TradeDays(list):
 
 
 def trade_days(beg: date, end: date) -> TradeDays:
-    """[beg, end] 内已开市的交易日。先用上证指数日线，失败再查 BaoStock 交易日历。"""
-    days = []
+    """已过日期先核交易所公告，当天及未知区间用指数日线和 BaoStock。"""
+    days = list(exchange_calendar.confirmed_sessions(beg, min(end, date.today()-timedelta(days=1))))
+    if beg <= end < date.today() and all(y in exchange_calendar.HOLIDAYS for y in range(beg.year,end.year+1)):
+        return TradeDays(days, end)
     try:
         j = get_json(KLINE, {'secid': '1.000001', 'klt': 101, 'fqt': 0, 'beg': beg.strftime('%Y%m%d'),
                              'end': end.strftime('%Y%m%d'), 'fields1': 'f1', 'fields2': 'f51'})
-        days = [date.fromisoformat(k.split(',')[0]) for k in (j.get('data') or {}).get('klines') or []]
+        days.extend(date.fromisoformat(k.split(',')[0]) for k in (j.get('data') or {}).get('klines') or [])
         if days and max(days) >= end:
             return TradeDays(days, max(days))
     except Exception:

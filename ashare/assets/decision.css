@@ -98,6 +98,12 @@
 .desk>section h2{margin-bottom:14px}
 .desk>section h3:not(:first-child){margin-top:22px}
 .desk .panel.pad{padding:18px 20px}
+#pick-risk{margin-bottom:16px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+#pick-risk a,#pick-risk label{display:inline-flex;align-items:center;min-height:44px;gap:10px;margin-right:10px}
+#pick-risk article{border-top:1px solid var(--line);padding-block:8px}
+#pick-risk label{font-size:16px;font-weight:600;color:var(--text)}
+#pick-risk input[type=checkbox]{width:21px;height:21px;accent-color:var(--accent)}
+#pick-totals{padding:12px 14px;border-radius:var(--r);background:var(--panel2);margin:12px 0}
 #lab .panel+.panel{margin-top:20px}
 #lab p{font-size:14px;color:var(--text2);line-height:1.65;margin:9px 0}
 #lab :is(.note,details p){font-size:13px}

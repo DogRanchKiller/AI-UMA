@@ -169,7 +169,7 @@ if __name__ == '__main__':
         if exchange_calendar.is_session(now.date()) is not True:
             sys.exit(0)
         data = Path(os.environ['ASHARE_HOME'])/'data'
-        dest = ROOT/'feed/data/acceptance/wealth/W02/hongkong' if now.date().isoformat()=='2026-12-18' else data/'acceptance/wealth/W02/hongkong'
+        dest = data/'acceptance/wealth/W02/hongkong'
         live(now,data,dest,ROOT/'office')
     else:
         raise ValueError(mode)

@@ -99,6 +99,15 @@ def test_missing_market_day_vs_suspension(env):
     assert bars.upsert(halted,snap,calendar=calendar).adj.notna().all()
 
 
+def test_incomplete_index_cannot_bridge_a_confirmed_session(env):
+    first, last = date(2026,12,15), date(2026,12,17)
+    row = bars.load().tail(1).assign(date=str(first), close=10.0)
+    next_row = row.assign(date=str(last), preclose=11., close=11.)
+    out = bars.upsert(row.assign(adj=1.), next_row, calendar=[first,last])
+    assert list(out.date) == [str(first),str(last)]
+    assert out.iloc[0].adj == 1 and pd.isna(out.iloc[1].adj)
+
+
 def test_partial_calendar_at_new_year(env,monkeypatch):
     day = date(2027,1,5); latest = day - timedelta(days=1)
     daily._write_text('{"day":"2027-01-04"}',paths.day_dir(latest)/'summary.json')

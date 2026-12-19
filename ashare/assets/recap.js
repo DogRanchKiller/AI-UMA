@@ -43,6 +43,7 @@ const num = s => (s === '' || s == null) ? NaN : Number(s);
 
 function hit(tr) {
   const d = tr.dataset;
+  if (F.picked && !PICKED.has(d.code)) return false;
   if (F.ind && d.ind !== F.ind) return false;
   if (F.q) {
     const q = F.q.trim().toLowerCase(), name = (tr.querySelector('td.name') || tr).textContent.toLowerCase();
@@ -52,6 +53,8 @@ function hit(tr) {
   switch (F.flow) {
     case 'in': return net > 0;
     case 'out': return net < 0;
+    case 'riseOut': return num(d.change) > 0 && net < 0;
+    case 'fallIn': return num(d.change) < 0 && net > 0;
     case 'in-out': return am > 0 && pm < 0;
     case 'out-in': return am < 0 && pm > 0;
   }
@@ -60,7 +63,7 @@ function hit(tr) {
 
 function applyLists() {
   if (!LT) return;
-  const on = !!(F.ind || F.flow || F.q.trim());
+  const filtered = !!(F.ind || F.flow || F.q.trim()), on = filtered || F.picked;
   let shown = 0, total = 0;
   document.getElementById('lt-copy').textContent = '';
   document.querySelectorAll('.list[data-list]').forEach(box => {
@@ -89,6 +92,12 @@ function applyLists() {
     t.tabIndex = active ? 0 : -1;
   });
   LT.querySelector('[data-f=reset]').hidden = !on;
+  const add = LT.querySelector('[data-f=pick-matches]');
+  add.hidden = !filtered || !shown || !!F.picked;
+  add.textContent = `勾选符合条件的 ${shown} 只`;
+  const only = LT.querySelector('[data-f=picked-only]');
+  only.setAttribute('aria-pressed',String(!!F.picked));
+  only.textContent = F.picked ? '显示全部' : '只看所选';
   const clear = LT.querySelector('.industry-clear');
   clear.hidden = !F.ind;
   clear.textContent = F.ind + ' ×';
@@ -113,8 +122,10 @@ async function copyCodes() {
 // —— 勾选：看完一只顺手勾上，跨名单同一只票一起勾，「复制所选」按勾的先后一次复制。
 // 草稿按复盘日存在这个浏览器里（localStorage），刷新不丢；「锁定今晚所选」下载一个文件，电脑下一次盘后收进本机，历史页对账 ——
 const UNI = JSON.parse((document.getElementById('universe') || {}).textContent || 'null');
-const PICKED = new Set(), IN_UNI = new Set(UNI ? Object.values(UNI.lists).flat() : []);
-const KEY = UNI ? 'ashare-picks:' + UNI.day : '';
+const PICK_DAY = UNI?.day || document.getElementById('card-review')?.dataset.day;
+const PICKED = new Set(), IN_UNI = new Set(UNI ? Object.values(UNI.lists).flat() :
+  [...document.querySelectorAll('#l-all tr[data-code]')].map(row=>row.dataset.code));
+const KEY = PICK_DAY ? pickList.key(PICK_DAY,!UNI) : '';
 const DRAFT = {locks: [], market: {}, note: '', plans: {}, suggested: {}, primary: 'mine', stored: true};
 const AUTO = JSON.parse(document.getElementById('plan-auto')?.textContent || 'null');
 const DUEL = JSON.parse(document.getElementById('duel-seal')?.textContent || 'null');
@@ -137,7 +148,7 @@ function planClean(p) {
 function saveDraft() {
   if (!KEY) return;
   try {
-    localStorage.setItem(KEY, JSON.stringify({id: UNI.id, picks: [...PICKED], locks: DRAFT.locks, market: DRAFT.market,
+    localStorage.setItem(KEY, JSON.stringify(!UNI ? {picks:[...PICKED]} : {id: UNI.id, picks: [...PICKED], locks: DRAFT.locks, market: DRAFT.market,
                                               plans: DRAFT.plans, suggested: DRAFT.suggested, note: DRAFT.note, primary: DRAFT.primary}));
     DRAFT.stored = true;
   } catch (err) { DRAFT.stored = false; }       // 隐私模式、禁了存储：照样能勾，只是刷新就没了
@@ -149,6 +160,7 @@ function loadDraft() {
   if (!d || typeof d !== 'object') return;
   // 名单重出过时，不在这版名单里的票不恢复
   (Array.isArray(d.picks) ? d.picks : []).forEach(c => { if (IN_UNI.has(c)) PICKED.add(c); });
+  if (!UNI) return;
   if (Array.isArray(d.locks)) DRAFT.locks = d.locks.filter(x => x && typeof x.at === 'string' && Array.isArray(x.codes));
   if (d.market && typeof d.market === 'object' && !Array.isArray(d.market)) DRAFT.market = d.market;
   if (d.primary === 'auto') DRAFT.primary = 'auto';
@@ -429,7 +441,12 @@ function syncPicked() {
   bar.hidden = !PICKED.size && !UNI;
   bar.classList.toggle('idle', !PICKED.size && !DRAFT.locks.length);
   document.getElementById('lt-picked-n').textContent = PICKED.size ? '已选 ' + PICKED.size + ' 只' : '还没勾';
-  bar.querySelectorAll('[data-f=copy-picked], [data-f=clear-picked]').forEach(b => { b.hidden = !PICKED.size; });
+  bar.querySelectorAll('[data-f=copy-picked], [data-f=clear-picked], [data-f=picked-only]').forEach(b => { b.hidden = !PICKED.size; });
+  for (const a of bar.querySelectorAll('a[data-f]')) {
+    a.hidden = !PICK_DAY || !PICKED.size;
+    if (!a.hidden) a.href = (a.dataset.f==='research'?'AI研究':'决策')+'.html'+pickList.hash(PICK_DAY,!UNI,!DRAFT.stored && PICKED);
+  }
+  if (F.picked) { F.picked = !!PICKED.size; applyLists(); }
   const st = document.getElementById('lt-picked-st'), go = bar.querySelector('[data-f=lock]');
   if (UNI) {
     const available = PICKED.size ? [...PICKED].some(c => AUTO.plans[c]) : Object.keys(AUTO.market).length > 0;
@@ -457,7 +474,8 @@ function syncPicked() {
       text = last.id === UNI.id && (!DUEL?.commit || last.commit === DUEL.commit)
         ? '已修改，待重新锁定' : '旧版锁定，请核对后重新锁定';
       cls = 'mid';
-    } else if (PICKED.size) text = DRAFT.stored ? '草稿，本浏览器已存，刷新不丢' : '这个浏览器存不了，刷新就没了';
+    } else if (PICKED.size) text = !KEY || !DRAFT.stored ? '仅本页临时勾选，刷新会丢失' : UNI ? '草稿，本浏览器已存，刷新不丢' : '事后清单已存本机，不计入锁定和成绩';
+    else if (!DRAFT.stored) text = '本机存储异常，刷新后请核对清单';
     st.textContent = text;
     st.className = 'picked-st ' + cls;
   }
@@ -569,6 +587,7 @@ function setFilter(k, v) {
 }
 
 function resetFilters() {
+  F.picked = false;
   for (const key of ['ind', 'flow', 'q']) LT.querySelector('[data-f=' + key + ']').value = F[key] = '';
   applyLists();
 }
@@ -586,6 +605,18 @@ if (LT) {
       LT.querySelector('[data-f=q]').focus();
     }
     if (e.target.closest('[data-f=copy]')) copyCodes();
+    if (e.target.closest('[data-f=pick-matches]')) {
+      for (const row of document.querySelectorAll(`#l-${F.tab} tbody tr[data-code]:not([hidden])`)) PICKED.add(row.dataset.code);
+      saveDraft();
+      syncPicked();
+    }
+    if (e.target.closest('[data-f=picked-only]')) {
+      const only = !F.picked;
+      F.tab = 'all';
+      resetFilters();
+      F.picked = only;
+      applyLists();
+    }
     if (e.target.closest('[data-f=copy-picked]')) copyText(Array.from(PICKED, c => c.slice(2)), document.getElementById('lt-copy'));
     if (e.target.closest('[data-f=clear-picked]')) {
       PICKED.clear();
@@ -675,14 +706,18 @@ document.addEventListener('click', e => {
   const DAY = 86400e3, now = new Date(Date.now() + 8 * 3600e3), today = now.toISOString().slice(0, 10);
   const late = now.getUTCHours() * 60 + now.getUTCMinutes() >= 990;
   const wk = d => d.slice(5) + ' 周' + '日一二三四五六'[new Date(d + 'T00:00:00Z').getUTCDay()];
-  let n = 0;
+  const holidays = /*休市安排*/{};
+  let n = 0, unknown = false;
   for (let t = Date.parse(el.dataset.day + 'T00:00:00Z') + DAY; ; t += DAY) {
     const d = new Date(t), iso = d.toISOString().slice(0, 10);
     if (iso > today || (iso === today && !late)) break;
-    if (![0, 6].includes(d.getUTCDay())) n += 1;
+    if ([0, 6].includes(d.getUTCDay())) continue;
+    const periods = holidays[d.getUTCFullYear()], md = (d.getUTCMonth()+1)*100+d.getUTCDate();
+    if (!periods) unknown = true;
+    if (!periods?.some(([start,end]) => start <= md && md <= end)) n += 1;
   }
   if (!n) return;
-  el.innerHTML = '这是 ' + wk(el.dataset.day) + ' 收盘的复盘，之后又过了 ' + n + ' 个工作日的收盘。不是放假的话，'
-    + '就是复盘没更新，去<a href="历史.html" data-v="历史">历史页</a>看运行状态。';
+  el.innerHTML = '这是 ' + wk(el.dataset.day) + ' 收盘的复盘。' + (unknown ? '后续交易日历待核。' : '之后已过 '+n+' 个交易日收盘。')
+    + '去<a href="历史.html" data-v="历史">历史页</a>看运行状态。';
   el.hidden = false;
 })();

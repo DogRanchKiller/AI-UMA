@@ -412,8 +412,7 @@ def main():
                   f"预案 {sum(bool(r['qty']) for r in plan['rows'])} 笔，已结算 {sim['sessions']} 日")
         daily._write_text(web_decision.page(study), paths.REPORTS / '决策.html')
         daily._write_text(web_decision.markdown(study), paths.REPORTS / '决策.md')
-        if study['stocks']:
-            daily.write_stock_page(data, daily.log, study)
+        stock_ready = bool(study['stocks']) and daily.write_stock_page(data, daily.log, study)
         if sys.argv[1:] in ([], ['settle']):
             from . import strategy_review
             strategy_review.save(study)
@@ -446,14 +445,17 @@ def main():
             except Exception as exc:
                 daily.log(f'模型研究已生成，决策页未刷新：{type(exc).__name__} {str(exc)[:120]}')
 
-        # 白天补数后同步本机核对页。晚间补漏由日终巡检统一出报告。
-        if study['stocks'] and datetime.now(BJ).strftime('%H:%M') < '21:30':
-            from . import automation
-            try:
-                issues = automation._audit(study['day'], False)
-                daily.log(f"{study['day']} 补数后核对，待核 {len(issues)} 项")
-            except Exception as exc:
-                daily.log(f'补数后核对页未更新：{type(exc).__name__} {str(exc)[:120]}')
+    if stock_ready:
+        daily.refresh_local_pages(study['day'], daily.log)
+
+    # 白天补数后同步本机核对页。晚间补漏由日终巡检统一出报告。
+    if not sys.argv[1:] and study['stocks'] and datetime.now(BJ).strftime('%H:%M') < '21:30':
+        from . import automation
+        try:
+            issues = automation._audit(study['day'], False)
+            daily.log(f"{study['day']} 补数后核对，待核 {len(issues)} 项")
+        except Exception as exc:
+            daily.log(f'补数后核对页未更新：{type(exc).__name__} {str(exc)[:120]}')
 
 
 if __name__ == '__main__':

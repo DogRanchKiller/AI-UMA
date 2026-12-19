@@ -37,7 +37,8 @@ def due(now, guard=False):
         return jobs
     session = exchange_calendar.is_session(now.date())
     if session is None:
-        raise ValueError(exchange_calendar.coverage_warning(now.date()))
+        # is_session 已发出缺年度公告的警告。保留独立的周任务，暂停交易日任务。
+        return jobs
     return jobs + scheduled if session else jobs
 
 
@@ -69,6 +70,8 @@ def launch(job, now):
         try:
             fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
+            conflict = folder/f'{stem}.conflict-{now:%H%M%S%f}-{os.getpid()}.json'
+            conflict.write_text(json.dumps(dict(job=job,start=now.isoformat(),code=1,reason='lock_busy')),encoding='utf8')
             print(f'{job} 原任务仍在执行',file=sys.stderr)
             return 1
         if receipt.exists() and json.loads(receipt.read_bytes())['code'] == 0:
@@ -83,6 +86,7 @@ def launch(job, now):
             except subprocess.TimeoutExpired:
                 code = 124
         detail = dict(job=job,command=args,start=now.isoformat(),end=datetime.now().astimezone().isoformat(),code=code)
+        detail['reason'] = 'timeout' if code == 124 else 'failed' if code else 'ok'
         tmp = receipt.with_suffix('.tmp')
         tmp.write_text(json.dumps(detail,ensure_ascii=False),encoding='utf8')
         tmp.replace(receipt)

@@ -29,6 +29,7 @@ REPO = 'https://github.com/DogRanchKiller/ashare-live.git'   # 可用环境变�
 ITER = 600_000
 MIN_LEN = 8
 CHANNELS = ('复盘', '历史', '体检', '规则', '模拟', '因子', '发现', '个股分析')
+RESEARCH_CHANNELS = ('决策','AI研究','事后复盘')
 DETAIL_GROUPS = 32
 DETAIL_START = '<script type="application/json" id="detail-changes" data-split>'
 
@@ -264,7 +265,7 @@ def site_files(data: dict, pages: dict | None, key: bytes, salt: str, iterations
             tags[name] = part['tag']
 
         channels = dict(pages)
-        for name in CHANNELS:
+        for name in CHANNELS+RESEARCH_CHANNELS:
             if name not in channels:
                 continue
             content = channels[name]
@@ -305,10 +306,10 @@ def _inputs(data, pages):
                 live=_digest(json.dumps(live_data,ensure_ascii=False,sort_keys=True,separators=(',',':'))))
 
 
-def _verify_files(commit, hashes):
+def _verify_files(commit, hashes, *, repo=None):
     # 直接读取最终提交的原始字节；Windows 变基后工作树可能已转成 CRLF。
     objects = ''.join(f'{commit}:{name}\n' for name in hashes).encode('utf8')
-    raw = subprocess.run(['git','cat-file','--batch'],cwd=paths.SITE,input=objects,
+    raw = subprocess.run(['git','cat-file','--batch'],cwd=repo or paths.SITE,input=objects,
                          capture_output=True,timeout=60,check=True).stdout
     pos = 0
     for name, digest in hashes.items():
@@ -320,6 +321,12 @@ def _verify_files(commit, hashes):
         pos += 1
 
 
+def _retired(files):
+    managed = {f'page-{k}.json' for k in CHANNELS+RESEARCH_CHANNELS}
+    tracked = _git('ls-tree','-z','--name-only','HEAD',check=False).stdout.split('\0')
+    return [n for n in tracked if n not in files and (n in managed or re.fullmatch(r'page-detail-[0-9]+\.json',n))]
+
+
 def check_receipt(day, feed):
     from . import daily, decision_feed, web_stock
     if (paths.DATA/'online_repack.pending').exists():
@@ -327,7 +334,8 @@ def check_receipt(day, feed):
     try:
         proof = json.loads((paths.DATA/'online_receipt.json').read_bytes())
         data, pages = daily._live_payload()
-        if set(pages) != set(CHANNELS):
+        channels = CHANNELS + (RESEARCH_CHANNELS if data.get('recoveredDay') else ())
+        if set(pages) != set(channels):
             return False, '公开栏目不齐'
         current = _inputs(data,pages)
         stamp = decision_feed.batch_time(feed.get('updated'))
@@ -336,16 +344,18 @@ def check_receipt(day, feed):
             return False, '个股分析未包含当日最终补数'
         if any(proof.get(k) != current[k] for k in ('day','stock_day','updated','disclosure','live','history')):
             return False, '盘中数据、补数或历史内容已变化'
-        if any(proof['pages'].get(k) != current['pages'][k] for k in CHANNELS if k != '历史'):
+        if any(proof['pages'].get(k) != current['pages'][k] for k in channels if k != '历史'):
             return False, '共享栏目已变化，需重打包'
         if proof['pages'] == current['pages'] and proof['pages_v'] != data['pages_v']:
             return False, '栏目版本不符'
-        files = {'.nojekyll','index.html','data.json','pages.json','pages-index.json',*(f'page-{k}.json' for k in CHANNELS)}
+        files = {'.nojekyll','index.html','data.json','pages.json','pages-index.json',*(f'page-{k}.json' for k in channels)}
         if DETAIL_START in pages['发现']:
             files.update(f'page-detail-{i}.json' for i in range(DETAIL_GROUPS))
-        if set(proof['files']) != files or not proof['pages_v'] or set(proof['pages']) != set(CHANNELS):
+        if set(proof['files']) != files or not proof['pages_v'] or set(proof['pages']) != set(channels):
             return False, '回执不完整'
         _check_remote(_git,_remote())
+        if _retired(files):
+            return False, '站点存在已退出的栏目或分片'
         commit = proof['commit']
         local, tracked = _git('rev-parse','refs/heads/main','refs/remotes/origin/main').stdout.splitlines()
         if local != tracked or not re.fullmatch('[0-9a-f]{40}',commit):
@@ -386,9 +396,12 @@ def publish(data: dict, log, pages: dict | None = None) -> bool:
         _check_remote(_git, _remote())
         for name, body in files.items():
             (paths.SITE / name).write_text(body, encoding='utf-8', newline='\n')
-        _check_index(_git, files)
+        retired = _retired(files)
+        _check_index(_git, set(files).union(retired))
+        if retired:
+            _git('rm','--ignore-unmatch','--',*retired)
         _git('add', '--', *files)
-        _check_index(_git, files)
+        _check_index(_git, set(files).union(retired))
         if _git('diff', '--cached', '--quiet', check=False).returncode:
             _git('commit', '-q', '-m', f'更新 {datetime.now():%m-%d %H:%M}')
         from .daily import _write_text

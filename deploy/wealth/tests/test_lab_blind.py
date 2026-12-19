@@ -125,6 +125,8 @@ def test_independent_relay_submission_captures_matching_proof(batch,monkeypatch,
     monkeypatch.setattr(paths,'HOME',tmp_path)
     (tmp_path/'private_jobs_enabled').touch()
     monkeypatch.setattr(paths,'PUSH_ENABLED',True)
+    (tmp_path/'blind_enabled').touch()
+    (tmp_path/'relay_enabled').touch()
     target = root/'answers/Maple.json'
     rows = paper._read(target)
     target.unlink()

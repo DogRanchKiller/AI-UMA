@@ -28,6 +28,7 @@ RULES = paths.DATA / rules.RULES_CSV
 CHECKUP_TOTAL = paths.DATA / 'checkup_total.csv'
 MIN_SNAPSHOT = 1000                 # 东财快照少于这么多只，当作没取全，改用腾讯
 pending_refresh = ContextVar('pending_refresh', default=None)  # CLI 完成本地工作并记状态后才打包
+reports_only = ContextVar('reports_only', default=False)
 
 
 class Skip(Exception):
@@ -37,6 +38,8 @@ class Skip(Exception):
 def log(msg: str) -> None:
     line = f'[{datetime.now():%m-%d %H:%M:%S}] {msg}'
     print(line, flush=True)
+    if reports_only.get():
+        return
     paths.LOG.parent.mkdir(parents=True, exist_ok=True)
     with open(paths.LOG, 'a', encoding='utf-8') as fh:
         fh.write(line + '\n')
@@ -50,6 +53,10 @@ def _write_csv(df: pd.DataFrame, path) -> None:
 
 
 def _write_text(text: str, path) -> None:
+    if reports_only.get() and not path.is_relative_to(paths.REPORTS):
+        if path.is_relative_to(paths.DATA/'dialogue'):
+            return
+        raise ValueError(f'本机重建禁止写入复盘目录外的文件：{path.name}')
     path.parent.mkdir(parents=True, exist_ok=True)
     # 不同命令收尾时都会刷新历史页，各用自己的临时文件。
     tmp = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False)
@@ -836,6 +843,8 @@ def write_discover_page(log) -> bool:
     try:
         from . import discover, web_discover
         data = discover.build(load_info())
+        if reports_only.get() and data['desk']['day'] != _live_batch()[0]:
+            raise Skip('有效行情与最新复盘日期不符')
         _write_text(web_discover.page(data), paths.REPORTS / '发现.html')
     except Exception as exc:
         log(f'主板发现页更新失败：{type(exc).__name__}: {exc}')
@@ -852,7 +861,35 @@ def write_discover_page(log) -> bool:
             log(f'发现页已更新，决策页更新失败：{type(exc).__name__}: {exc}')
             write_stock_page(data, log)
             return False
-    return write_stock_page(data, log, study)
+    ok = write_stock_page(data, log, study)
+    if not ok or study is None or not (paths.REPORTS/'最新.html').is_file():
+        return ok
+    return refresh_local_pages(study['day'],log,after_discover=True)
+
+
+def refresh_local_pages(day, log, *, after_discover=False):
+    if not paths.enabled('research_pages') or not paths.private_jobs():
+        return True
+    ok = True
+    try:
+        from . import web_research
+        web_research.write(studies=True, refresh_home=False)
+    except Exception as exc:
+        log(f'{day} 本机研究页更新失败：{type(exc).__name__}: {exc}')
+        ok = False
+    try:
+        marker = paths.day_dir(day)/'published.txt'
+        if (after_discover and not reports_only.get() and marker.is_file()
+                and marker.read_text('utf8')=='等盘中页'):
+            return ok
+        payload, _ = _live_payload()
+        if payload['day'] != day or not payload['brief']['cover']['total']:
+            raise Skip('复盘与个股分析缺少同日有效数据，保留原简报')
+        write_local_live(payload,record=False)
+    except Exception as exc:
+        log(f'{day} 本机简报更新失败：{type(exc).__name__}: {exc}')
+        return False
+    return ok
 
 
 def write_history_page(packing=False, *, local_only=False) -> None:
@@ -867,6 +904,8 @@ def write_history_page(packing=False, *, local_only=False) -> None:
             rows[-1]['latest_day'] = None
     if packing and 'online' in state:
         state['online']['note'] = '截至打包前'
+    elif not packing and (paths.DATA/'online_repack.pending').exists():
+        state['online'] = dict(state.get('online',{}), result='pending', msg='本机内容已更新，手机仍待重新打包发布')
     themes_ok = themes.have(date.fromisoformat(rows[-1]['day'])) if rows else None
     now = datetime.now()
     extra = []
@@ -988,12 +1027,12 @@ def _live_batch():
     return directory.name, tuple((p, p.stat().st_mtime_ns) for p in files)
 
 
-def write_local_live(data: dict) -> None:
+def write_local_live(data: dict, *, record=True) -> None:
     """盘中才知道浏览器选了谁，本机页预带主板的昨低折算依据。"""
     base = {}
     if data['day']:
         market = sources.saved_table(paths.day_dir(data['day']) / 'market.csv', require_date=True)
-        if market is not None and {'preclose', 'close', 'volume'} <= set(market) and datetime.now().hour >= 15:
+        if record and market is not None and {'preclose', 'close', 'volume'} <= set(market) and datetime.now().hour >= 15:
             try:
                 brief.record(data.get('brief'), market, _write_text, date.today())
             except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -1004,14 +1043,32 @@ def write_local_live(data: dict) -> None:
             base = {r.code: [r.low, r.close, r.name] for r in market.itertuples()
                     if 0 < r.low <= r.close < math.inf and r.volume > 0
                     and isinstance(r.name, str) and board.tradable_name(r.name)}
-    _write_text(live.page({**data, 'watchBase': base}), paths.REPORTS / '盘中.html')
+    research = paths.enabled('research_pages') and (paths.REPORTS/'AI研究.html').is_file()
+    _write_text(live.page({**data, 'watchBase': base},research=research), paths.REPORTS / '盘中.html')
 
 
-def _live_payload():
+class MissingResearch(Skip):
+    """手机扩展栏目尚不完整。"""
+
+
+def _live_payload(*, core_only=False):
     """离线迁移和线上发布使用同一套批次核对。"""
     batch = _live_batch()
     pages = _pages()
+    recovered = sorted(paths.REPORTS.glob('????-??-??-事后复盘.html'))
+    if not core_only and paths.enabled('research_pages') and batch[0] and (recovered or paths.HOME != paths.ROOT):
+        if not recovered:
+            raise MissingResearch('缺少手机研究栏目：事后复盘')
+        for key,file in zip(online.RESEARCH_CHANNELS,('决策.html','AI研究.html',recovered[-1].name)):
+            try:
+                pages[key] = (paths.REPORTS/file).read_text('utf8')
+            except (OSError,UnicodeError) as exc:
+                raise MissingResearch(f'缺少手机研究栏目：{key}') from exc
+            if not pages[key].strip():
+                raise MissingResearch(f'手机研究栏目为空：{key}')
     data = live_data(pages)
+    if '事后复盘' in pages:
+        data['recoveredDay'] = date.fromisoformat(recovered[-1].name[:10]).isoformat()
     if batch[0]:
         plain = (paths.REPORTS/f'{batch[0]}.html').read_text(encoding='utf-8')
         latest = pages.get('复盘', '')
@@ -1045,8 +1102,13 @@ def refresh_live() -> bool:
         log(f'刷新历史页失败：{exc}')
     if paths.PUSH_ENABLED and paths.SITE_KEY.is_file():
         (paths.DATA/'online_repack.pending').touch()
+    research_error = ''
     try:
-        data, pages = _live_payload()
+        try:
+            data, pages = _live_payload()
+        except MissingResearch as exc:
+            research_error = str(exc)
+            data, pages = _live_payload(core_only=True)
     except (Skip, ValueError, KeyError) as exc:
         log(str(exc))
         return False
@@ -1057,6 +1119,8 @@ def refresh_live() -> bool:
     marker = paths.DAILY/data['day']/'published.txt'
     if data['day'] and marker.is_file() and marker.read_text(encoding='utf-8') == '等盘中页':
         _write_text('已发布',marker)
+    if research_error:
+        return online._finished(log,'error',research_error+'，本机已刷新，手机待更新')
     return online.publish(data, log, pages=pages)
 
 

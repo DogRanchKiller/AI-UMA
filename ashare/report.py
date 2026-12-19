@@ -32,6 +32,8 @@ def _yi(v):
 
 
 def _amt(v):
+    if pd.notna(v) and 0 < v < 5e6:
+        return f'{v / 1e4:.2f}万' if v >= 1e4 else f'{v:g}元'
     return '—' if v is None or pd.isna(v) else f'{v / 1e8:.1f}亿'
 
 
@@ -288,7 +290,7 @@ BREAKOUT_COLS = [('名称', 'name', _s('name')), ('代码', 'code', lambda r: r[
 PULLBACK_COLS.append(TRIGGER_COL)
 BREAKOUT_COLS.append(TRIGGER_COL)
 LISTS = (('first', FIRST_COLS, '首板', '按行业涨停家数、首次封板早晚排序'),
-         ('pullback', PULLBACK_COLS, '涨停后回调', '5 天内涨停过，缩量回落，还在 10 日线上'),
+         ('pullback', PULLBACK_COLS, '涨停后回调', '近 5 个交易日内收盘涨停过，今日成交量低于前 5 日最大量的六成，回落后仍在 10 日线上'),
          ('breakout', BREAKOUT_COLS, '放量突破', '创 20 日新高，量翻倍，没有长上影'))
 TRACK_NOTE = ('记账固定用一种做法，为了前后可比一直不变（不同做法的历史检验见规则页）：'
               '名单出来后的下一个交易日开盘买入；第 2 天起盘中跌到 -7% 止损，收盘涨停就继续拿，'

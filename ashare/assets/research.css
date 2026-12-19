@@ -1,0 +1,83 @@
+.research{max-width:1080px;line-height:1.6;overflow-wrap:anywhere}
+.research a,.research summary,.research button{color:var(--accent);cursor:pointer}
+.research a{display:inline-flex;align-items:center;min-height:40px;text-decoration:none}
+.research #dates{display:flex;gap:4px;overflow:auto;border-radius:15px;background:var(--panel3);padding:4px;margin:10px 0 18px}
+.research button{font:inherit;border:0;background:transparent;border-radius:12px;min-height:44px}
+.research #jump-plan{margin-left:auto;font-size:14px;padding:0 3px}
+.research .personal{scroll-margin-top:64px}
+#selected-study{grid-column:1/-1}
+#selected-study article{padding:12px 0;border-top:1px solid var(--line)}
+#selected-study .list-actions{display:flex;flex-wrap:wrap;gap:2px 12px;align-items:center;margin:4px 0}
+#selected-study button{font-size:14px;padding:4px 6px}
+#selected-study [data-scope-list][aria-pressed=true]{background:var(--panel3);font-weight:600}
+#selected-study .byline b{color:var(--text);font-size:16px}
+.research #availability .pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(132px,100%),1fr));gap:10px}
+.research #availability :is(input:not([type=checkbox]),select){display:block;width:100%;font:inherit;font-size:16px;min-height:44px;padding:6px 8px;background:var(--panel3);border:1px solid var(--line);color:var(--text);border-radius:10px}
+.research #availability label{font-size:14px;margin:6px 0}
+.research #availability .checked{display:flex;align-items:center;gap:8px}
+.research #availability .checked input{flex:0 0 24px;width:24px;margin:0;accent-color:var(--accent)}
+.research #availability button{padding:6px 10px;margin:4px 0 10px;background:var(--panel3);font-weight:600}
+.research #availability fieldset{min-width:0;margin:8px 0;padding:8px;border:1px solid var(--line);border-radius:12px}
+.research #allocation,.research #allocation-result{font-variant-numeric:tabular-nums}
+.research #study-link{grid-column:1/-1;min-height:44px;margin:-10px 0 10px;font-weight:600;font-size:15px}
+.research #dates button{flex:1 0 52px;padding:5px 1px;font-weight:600;color:var(--text2);font-variant-numeric:tabular-nums}
+.research #dates button[aria-pressed=true]{background:var(--panel);color:var(--accent)}
+.research small{font-size:13px;font-weight:400;color:var(--text2)}
+.research #dates small,.research li small{display:block;font-size:12px}
+.research .panel{padding:16px 22px;margin:0 0 15px;font-size:15px}
+.research .byline,.research li{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.research .byline,.research .sub{font-size:13px;color:var(--text2)}
+.research .byline b{color:var(--accent);font-size:15px}
+.research h2{margin:0;font-size:18px}
+.research p{margin:8px 0 12px}
+.research .conclusion{font-weight:600;font-size:20px;line-height:1.55}
+.research details{border-top:1px solid var(--line)}
+.research summary{padding:11px 0;min-height:44px;font-weight:600}
+.research summary span{float:right;font-size:14px;color:var(--text2);font-weight:400}
+.research details p,.research blockquote{margin:0 0 12px;color:var(--text2)}
+.research details b{color:var(--text)}
+.research ul{list-style:none;padding:0;margin:0;max-height:54vh;overflow-y:auto}
+.research li{border-top:1px solid var(--line);padding:9px 0;font-size:14px;font-variant-numeric:tabular-nums}
+.research input{display:block;max-width:100%;padding:10px 0;min-height:44px}
+.research label{display:block}
+.research .discovery .byline{margin-bottom:6px}
+.research .discovery details details{margin-left:10px}
+.research .discovery button{font-size:14px;padding:6px 10px;background:var(--panel3);margin:0 6px 8px 0}
+.research .discovery select,.research .discovery input[type=search]{font:inherit;max-width:100%;min-height:44px;padding:4px 10px;background:var(--panel3);border:1px solid var(--line);color:var(--text);border-radius:10px}
+.research .discovery input[type=search]{width:100%;margin-top:5px;font-size:16px}
+.research .discovery label{margin-bottom:8px}
+.research .discovery summary{scroll-margin:70px 0}
+.research #retrospective{scroll-margin-top:64px}
+#rank-list{margin:16px 0;font-variant-numeric:tabular-nums}
+#rank-list h3,.research #leaders h3{font-size:17px;margin:0}
+#rank-list .rank-stock>summary{display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:6px;align-items:baseline}
+#rank-list .rank-stock>summary::-webkit-details-marker{display:none}
+#rank-list .rank-stock>summary strong{font-size:18px;text-align:center;color:var(--accent)}
+#rank-list .rank-stock>summary>small::after{content:' ›';color:var(--accent);font-size:17px}
+#rank-list .rank-stock[open]>summary>small::after{content:' ⌄'}
+#rank-list .rank-reason{color:var(--text2);font-size:14px;font-weight:400;line-height:1.5;margin-top:3px}
+#rank-list .rank-body{padding:0 0 8px 4px}
+#rank-list .rank-check{display:flex;justify-content:space-between;gap:8px;padding:6px 0;border-top:1px solid var(--line)}
+#rank-list .rank-check small{flex:none}
+#rank-list h4{margin:12px 0 4px}
+#rank-list>.sub{margin-bottom:10px}
+.research #review-status:not(:empty){margin:8px 0;font-variant-numeric:tabular-nums}
+.research .returns{width:100%;border-collapse:collapse;table-layout:fixed;margin-bottom:12px;font-size:14px;font-variant-numeric:tabular-nums}
+.research .returns :is(th,td){color:var(--text);text-align:right;padding:5px 0;background:transparent;white-space:normal;border-bottom:1px solid var(--line)}
+.research .returns th:first-child{text-align:left;width:27%}
+.research #delay-coverage th:first-child{width:21%}
+.research #delay-coverage th:last-child{width:42%}
+.research .returns small{display:block;font-size:12px}
+.research .returns caption{text-align:left;font-weight:600;padding-top:6px}
+@media(max-width:390px){.research .returns{font-size:13px}.research .returns small{font-size:11px}.research #dates button{font-size:14px;flex-basis:50px}}
+@media(min-width:1150px){
+ .research #jump-plan{display:none}
+ .research{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);column-gap:16px;align-items:start}
+ .research .top,.research #dates{grid-column:1/-1}
+}
+@media(max-width:640px){
+ .research .panel{padding:13px 15px}
+ .research .conclusion{font-size:18px}
+ .research .byline{font-size:12px;gap:3px}
+ .research .top a{font-size:14px}
+}

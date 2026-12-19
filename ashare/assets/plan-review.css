@@ -6,3 +6,6 @@
 .plan-review details[open]{padding-bottom:6px}
 .plan-review a{display:inline-block;padding:4px 0}
 @media(max-width:640px){.plan-review summary{min-height:44px}.plan-review details details{margin-left:6px}}
+.research-link{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;min-height:46px;margin:14px 0;padding:10px 15px;border:1px solid var(--line);border-radius:14px;background:var(--panel);color:var(--text);text-decoration:none}
+.research-link span{font-size:13px;color:var(--accent)}
+.research-link:hover{background:var(--panel2)}

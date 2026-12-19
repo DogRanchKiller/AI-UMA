@@ -62,7 +62,9 @@
     skip.className = 'skip-content';
     skip.textContent = '跳到正文';
     skip.onclick = () => {
-      const content = main.hidden ? document.getElementById('view') : main;
+      const content = [main, document.getElementById('twilight'), document.getElementById('view')]
+        .find(el => el && !el.hidden && el.getClientRects().length);
+      if (!content) return;
       content.tabIndex = -1;
       content.focus();
     };

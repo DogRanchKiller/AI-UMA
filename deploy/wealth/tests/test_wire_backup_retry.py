@@ -6,6 +6,26 @@ from ashare import backup, online, paths, run_status
 from test_online import PW, _ask, _git_at, site, remotes
 
 
+def test_newer_backup_must_retain_daily_brief(site, remotes):
+    day = '2026-12-04'
+    (site/'backup_enabled').touch()
+    root = paths.day_dir(day)
+    root.mkdir(parents=True, exist_ok=True)
+    for name in ('market.csv','summary.json','picks.csv'):
+        (root/name).write_bytes(b'original\r\n')
+    (site/'brief').mkdir()
+    (site/'brief'/f'{day}.json').write_bytes(b'{"day":"2026-12-04","groups":{"short":[],"pull":[],"trend":[],"value":[]},"ratios":{"sh600001":1},"moves":{}}')
+    backup.sync(print,day)
+    assert backup.check_receipt(day)[0]
+    repo = site/'backup'
+    _git_at(repo,'rm','-q',f'brief/{day}.json')
+    _git_at(repo,'commit','-qm','missing brief in newer backup')
+    _git_at(repo,'push','-q','origin','main')
+    assert not backup.check_receipt(day)[0]
+    backup.sync(print,day)
+    assert backup.check_receipt(day)[0]
+
+
 def test_skipped_close_retries_failed_precommit_backup(site, remotes, monkeypatch):
     monkeypatch.setenv('GIT_ALLOW_PROTOCOL', 'file')
     day = '2026-12-04'

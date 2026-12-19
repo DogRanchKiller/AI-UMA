@@ -37,8 +37,8 @@ def schedule(now, formal=False):
     return plan
 
 
-def probe(ssh, plan):
-    command = ('cd ~/ashare-accept-1215/full-1218 && ../venv/bin/python -B - '
+def probe(ssh, plan, instance='ashare-accept-1215/full-1218'):
+    command = ('cd -- '+shlex.quote(instance)+' && ../venv/bin/python -B - '
                + shlex.quote(json.dumps(plan)))
     result = subprocess.run([*ssh, command], input=Path(__file__).with_name('hk_probe.py').read_bytes(),
                             capture_output=True, timeout=100, check=True)
@@ -109,10 +109,10 @@ $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell
                    creationflags=subprocess.CREATE_NO_WINDOW)
 
 
-def run(ssh, path, formal=False):
+def run(ssh, path, formal=False, instance='ashare-accept-1215/full-1218'):
     plan = schedule(datetime.now(BJ), formal)
     try:
-        records = probe(ssh, plan)
+        records = probe(ssh, plan, instance)
     except (OSError, subprocess.SubprocessError, TypeError, ValueError, KeyError, IndexError):
         records = None
     now = datetime.now(BJ)
@@ -129,11 +129,12 @@ if __name__ == '__main__':
     parser.add_argument('--toast', action='store_true', help='弹出 Windows 通知')
     parser.add_argument('--state', type=Path, default=Path('data/hk-observer.json'))
     parser.add_argument('--formal', action='store_true', help='正式接管后检查 Git 发布回执')
+    parser.add_argument('--instance', default='ashare-accept-1215/full-1218', help='香港实例绝对路径或相对用户主目录的路径')
     args = parser.parse_args()
     if args.host:
         ssh = ['ssh', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '--', args.host]
     else:
         from data.cloud.accept.hk import ssh
-    events = run(ssh, args.state, args.formal)
+    events = run(ssh, args.state, args.formal, args.instance)
     if args.toast:
         notify(events)

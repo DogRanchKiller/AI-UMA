@@ -228,7 +228,7 @@ const twilight = (() => {
   }
   function other() {
     const note = source.notes;
-    const report = note?.day === source.day ? note.items : [];
+    const report = Array.isArray(note?.items) ? note.items : [];
     if (section === '资产') {
       const holdings = read(ADV_KEY);
       const codes = Object.keys(holdings).filter(c => followCode(c) && holdings[c] && typeof holdings[c] === 'object');
@@ -240,7 +240,8 @@ const twilight = (() => {
       return group('持仓',codes)+group('自选',watch)+link('完整复盘','打开完整复盘，管理持仓 →');
     }
     if (section === '消息' || section === 'AI助手') return `<section class="tw-card"><h2>盘面点评</h2>`+
-      (report.length ? report.map(n=>`<article><b>${esc(n.slot)} · ${esc(n.at)}</b><p>${esc(n.text)}</p></article>`).join('') : '<p>该交易日暂无点评。</p>')+
+      (report.length ? `<p>点评日期 ${esc(note.day)} · 名单日期 ${esc(source.day)}</p>` +
+        report.map(n=>`<article><b>${esc(n.slot)} · ${esc(n.at)}</b><p>${esc(n.text)}</p></article>`).join('') : '<p>暂无点评。</p>')+
       '<button data-action="tomorrow">明早核对什么？ →</button></section>';
     return `<section class="tw-card"><div class="tw-line"><h2>主板行情</h2>${link('完整'+section,section==='发现'?'完整筛选与历史 →':'完整个股分析 →')}</div>
       <input type="search" id="tw-search" placeholder="名称、代码或行业" aria-label="搜索主板行情"><div id="tw-directory" role="status"></div><div id="tw-results"></div></section>`;
@@ -286,7 +287,10 @@ const twilight = (() => {
     const d = btn.dataset;
     if (d.period) { period=+d.period; trend(); }
     if (d.shelf) { shelf=d.shelf; portfolio(); root.querySelector(`[data-shelf="${shelf}"]`).focus({preventScroll:true}); }
-    if (d.action === 'tools') dialog('更多栏目',`<div class="tw-menu">${['盘中','发现','个股分析','完整复盘','历史','模拟','体检','规则','因子'].map(k=>link(k)).join('')}</div>`);
+    if (d.action === 'tools') {
+      const research = S.data.recoveredDay ? link('决策','投资决策')+link('AI研究','逐股研究')+link('事后复盘') : '';
+      dialog('更多栏目',`<div class="tw-menu">${research}${['盘中','发现','个股分析','完整复盘','历史','模拟','体检','规则','因子'].map(k=>link(k)).join('')}</div>`);
+    }
     if (d.filter || d.step) {
       if (d.filter) { filter=d.filter; offset=0; } else offset+=Number(d.step);
       review();

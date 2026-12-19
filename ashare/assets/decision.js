@@ -95,8 +95,9 @@
       const picked = Array.isArray(draft?.picks) && draft.picks.includes(code);
       const a = auction[code], sample = samples[code];
       const price = a === undefined ? '竞价缺档或无效' : a === null ? '竞价与日线待核' : `竞价 ${num(a)} 元`;
+      const label = sample && `${sample[2]?'轮巡':'固定'} ${sample[0]}/${sample[1]} 档 · 截至 ${esc(through)}`;
       const coverage = !through ? '无跟踪档' : !sample ? '未采样' :
-        `<a href="盘中跟踪.html#${date}/${code}">${sample[2]?'轮巡':'固定'} ${sample[0]}/${sample[1]} 档 · 截至 ${esc(through)}</a>` +
+        (window.top === window ? `<a href="盘中跟踪.html#${date}/${code}">${label}</a>` : label) +
         (uncovered ? `，其后 ${uncovered} 档未覆盖` : '');
       return `<p><b>${date.slice(5)}</b>　${price} · ${coverage}${picked ? ' · 复盘已勾选（草稿）' : ''}</p>`;
     });
@@ -107,7 +108,8 @@
       trades.slice(-3).reverse().map(t=>`<p>${esc(t)}</p>`).join('') +
       `<div class="actions"><a class="more" href="#plans/${code}">研究记录</a><a class="more" href="#journal/${code}">成交与持仓</a><a class="more" href="#risk/${code}">试算仓位</a></div>` +
       timeline.join('') + `<p>关注、勾选和持仓标记只读当前浏览器。持股按个人流水重放，试算和 D1 模拟另算。</p>` +
-      `<p>后台按首采文件和行情档回看。关注变更需到<a href="盘中.html">盘中页交接代码</a>，固定名单不代表个人已交接。<a href="历史.html#mine/${code}">核对本股锁定文件与原预案</a></p>`;
+      (window.top === window ? `<p>后台按首采文件和行情档回看。关注变更需到<a href="盘中.html">盘中页交接代码</a>，固定名单不代表个人已交接。<a href="历史.html#mine/${code}">核对本股锁定文件与原预案</a></p>` :
+        '<p>请在本机盘中页交接关注代码，在本机历史页核对锁定文件与原预案。</p>');
   }
 
   function overview() {
@@ -144,7 +146,7 @@
       ${focus.length ? `<details><summary>当前浏览器的持仓、关注及当日候选</summary><div class="actions">${focus.map(c =>
         `<button class="more" data-stock="${c}">${esc(stocks[c].name)} · ${holdings[c] ? '手动标持仓' : watch.includes(c) ? '关注' : personal.includes(c) ? '账本持仓' : '候选'}</button>`).join('')}</div></details>` : ''}
       <details><summary>指标口径与数据覆盖</summary><p>收盘新高比较此前 60 天收盘；盘中前高比较此前 20 天最高价。两者均不含当天。相对涨跌用同期收益减对应组中位数。区间涨幅和均线位置是两件事。</p>
-      <p>走势卡的均线多头是 MA5 &gt; MA10 &gt; MA20；明日候选是收盘 &gt; MA5 &gt; MA10；因子研究还要求 MA10 &gt; MA20。历史版本和当前精度对照见<a href="明日.html">明日候选</a>。</p>
+      <p>走势卡的均线多头是 MA5 &gt; MA10 &gt; MA20；明日候选是收盘 &gt; MA5 &gt; MA10；因子研究还要求 MA10 &gt; MA20。<span class="local">历史版本和当前精度对照见<a href="明日.html">明日候选</a>。</span></p>
       ${data.errors.map(s => `<p class="note">${esc(s)}</p>`).join('')}</details>`;
   }
 
@@ -167,7 +169,7 @@
   }
 
   function update() {
-    const [view, target] = location.hash.substring(1).split('/');
+    const [view, target] = pickList.route() ? ['overview'] : location.hash.substring(1).split('/');
     const selected = views.find(a => a.dataset.view === view) || views[0];
     const prev = desk.code;
     if (target && valid(target)) desk.code = target;

@@ -84,5 +84,9 @@ def page(data):
       <p>四榜为首板、连板、回调与突破，跨榜按代码去重。缺名单或涨停池时不认定榜外。行业涨停数取存档池与有效成分交集，可能与按价格判断不同。行业强弱为行业涨幅中位数减同口径主板中位数，单位为百分点。</p>
       <p>后续表现与反向复盘使用起止日复权收盘价，未考虑成交限制和费用。缺数据不补零，未到期不计。反向复盘只描述事后现象，对照组按起点行业和涨跌方向匹配。保存的是本浏览器当时的条件与两组代码，历史筛选也可保存，不能视为事前验证。</p>
     </details></main><script type="application/json" id="discover-data">{payload}</script>{details}'''
-    script = '\n'.join(assets.text(name) for name in ('daily-change.js', 'discover-research.js', 'discover-chart.js', 'discover.js'))
+    desk = data.get('desk') or {}
+    script = ('window.desk={readOnlyJournal:true,read:(_, fallback)=>fallback,bookDates:'
+              + web._json(desk.get('bookDates', [])) + ',day:' + web._json(desk.get('day')) + '};\n'
+              + assets.text('journal.js') + '\n;\n')
+    script += '\n'.join(assets.text(name) for name in ('daily-change.js', 'discover-research.js', 'discover-chart.js', 'discover.js'))
     return web._doc('主板发现', web.nav('发现') + body, script, assets.text('discover.css'))

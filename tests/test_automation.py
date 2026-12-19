@@ -17,6 +17,73 @@ def local(tmp_path,monkeypatch):
     return tmp_path
 
 
+def test_missing_close_keeps_trial_and_unsettled_positions_separate(local):
+    day = '2026-12-18'
+    daily._write_text('{}', local/'supplement-close'/f'{day}.json')
+    daily._write_text('{}', local/'ai-trial'/day/'A1.json')
+    daily._write_text('{}', local/'decision/D1/plans'/f'{day}.json')
+    ledger = dict(last_settled='2026-12-17', agent=dict(positions=[{},{}]))
+    daily._write_text(json.dumps(ledger), local/'paper/ledger.json')
+    checks = auto.inspect_day(day)
+    assert not checks['收盘发布']['ok'] and '事后补取' in checks['收盘发布']['detail']
+    assert 'market.csv' in checks['收盘发布']['detail']
+    assert not checks['A1模拟单']['ok'] and '试跑草稿' in checks['A1模拟单']['detail']
+    assert '持仓 2 只' in checks['A1结算']['detail']
+    assert '已有预案，尚未结算' in checks['D1结算']['detail']
+
+
+def test_close_archive_checks_both_dated_pages(local):
+    day = '2026-12-17'
+    folder = paths.day_dir(day)
+    for name, text in [('summary.json', json.dumps({'day': day})), ('published.txt', '已发布'),
+                       ('source.txt', '腾讯行情'), ('picks.csv', 'list,code,name,close,boards\n'),
+                       ('market.csv', 'trade_date,code,name,pct,amount,close\n2026-12-17,sh600000,浦发银行,0,1000,10\n')]:
+        daily._write_text(text, folder/name)
+    html = '<script type="application/json" id="universe">' + json.dumps({'day': day, 'lists': {}}) + '</script>'
+    md = f'# {auto.report._day(day)} 主板复盘\n\n收盘记录'
+    for suffix, text in (('html', html), ('md', md)):
+        daily._write_text(text, paths.REPORTS/f'{day}.{suffix}')
+    assert auto.inspect_day(day)['收盘发布']['ok']
+    for suffix, text in (('html', html), ('md', md)):
+        page = paths.REPORTS/f'{day}.{suffix}'
+        daily._write_text(text.replace(day, '2026-12-16') if suffix == 'html' else '# 另一天\n旧版', page)
+        assert not auto.inspect_day(day)['收盘发布']['ok'], suffix
+        daily._write_text(text, page)
+
+
+def test_no_order_action_and_receipt_deadline(local):
+    day = '2026-12-16'
+    root = local/'paper'
+    order = dict(received_at=day+'T18:33:00+08:00', order=dict(action='none'))
+    daily._write_text(json.dumps(order), root/'orders'/f'{day}.json')
+    assert '主动无委托，交单回执缺失' in auto.sim_review.order_evidence(root,day)
+    for clock, expected in [('18:34','截止前有本地推送回执'),('19:00','回执时间待核')]:
+        proof = dict(pushed=True, commit='a'*40, local_time=f'{day}T{clock}:00+08:00')
+        daily._write_text(json.dumps(proof), root/'orders'/f'{day}.receipt.json')
+        assert expected in auto.sim_review.order_evidence(root,day)
+
+
+def test_report_does_not_fall_back_to_last_summary(local,monkeypatch):
+    daily._write_text('{}',paths.day_dir('2026-12-17')/'summary.json')
+    calls = []
+    def inspect(day,repair):
+        calls.append((day,repair))
+        return ['收盘发布'] if len(calls)==1 else []
+    monkeypatch.setattr(auto,'_audit',inspect)
+    with pytest.raises(ValueError,match='2026-12-18.*收盘发布'):
+        auto.run('report',datetime(2026,12,18,22,15))
+    auto.run('report',datetime(2026,12,19,11,15))
+    assert calls == [('2026-12-18',False)]*2
+
+
+def test_empty_session_and_targeted_close_failure(local):
+    daily._write_text('code',paths.day_dir('2026-12-16')/'auction.csv')
+    auto.run_status.append_run('close','error','另一天',datetime(2026,12,18,17))
+    auto.run_status.append_run('close','error','补跑失败',datetime(2026,12,19,10),'2026-12-17')
+    rows = auto.run_status.day_slots(datetime(2026,12,19,11))['rows']
+    assert [(r['day'],r['close']['note']) for r in rows[:2]] == [('2026-12-18','另一天'),('2026-12-17','补跑失败')]
+
+
 def test_decision_page_checks_feed_and_minute_values_not_only_date_and_version(local):
     day, code, version = '2026-12-16', 'sh600000', 'abcdef123456'
     feed = dict(updated=day+'T16:35')

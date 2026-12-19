@@ -1,0 +1,290 @@
+import json
+from datetime import date, datetime, timedelta
+
+import pandas as pd
+import pytest
+
+from ashare import exchange_calendar, paths, scout, scout_archive as store, sources
+
+
+DAY = '2026-12-17'
+LEADER = 'sh603626'
+PEER = 'sz000001'
+
+
+@pytest.fixture
+def archive(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, 'DATA', tmp_path)
+    monkeypatch.setattr(paths, 'DAILY', tmp_path/'daily')
+    folder = paths.day_dir(DAY)
+    folder.mkdir(parents=True)
+    (folder/'summary.json').write_text(json.dumps(dict(day=DAY, zt=1)), encoding='utf8')
+    (folder/'source.txt').write_text('东财', encoding='utf8')
+    (folder/'midday_source.txt').write_text('东财', encoding='utf8')
+    frame = pd.DataFrame([
+        [LEADER, '甲', 12, 2, 100, 10000, 500, '电子'],
+        [PEER, '乙', 10, -1, 100, 10000, 0, '电子'],
+        ['sz000002', '*ST丙', 20, 9, 100, 10000, 300, '电子'],
+        ['sh600000', '停牌', 8, 0, 0, 0, 0, '金融'],
+    ], columns=['code', 'name', 'close', 'pct', 'volume', 'amount', 'net_main', 'industry'])
+    frame['trade_date'] = DAY
+    frame.to_csv(folder/'market.csv', index=False)
+    frame.loc[:, 'amount'] = 6000
+    frame.loc[:, 'net_main'] = [700, 0, 300, 0]
+    frame.to_csv(folder/'midday.csv', index=False)
+    (folder/'picks.csv').write_text('code,list,close\nsz000001,first,10\nsz000001,first,10\n'
+                                    'sz000002,ladder,20\nsh600000,pullback,8\n', encoding='utf8')
+    (folder/'zt.csv').write_text('code\nsz000001\n', encoding='utf8')
+    return folder
+
+
+def _bars():
+    # 甲除权前的原始价比当前高，按复权价才是新高。下一交易日大跌不能影响判断。
+    end = date.fromisoformat(DAY)
+    sessions = [end - timedelta(days=i) for i in range(110) if exchange_calendar.is_session(end - timedelta(days=i))]
+    data = []
+    for i, d in enumerate(sessions[:61]):
+        price = 12 if not i else 11 if i < 20 else 20
+        data.extend([(str(d), LEADER, price, 100, 2 if i < 20 else 1), (str(d), PEER, 10, 100, 1)])
+    data.append(('2026-12-18', LEADER, 6, 100, 2))
+    return pd.DataFrame(data, columns=['date', 'code', 'close', 'volume', 'adj'])
+
+
+def test_groups_peers_and_split_with_date_cutoff(archive):
+    _bars().to_csv(paths.DATA/'bars.csv.gz', index=False)
+    (archive/'picks.csv').write_text('code,list,close\nsz000001,first,10\nsz000001,first,10\n', encoding='utf8')
+    report = scout.build(DAY)
+    json.dumps(report, allow_nan=False)
+    assert len(report['industries']) == 1
+    assert '上涨 1/2 家' in report['industries'][0]['detail']
+    assert '全天净流入 1/2 家' in report['industries'][0]['detail']
+    assert [(c['code'], c['group']) for c in report['candidates']] == [
+        (LEADER, '趋势波段'), (LEADER, '收盘新高'), (PEER, '首板')]
+    leader, high, peer = report['candidates']
+    assert leader['origin'] == high['origin'] == '四榜外'
+    assert '另 1 家同行中位数 +20.00 个百分点' in leader['reason']
+    assert '东财全天净流入 0.05 万元' in leader['reason']
+    assert '午后净流出 0.02 万元' in leader['risk']
+    assert '全天净额为零' in peer['reason']
+
+
+def test_unknown_history_and_ineligible_picks(archive):
+    report = scout.build(DAY)
+    assert [(c['code'], c['group']) for c in report['candidates']] == [(PEER, '首板')]
+    assert '日线缺档' in ''.join(report['gaps'])
+    assert '四榜与收盘行情' in ''.join(report['gaps'])
+    assert '同行对比不足' in report['candidates'][0]['risk']
+
+
+def test_missing_session_or_inconsistent_close_cannot_create_trend(archive):
+    bars = _bars()
+    bars.loc[bars.code.eq(PEER) & bars.date.eq(DAY), 'close'] = 11
+    bars[bars.date != '2026-12-16'].to_csv(paths.DATA/'bars.csv.gz', index=False)
+    report = scout.build(DAY)
+    assert [r['group'] for r in report['candidates']] == ['首板']
+    assert '收盘价不符' in ''.join(report['gaps'])
+    assert '60日连续对照 0 只' in report['coverage']
+
+
+@pytest.mark.parametrize('problem', ['异源', '无日期', '校验失败', '成交额倒退'])
+def test_no_invented_afternoon_flow(archive, problem):
+    noon = archive/'midday.csv'
+    frame = pd.read_csv(noon)
+    if problem == '异源':
+        (archive/'midday_source.txt').write_text(sources.SINA_SOURCE, encoding='utf8')
+    elif problem == '无日期':
+        frame.drop(columns='trade_date').to_csv(noon, index=False)
+    elif problem == '校验失败':
+        noon.with_suffix('.sha256').write_text('wrong', encoding='utf8')
+    else:
+        frame.loc[frame.code.eq(PEER), 'amount'] = 15000
+        frame.to_csv(noon, index=False)
+    report = scout.build(DAY)
+    row = report['candidates'][0]
+    assert '午后资金待核' in row['risk'] and '全天净额为零' in row['reason']
+    assert any('午后' in issue for issue in report['gaps'])
+
+
+def test_industry_and_brief_cannot_use_future_records(archive):
+    market = pd.read_csv(archive/'market.csv')
+    market.drop(columns='industry').to_csv(archive/'market.csv', index=False)
+    for day, label in [('2026-12-15', '旧行业'), ('2026-12-18', '未来行业')]:
+        folder = paths.day_dir(day)
+        folder.mkdir()
+        (folder/'summary.json').write_text(json.dumps(dict(day=day)), encoding='utf8')
+        market.assign(industry=label, trade_date=day).to_csv(folder/'market.csv', index=False)
+    brief = paths.DATA/'brief'
+    brief.mkdir()
+    groups = dict(short=[], pull=[], trend=[], value=[LEADER])
+    (brief/f'{DAY}.json').write_text(json.dumps(dict(day='2026-12-18', groups=groups)), encoding='utf8')
+    report = scout.build(DAY)
+    assert [g['name'] for g in report['industries']] == ['旧行业']
+    assert '2026-12-15' in ''.join(report['gaps'])
+    assert [r['group'] for r in report['candidates']] == ['首板']
+
+
+@pytest.mark.parametrize('problem', ['缺收盘档', '日期不符', '摘要不符', '部分行情'])
+def test_incomplete_day_never_rolls_back(archive, problem):
+    market = archive/'market.csv'
+    if problem == '缺收盘档':
+        market.rename(archive/'unused.csv')
+    elif problem == '日期不符':
+        pd.read_csv(market).assign(trade_date='2026-12-16').to_csv(market, index=False)
+    else:
+        summary = dict(day=DAY, partial_snapshot=True) if problem == '部分行情' else dict(day='2026-12-16')
+        (archive/'summary.json').write_text(json.dumps(summary), encoding='utf8')
+    report = scout.build(DAY)
+    assert report['candidates'] == report['industries'] == []
+    assert '午间档' in ''.join(report['gaps'])
+    assert '未完成' in report['coverage']
+
+
+@pytest.fixture
+def sealed(archive, monkeypatch):
+    clock = [datetime.fromisoformat(DAY+'T20:30:00+08:00')]
+    monkeypatch.setattr(store, '_now', lambda: clock[0])
+    _bars().to_csv(paths.DATA/'bars.csv.gz', index=False)
+    (archive/'picks.csv').write_text('code,list,close\nsz000001,first,10\n', encoding='utf8')
+    plan = paths.DATA/'decision/D1/plans/2026-12-18.json'
+    plan.parent.mkdir(parents=True)
+    row = dict(code=LEADER, name='甲', close=1200, why=['利润增长'], against=['回款慢'], caution=[], missing=[],
+               held='不应送出', reason='不应送出')
+    plan.write_text(json.dumps(dict(day=DAY, target='2026-12-18', sealed=DAY+'T20:00:00+08:00', rows=[row])))
+    model = {'model': '甲模型'}
+    monkeypatch.setattr(store.ai_relay, 'settings', lambda: model)
+    answer = dict(finding='待观察', counter='回款慢', verify='核对现金流', quote='利润增长', verdict='继续研究')
+
+    def respond(instruction, payload):
+        assert '不应送出' not in json.dumps(payload, ensure_ascii=False)
+        assert '待观察' not in json.dumps(payload, ensure_ascii=False)
+        return {k: payload[k] for k in ('day', 'code', 'version')} | answer
+
+    monkeypatch.setattr(store.ai_relay, 'ask', respond)
+    return clock, model, answer, plan, store.freeze(DAY, 'seal')
+
+
+def test_retrospective_without_d1_uses_only_unchanged_replay(sealed):
+    from ashare import scout_review
+
+    clock, _, _, plan, _ = sealed
+    with pytest.raises(ValueError):
+        scout_review.packet(DAY, PEER)
+    clock[0] += timedelta(days=1)
+    version = store.freeze(DAY, 'replay')
+    data = scout_review.packet(DAY, PEER)
+    assert data['file'] == f'scout/{DAY}/{version}/scan.json'
+    assert data['name'] == '乙' and 'D1 未覆盖' in data['facts'][0]
+    assert '不应送出' not in str(data)
+    assert scout_review.packet(DAY, LEADER)['file'] == plan.name
+    plan.write_bytes(plan.read_bytes()+b' ')
+    with pytest.raises(ValueError):
+        scout_review.packet(DAY, PEER)
+
+
+def test_independent_checks_require_verified_bound_receipts(sealed):
+    clock, model, answer, plan, version = sealed
+
+    def read():
+        return store.results(store.load(DAY, version), clock[0].date())['states'][LEADER]
+
+    store.run(DAY, version, LEADER, 'study')
+    assert read()['studied'] and not read()['ready']
+    store.run(DAY, version, LEADER, 'review')
+    assert read()['reviewed'] and not read()['independent'] and not read()['ready']
+    model['model'] = '乙模型'
+    for key, wrong in [('quote', '无对应证据'), ('day', '2026-12-18'), ('counter', '')]:
+        original = answer.get(key)
+        answer[key] = wrong
+        store.run(DAY, version, LEADER, 'review')
+        assert not read()['ready']
+        if original is None:
+            del answer[key]
+        else:
+            answer[key] = original
+    store.run(DAY, version, LEADER, 'review')
+    assert read()['ready'] and len(read()['history']) == 6
+    answer['verdict'] = '存疑'
+    store.run(DAY, version, LEADER, 'review')
+    assert not read()['ready']
+    plan.write_text('{}')
+    assert '原件或回执待核' in read()['reasons']
+    assert read()['history'][0]['packet']['company']['why'] == ['利润增长']
+    with pytest.raises(ValueError, match='变动'):
+        store.run(DAY, version, LEADER, 'study')
+
+
+def test_versions_replay_missed_and_tampering(sealed):
+    clock, model, answer, plan, version = sealed
+    original = paths.DATA/'scout'/DAY/version
+    store.run(DAY, version, LEADER, 'study')
+    event, = original.glob('event-*.json')
+    event.write_bytes(event.read_bytes().replace(b'study', b'review'))
+    assert store.results(store.load(DAY, version), clock[0].date())['invalid'] == 1
+    clock[0] = clock[0].replace(hour=21, minute=38)
+    with pytest.raises(ValueError, match='21:38'):
+        store.freeze(DAY, 'seal')
+    clock[0] += timedelta(days=2)
+    with pytest.raises(ValueError, match='往日'):
+        store.run(DAY, version, LEADER, 'study')
+    with pytest.raises(ValueError, match='往日'):
+        store.freeze(DAY, 'seal')
+    other = store.freeze(DAY, 'replay')
+    assert other != version
+    store.run(DAY, other, LEADER, 'study')
+    model['model'] = '乙模型'
+    store.run(DAY, other, LEADER, 'review')
+    store.run(DAY, other, LEADER, 'missed')
+    archive = store.load(DAY, other)
+    checked = store.results(archive, clock[0].date())
+    assert checked['states'][LEADER]['independent'] and not checked['states'][LEADER]['ready']
+    assert LEADER in checked['missed'] and not store.results(archive, date.fromisoformat(DAY))['missed']
+    (original/'scan.json').write_bytes((original/'scan.json').read_bytes()+b' ')
+    with pytest.raises(ValueError, match='摘要'):
+        store.load(DAY, version)
+
+
+def test_source_conflict_and_late_model(sealed, monkeypatch):
+    clock, model, answer, plan, version = sealed
+    plan.write_bytes(plan.read_bytes().replace(b'1200', b'1201'))
+    current = store.freeze(DAY, 'seal')
+    data = store.load(DAY, current)
+    assert '冲突' in store.packet(data, LEADER)['gaps'][0]
+    respond = store.ai_relay.ask
+
+    def delay(*args):
+        clock[0] = clock[0].replace(hour=22)
+        return respond(*args)
+
+    monkeypatch.setattr(store.ai_relay, 'ask', delay)
+    assert store.run(DAY, current, LEADER, 'study') == '过时返回'
+    assert not store.results(data, clock[0].date())['states'][LEADER]['studied']
+
+
+def test_research_page_keeps_each_version_and_its_receipts(sealed, monkeypatch):
+    from ashare import web_research
+
+    clock, model, answer, plan, version = sealed
+    store.run(DAY, version, LEADER, 'study')
+    model['model'] = '乙模型'
+    store.run(DAY, version, LEADER, 'review')
+    clock[0] += timedelta(minutes=1)
+    second = store.freeze(DAY, 'seal')
+
+    def fail(*args):
+        raise ValueError('不展示运行环境中的错误详情')
+
+    monkeypatch.setattr(store.ai_relay, 'ask', fail)
+    store.run(DAY, second, LEADER, 'study')
+    days = web_research.build(clock[0].date())
+    item = days[DAY]
+    first, later = item['scout'], item['older'][0]
+    assert first['version'] == version and later['version'] == second
+    assert first['states'][LEADER]['ready'] and not later['states'][LEADER]['studied']
+    assert later['states'][LEADER]['history'][0]['status'] == '模型调用失败'
+    assert '不展示运行环境' not in web_research.page(days)
+    assert not item['runs'] and not item['reviews']
+    assert first['tracking']['stocks'][LEADER][0].endswith('未到期')
+    file = paths.DATA/'scout'/DAY/version/'scan.json'
+    file.write_bytes(file.read_bytes()+b' ')
+    item = web_research.build(clock[0].date())[DAY]
+    assert item['rejected'] == 1 and item['scout']['version'] == second and not item['older']

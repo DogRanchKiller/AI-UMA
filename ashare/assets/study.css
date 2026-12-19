@@ -1,0 +1,38 @@
+.research.study{display:block;max-width:1080px}
+.study [hidden]{display:none!important}
+.study #panes{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:12px}
+.study #panes button{font-size:15px;flex:1;color:var(--text2);padding:0 2px;border-radius:0}
+.study #panes [aria-pressed=true]{color:var(--accent);font-weight:600;border-bottom:2px solid currentColor}
+.study #dates{margin-bottom:4px}
+.study #dates button{flex-basis:48px}
+.study input,.study select,.study textarea{font:inherit;font-size:16px;min-height:44px;padding:7px 12px;color:var(--text);background:var(--panel3);border:1px solid var(--line);border-radius:12px;min-width:0;width:100%;max-width:100%}
+.study #tools{margin:0 0 12px;font-size:15px}
+.study #tools details[open]{padding-bottom:14px}
+.study #tools button{background:var(--panel3);padding:6px 14px;margin:8px 0}
+.study .fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:8px}
+.study .fields :is(input,select),.study textarea{margin-top:4px}
+.study #tools [role=status] p{color:var(--text);margin:8px 0}
+.study #tools .sub{color:var(--text2)}
+.study .pair-data{width:100%;table-layout:fixed;border-collapse:collapse;font-size:14px;font-variant-numeric:tabular-nums}
+.study .pair-data :is(th,td){padding:8px 2px;border-bottom:1px solid var(--line);text-align:right;white-space:normal;color:var(--text);background:transparent}
+.study .pair-data th:first-child{text-align:left;width:24%}
+.study #tools summary{font-weight:500}
+.study #stress{border-top:1px solid var(--line);padding-top:12px}
+.study #switch-result{font-variant-numeric:tabular-nums}
+.study #switch-form textarea{display:block;margin-bottom:6px}
+@media(max-width:420px){.study :is(#stress,#switch-form) .fields{grid-template-columns:1fr}.study #tools{font-size:14px}}
+.study #scope,.study #preference-state{color:var(--text2);font-size:14px}
+.study #studies{display:grid;gap:14px;align-items:start}
+.study .panel{min-width:0;margin:0}
+.study .panel h2{color:var(--text)}
+.study .panel button{font-size:14px;background:var(--panel3);padding:6px 12px;margin:4px 6px 4px 0}
+.study .result{border-top:1px solid var(--line);padding-top:10px}
+.study .result p{white-space:pre-line;font-variant-numeric:tabular-nums;color:var(--text)}
+.study .result a{min-height:44px}
+.study summary{scroll-margin-top:64px}
+.study #study-ask{display:flex;gap:8px;align-items:center;margin-bottom:8px}
+.study #study-ask button{flex:none;margin:0}
+.study #answer{margin:12px 0}
+.study #ask-panel{max-width:760px;margin-inline:auto}
+@media(min-width:1060px){.study #studies{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:360px){.study #panes button{font-size:14px}}

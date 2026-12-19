@@ -146,7 +146,7 @@ VIEW = """<div id="view" class="view" hidden><iframe id="view-f" title="栏目�
 """
 
 
-def page(data: dict | None = None, online: bool = False) -> str:
+def page(data: dict | None = None, online: bool = False, *, research=False) -> str:
     """data：名单、复盘摘要、点评（见 daily.live_data）。online：线上版，不带 data，打开后输密码解密 data.json；
     其余栏目点开时按加密索引取对应密文，同一把密钥解开后放进 iframe。"""
     notes = ''.join(f'<li>{escape(n)}</li>' for n in NOTES + (ONLINE_NOTES if online else []))
@@ -161,8 +161,13 @@ def page(data: dict | None = None, online: bool = False) -> str:
     toc = TOC if online else (TOC[0], ('watch', '盘中变化'), *TOC[1:])
     toc = (('brief', '行业观察'), *toc)
     body = BODY.replace('{links}', links)
+    if online:
+        body = ('<p id="research-links" hidden><a href="#v=决策">投资决策</a> · '
+                '<a href="#v=AI研究">AI 每日研究</a> · <a href="#v=事后复盘">事后复盘</a></p>' + body)
     if not online:
         body = body.replace('<section id="comments"', WATCH + '<section id="comments"')
+        if research:
+            body = body.replace('<section id="brief"', web.RESEARCH_LINK + '<section id="brief"')
     html = ('<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
             f'{web.VIEWPORT}\n'
             + ('<meta name="robots" content="noindex">\n' if online else '') +

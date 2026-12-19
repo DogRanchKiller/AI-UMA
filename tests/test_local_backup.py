@@ -78,6 +78,26 @@ def test_verify_detects_whole_unordered_pack_and_missing_files(archive, monkeypa
     assert failed.value.code == 1 and missing in capsys.readouterr().err
 
 
+def test_research_sources_restore_and_missing_evidence_blocks_replacement(archive):
+    source, target = archive
+    names = [f'scout/{DAY}/v1/scan.json', f'scout/{DAY}/v1/event-abc.json',
+             f'scout-reviews/{DAY}/sh600000-20261219-024819-643139.json',
+             f'scout-eligibility/plans/{DAY}/v1/a.json', 'scout-eligibility/strategies/sample/a.json',
+             f'supplement-close/{DAY}-sources/flow/raw/sina_1.json',
+             f'research-evidence/{DAY}/exchange/sz-margin.xlsx.meta', f'research-evidence/{DAY}/notice/raw/1.PDF']
+    for name in names:
+        path = source/name
+        path.parent.mkdir(parents=True,exist_ok=True)
+        path.write_bytes(name.encode())
+    local.save(DAY)
+    path.rename(path.with_suffix('.lost'))
+    with pytest.raises(ValueError,match='原档比上次少了'):
+        local.save(DAY)
+    local.restore(DAY,target)
+    for name in names:
+        assert (target/'data'/name).read_bytes() == name.encode()
+
+
 def test_income_restore_requires_both_summaries_and_preserves_previous_copy(archive):
     source, target = archive
     folder = source/'research'/'factor-study'/'income'

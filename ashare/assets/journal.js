@@ -215,6 +215,26 @@
       net, fees, dividends, tax, realized, worst: nav == null ? null : worst};
   }
 
+  D.markConflict = (book, quotes) => book.open.some(l=>!(l.mark>0) || l.mark!==cents(quotes[l.code]?.close));
+  function conflicts(book, quotes) {
+    const rows = [];
+    if (book.checks.some(c=>c.money || c.qty)) rows.push('对账有差异');
+    if (D.markConflict(book,quotes)) rows.push('持仓收盘缺失或与账本冲突');
+    return rows;
+  }
+  D.bookIssues = (book, quotes, first) => {
+    const rows = [];
+    if (!book?.account) return ['尚无可核入金记录'];
+    if (book.history.some(h=>h.drawdown!=null && h.drawdown<=-.07+1e-12)) rows.push('曾触及 7% 回撤暂停线，恢复须本人确认');
+    if (book.worst==null || book.history[0].date<first || !(book.last.equity>0)) rows.push('净值或历史回撤待核');
+    return rows.concat(conflicts(book,quotes));
+  };
+  // 研究页和个股页按所选日只读重放，不启动账本编辑器。
+  if (D.readOnlyJournal) {
+    D.reviewBook = (rows, end, dates, quotes) => replay(normalize(rows).filter(r => r.date <= end), end, dates, quotes);
+    return;
+  }
+
   const table = (titles, data) => `<div class="tbl"><table><thead><tr>${titles.map(h => `<th scope="col">${h}</th>`).join('')}</tr></thead>
     <tbody>${data.map(items => `<tr>${items.map(v => `<td>${v}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
   const metrics = pairs => `<div class="metrics">${pairs.map(([k, v]) => `<div><span>${k}</span><b>${v}</b></div>`).join('')}</div>`;
@@ -463,6 +483,9 @@
     book = calculate(rows);
   } catch (error) { loadError = error.message; rows = []; }
   D.ledgerError = !!loadError;
+  D.ledgerConflicts = () => book?.account ? conflicts(book,D.stocks) : [];
+  D.ledgerIssues = () => loadError ? ['账本无法核算'] : D.bookIssues(book,D.stocks,dated[0]);
+  D.trialBook = () => book;
   D.account = () => book?.account ? {...book.account, marks:{...book.account.marks}, pending:{...book.account.pending}, positions:book.account.positions.map(p => ({...p}))} : null;
   D.tradeHistory = code => book ? book.cycles.filter(c => c.code === code).flatMap(c => c.events.map(({i,after}) => {
     const r = rows[i];

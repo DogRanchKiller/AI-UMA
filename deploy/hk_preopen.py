@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 
@@ -50,17 +49,7 @@ def run_module(*args):
 
 
 def collect(job, today):
-    if today == date(2026,12,18):
-        # 当天已在运行的试跑负责采集，复用封存资料，避免重复请求。
-        if job != 'sync':
-            return
-        source = Path.home()/'ashare-accept-1215/ashare-20261216-224020-810423/state/data'
-        for name in ['daily','decision','themes']:
-            shutil.copytree(source/name, DATA/name, dirs_exist_ok=True)
-        for name in ['bars.csv.gz','picks.csv','track.csv','info.csv']:
-            shutil.copy2(source/name, DATA/name)
-        run_module('ashare.trend_research')
-    elif job == 'feed':
+    if job == 'feed':
         run_module('ashare.decision_feed')
     elif job in ('midday','close'):
         run_module('ashare',job)
@@ -107,6 +96,8 @@ PROMPT = '''为本人写中文盘前简报。只使用数据包的已封存公�
 
 
 def analyse(packet):
+    if not (STATE/'relay_enabled').is_file():
+        raise ValueError('盘前未启用外部模型')
     answer = ai_relay.ask(PROMPT, packet, timeout=210)
     choices = {s['code']:s for s in packet['candidates']}
     code = answer['code']
@@ -154,6 +145,8 @@ def recorded(receipt):
 
 
 def send(today, text, url, *, retry=False):
+    if not (STATE/'notify_enabled').is_file():
+        raise ValueError('盘前未启用通知')
     key = today.strftime('%Y%m%d')
     receipt = WX/f'analysis-{key}-preopen.json'
     if not retry and recorded(receipt):
@@ -190,7 +183,8 @@ def send(today, text, url, *, retry=False):
         raise RuntimeError('微信发送结果未知，待核对实收') from None
     code=reply.get('errcode')
     accepted=result.ok and type(code) is int and code==0 and bool(reply.get('msgid'))
-    record.update(status='accepted' if accepted else 'rejected' if code else 'unknown',
+    record.update(status='accepted' if accepted else 'rejected' if type(code) is int and code else 'unknown',
+                  has_msgid=bool(reply.get('msgid')),
                   http=result.status_code,errcode=code if type(code) is int else None,finish=now().isoformat())
     dump(receipt,record)
     print(record)
@@ -206,11 +200,13 @@ def main(job, deliver=None):
     if calendar.is_session(today) is not True:
         print('closed_or_unverified',today)
         return
-    if job in ('midday','close','feed','sync'):
+    if job in ('midday','close','feed'):
         return collect(job,today)
     if job not in ('preview','morning'):
         raise ValueError('job')
     if job=='morning':
+        if not (STATE/'notify_enabled').is_file():
+            raise ValueError('盘前未启用通知')
         receipt=WX/f'analysis-{today:%Y%m%d}-preopen.json'
         if recorded(receipt):
             return

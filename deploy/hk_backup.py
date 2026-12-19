@@ -10,7 +10,7 @@ import sys
 import tarfile
 import tempfile
 
-from hk_runtime import ROOT, ACTIVE, FORMAL, OLD, PRE, ready
+from hk_runtime import ROOT, ACTIVE, FORMAL, PRE, handover
 
 sys.path.insert(0,str(ROOT/'app'))
 from ashare import cloud, paths
@@ -30,13 +30,21 @@ def business():
     print(json.dumps(sorted(p.relative_to(paths.HOME).as_posix() for p in files)))
 
 
-def sources():
+def sources(work):
     # 各目录的账本核验要在独立进程内解析 ASHARE_HOME。
     homes = [FORMAL,PRE/'state']
-    if ready():
-        homes.append(ACTIVE)
-    elif OLD.is_dir():
+    OLD = None
+    if (ROOT/'handover.json').is_file():
+        OLD,last,_ = handover()
+        reference = work/'handover.reference.json'
+        reference.write_text(json.dumps(dict(source=str(OLD), last=str(last))),encoding='utf8')
+        yield reference,reference.name
         homes.append(OLD)
+    # 停用任务或切换正式目录后，接续期间的独立账本仍需保存。
+    if (ACTIVE/'data').is_dir():
+        homes.append(ACTIVE)
+    elif (ACTIVE/'prepared').exists():
+        raise ValueError('接续标记存在但缺少业务目录')
     for home in homes:
         names = json.loads(subprocess.check_output([sys.executable,'-B',__file__,'inventory'],
                           env=dict(os.environ,ASHARE_HOME=str(home)),timeout=300))
@@ -69,6 +77,7 @@ def sources():
     for pattern in ('hk_*.py','bin/git','reader/preopen.html','office/office.json','office/market.json',
                     'app/runtime-versions.txt','app/docs/完整项目部署.md','app/deploy/hk_probe.py',
                     'app/deploy/observer.py','app/deploy/recover_hk.py','app/deploy/test_observer.py',
+                    'app/deploy/hk_runtime.py','app/deploy/hk_backup.py','app/deploy/hk_preopen.py',
                     'app/deploy/install_hk.py','app/deploy/wealth/ashare/finance_db.py',
                     'state/data/wt/finance-1217/ashare/assets/wealth-push.webmanifest',
                     'state/data/wt/finance-1217/tests/wealth-push.test.cjs','state/data/review/p0-1217/pc-probe.json.gz',
@@ -96,7 +105,7 @@ def save():
         archive = Path(t)/target.name
         entries = {}
         with tarfile.open(archive,'x:gz',compresslevel=1) as tar:
-            for src,name in sources():
+            for src,name in sources(Path(t)):
                 if name in entries:
                     continue
                 if src.resolve()!=src or not src.is_file():

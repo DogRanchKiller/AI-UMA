@@ -55,6 +55,7 @@ def _state_files(personal):
     patterns = [*backup.FILES, *STATE, *(p for p in local_backup.PATTERNS if p.startswith(allowed))]
     if personal:
         patterns.extend(PERSONAL)
+        patterns.extend(local_backup.RESEARCH)
         # 因子页内嵌已揭晓的个人对账归因，默认包只带研究登记和非个人缓存。
         for name in ('分钟核对.md', '盘中变化.md', '因子研究.html'):
             yield from paths.REPORTS.glob(name)

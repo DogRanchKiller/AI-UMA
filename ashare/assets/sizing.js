@@ -134,6 +134,33 @@
     return [...map].map(([label, list]) => ({label, count:list.length, ...aggregate(list)}))
       .sort((a,b) => b.value - a.value);
   }
+  // 含费成本算盈亏，现价到退出价算风险。原仓浮盈不能抵掉新一笔的损失。
+  function ledgerBudget(b, acc, t, issues) {
+    const equity = Math.min(Math.round(acc.equity * 100), b.equity);
+    const ceiling = bp => equity > 0 ? Math.floor(equity * bp / 10000) : 0;
+    const reasons = [...issues];
+    if (!(equity > 0)) reasons.push('账本净资产待核');
+    if (!acc.peak || b.dd == null) reasons.push('缺峰值，回撤未核');
+    else if (Math.min(acc.equity / acc.peak, 1 - b.dd) <= .93 + 1e-12 || s.paused)
+      reasons.push('回撤暂停，恢复须本人确认');
+    let used = 0, single = 0;
+    for (const p of b.all) {
+      if (!p.qty && !p.pending) continue;
+      if (!p.plan || (p.qty && p.plan >= p.px)) {
+        reasons.push(`${name(p.code)}原仓风险距离待核`);
+        used = null;
+        if (p === b.focus) single = null;
+        continue;
+      }
+      const held = (p.px - p.plan) * p.qty + fee(p.plan * p.qty, true);
+      const pending = Math.max(0, p.reserve - p.plan * p.pending) + fee(p.plan * p.pending, true);
+      if (used != null) used += held + pending;
+      if (p === b.focus) single = held + pending;
+    }
+    return {reasons, used, single, trade:ceiling(50), stock:Math.min(ceiling(150), option(t.risk,'单股计划上限') ?? Infinity,
+      option(reference(b.focus.code)?.risk,'计划最大损失') ?? Infinity),
+      portfolio:Math.min(ceiling(200), b.limits.total ?? Infinity)};
+  }
   function trial(b, t) {
     const p = b.focus, sell = t.side === 'sell', qty = number(t.qty, '试算股数', {whole:true, optional:true}) ?? 0;
     const px = empty(t.entry) ? p.px : price(t.entry, '试算价格');
@@ -149,12 +176,12 @@
       const x = exposure(p, q, px), why = [];
       if (b.available == null) why.push('未填现金');
       else if (px * q + fee(px * q) > b.available) why.push('可用现金不足');
-      if (b.paused) why.push(b.dd == null ? '缺峰值，回撤未核' : '达到回撤暂停条件');
+      if (b.paused && !b.budget?.reasons.length) why.push(b.dd == null ? '缺峰值，回撤未核' : '达到回撤暂停条件');
       if (!p.px) why.push('未填现价');
       if (p.blocked) why.push('已标记无法交易');
-      if (risk == null && cap == null && extra == null) why.push('未填个股损失上限');
+      if (!b.budget && risk == null && cap == null && extra == null) why.push('未填个股损失上限');
       if (!p.plan || !p.stress) why.push('退出情景未填全');
-      if (p.plan > px) why.push('计划价高于买价，不能据此反推股数');
+      if (p.plan >= px) why.push('计划退出价须低于试算价，不能据此反推股数');
       const limit = (max, used, loss, label) => {
         if (max == null) return;
         if (used == null || loss == null) why.push(`${label}缺退出价`);
@@ -162,6 +189,13 @@
       };
       limit(risk, 0, x.planLoss, '单股计划');
       limit(cap, 0, x.stressLoss, '单股压力');
+      if (b.budget) {
+        const v = b.budget, loss = (px - p.plan) * q + fee(px * q) + fee(p.plan * q, true);
+        why.push(...v.reasons);
+        limit(v.trade, 0, loss, '单笔计划');
+        limit(v.stock, v.single, loss, '单股累计');
+        limit(v.portfolio, v.used, loss, '组合计划');
+      }
       if (extra != null && p.stress) {
         const separate = (px - p.stress) * q + fee(px * q) + fee(p.stress * q, true);
         if (separate > extra) why.push(`新增 ${q} 股单独卖出，损失 ${money(separate)} 元，超过 ${money(extra)} 元上限`);
@@ -223,7 +257,7 @@
   };
   function accountCopy(acc) {
     const by = Object.fromEntries(Object.entries(acc.marks || {}).map(([code,mark]) => [code,{mark}]));
-    return {...blank(), by, cash:acc.cash, peak:acc.peak, pending:acc.pending, sourceEquity:acc.equity,
+    return {...blank(), by, cash:acc.cash, peak:acc.peak, pending:{...acc.pending}, sourceEquity:acc.equity,
       rows:acc.positions.map(r => ({...r,type:'lot'}))};
   }
   d.accountRisk = (acc, cfg) => {
@@ -258,20 +292,68 @@
   const local = d.read('sizing', null);
   const draft = Array.isArray(local?.rows) && local.by ? local : blank();
   let s = draft, code = d.code, mode = '', notice = '', saved = true;
+  let ledger = null, manual = false, previous = null, plans = new Map(), batch = {}, effective;
   const setting = c => s.by[c] ||= {};
+  const copyMode = '成交持仓副本';
+  function loadAccount(acc) {
+    const prior = ledger ? s : draft;
+    ledger = acc;
+    mode = acc ? copyMode : '';
+    s = draft;
+    if (!acc) return;
+    // 只继承试算参数，余额、峰值、持仓和待卖按新账本重取，避免重复计算成交。
+    s = {...accountCopy(acc), by:{}};
+    if (prior !== draft && prior.day !== d.day) return;
+    for (const key of ['keep','fall','gap','slots','weight','total','severe','sector','theme','stop','resume','paused'])
+      s[key] = prior[key];
+    for (const [c,t] of Object.entries(prior.by)) {
+      if (prior!==draft) s.by[c] = {...t};
+      else s.by[c] = {blocked:t.blocked,cap:t.cap,risk:t.risk,driver:t.driver};
+    }
+  }
   function activePlans() {
-    const plans = d.read('plans', []);
-    if (!Array.isArray(plans)) return [];
+    const saved = d.read('plans', []), result = new Map();
+    if (!Array.isArray(saved)) return result;
     const now = new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai'}).format(new Date());
     const latest = new Map();
-    for (const r of plans) {
-      if (r?.code === code && (!r.day || r.day <= d.day) && (!r.asof || r.asof <= now)) latest.set(r.method, r);
+    for (const r of saved) {
+      if (r?.code && (!r.asof || r.asof <= now)) latest.set(r.code + r.method, r);
     }
-    return [...latest.values()].filter(p => !['已结束','已失效'].includes(p.state) && [p.entry,p.exit,p.risk].some(Number.isFinite));
+    for (const p of latest.values()) {
+      if (['已结束','已失效'].includes(p.state)) continue;
+      if (!result.has(p.code)) result.set(p.code, []);
+      const reason = p.day !== d.day ? '非同日行情' : p.due && p.due <= now ? '到期待核' :
+        ![p.entry,p.exit,p.risk].some(Number.isFinite) ? '缺试算参数' : '';
+      result.get(p.code).push({...p, reasonForReview:reason});
+    }
+    return result;
+  }
+  function reference(c) {
+    const list = plans.get(c) || [];
+    return list.length === 1 && !list[0].reasonForReview ? list[0] : null;
+  }
+  // 自动值不写进草稿。改价、切股、更新计划后重新推导，保留手填的 0。
+  function resolve() {
+    if (previous) return s;
+    const out = {...s, by:{}, fall:empty(s.fall) ? batch.fall ?? 7 : s.fall, gap:empty(s.gap) ? batch.gap ?? 10 : s.gap};
+    if (ledger && empty(s.stop)) out.stop = 7;
+    for (const c of new Set([code,...s.rows.map(r=>r.code)])) {
+      const t = out.by[c] = {...s.by[c]}, plan = reference(c);
+      if (empty(t.mark)) t.mark = ledger?.marks?.[c] ?? stock(c).close;
+      if (empty(t.entry)) t.entry = t.side !== 'sell' && plan?.entry > 0 ? plan.entry : t.mark;
+      const base = Math.round((c === code && t.side !== 'sell' && !s.rows.some(r=>r.code===c) ? t.entry : t.mark) * 100);
+      if (empty(t.exit)) t.exit = plan?.exit > 0 ? plan.exit : base > 0 ? minPrice(base,Math.round(out.fall*100))/100 : null;
+      if (empty(t.stress) && base > 0) t.stress = Math.min(t.exit ?? Infinity, minPrice(base,Math.round(out.gap*100))/100);
+      if (empty(t.risk)) t.risk = plan?.risk;
+      if (empty(t.cap)) t.cap = batch.cap;
+    }
+    return out;
   }
   const top = (d.top || []).slice(0, 8);
   const canTop = new Set(top).size === 8 && top.every(c => stock(c).close > 0);
   function sample(which) {
+    previous ||= {s, mode, ledger};
+    ledger = null;
     s = {...blank(), cash:20000, peak:20000};
     if (which === 'top') {
       mode = `${d.day} 前八各一手`;
@@ -294,13 +376,20 @@
           {mark:17, exit:12, stress:12, extra:400, qty:100};
     }
   }
+  function restore() {
+    s = previous.s;
+    mode = previous.mode;
+    ledger = previous.ledger;
+    previous = null;
+    code = d.code;
+  }
 
   const button = (id, text, pri = false) => `<button type="button" class="more${pri ? ' pri' : ''}" data-size-action="${id}">${esc(text)}</button>`;
   const note = text => `<p class="note">${esc(text)}</p>`;
   const metrics = list => `<div class="metrics">${list.map(([label,v]) => `<div><span>${esc(label)}</span><b>${esc(v)}</b></div>`).join('')}</div>`;
   const table = (cols, rows) => `<div class="tbl" tabindex="0" role="region" aria-label="${esc(cols[0])}"><table><thead><tr>${cols.map(c => `<th scope="col">${esc(c)}</th>`).join('')}</tr></thead><tbody>${rows.map(row => `<tr>${row.map((v,i) => i ? `<td>${esc(v)}</td>` : `<th class="name" scope="row">${esc(v)}</th>`).join('')}</tr>`).join('')}</tbody></table></div>`;
   function field(scope, key, label, type = 'number', placeholder = '') {
-    const obj = scope === 'account' ? s : typeof scope === 'number' ? s.rows[scope] : setting(scope);
+    const obj = scope === 'account' ? effective : typeof scope === 'number' ? s.rows[scope] : effective.by[scope] || {};
     const attr = `data-scope="${esc(scope)}" data-key="${key}"`;
     const val = key === 'entry' && empty(obj[key]) ? obj.mark || stock(scope).close : obj[key];
     if (Array.isArray(type)) return `<label>${label}<select ${attr}>${type.map(([k, v]) =>
@@ -326,17 +415,30 @@
   }
 
   function form() {
+    if (!mode && !manual && d.account) {
+      const acc = d.account();
+      if (acc) loadAccount(acc);
+    }
+    const conflicts = ledger && d.ledgerConflicts?.();
+    if (conflicts?.length) {
+      root.innerHTML = `<h2>仓位与账户风险</h2><div id="sz-result" role="status"><p class="sz-alert">${esc(conflicts.join('。'))}。净资产与风险预算待核，暂停账本试算。</p>
+        <div class="actions"><a href="#journal">核对我的账本</a>${button('restore','还原我的草稿',true)}</div></div>`;
+      return;
+    }
+    plans = previous ? new Map() : activePlans();
+    batch = d.read('batch', null) || {};
+    effective = resolve();
     const t = setting(code), h = !mode && d.holdings?.[code];
-    const sampleMode = !!mode && mode !== '成交持仓副本';
+    const sampleMode = !!previous;
     if (d.view === 'risk') document.getElementById('desk-stock').hidden = sampleMode;
-    const plans = sampleMode ? [] : activePlans();
+    const choices = plans.get(code) || [];
     const rest = [...new Set(s.rows.map(r => r.code))].filter(c => c !== code);
-    root.innerHTML = `${mode ? '' : d.dailyRisk?.(code) || ''}<h2>仓位与账户风险<small>${esc(mode ? '临时试算 · ' + mode : '本机草稿 · ' + d.day)}</small></h2>
-      <div class="actions">${mode ? button('restore','还原我的草稿',true) : button('account','读取成交持仓')}
+    root.innerHTML = `<h2>仓位与账户风险<small>${esc(ledger ? '账本自动试算 · ' + d.day : mode ? '临时试算 · ' + mode : '本机草稿 · ' + d.day)}</small></h2>
+      <div class="actions">${mode ? button('restore',sampleMode ? '返回试算' : '还原我的草稿',true) : button('account','读取成交持仓')}
         ${button('start','20 元建仓示例')}${button('add','加仓示例')}${button('dip','补仓示例')}${canTop ? button('top','前八各一手') : ''}</div>
       <p class="note" id="sz-status" role="status"></p>
       ${s.day !== d.day ? `<div class="actions">${button('renew',`已核对持仓、现金与委托，转为 ${d.day} 假设`)}</div>` : ''}
-      ${Object.entries(s.pending || {}).map(([c,n]) => note(`${name(c)}：账本待卖 ${n} 股已冻结。变更后请重新读取成交持仓。`)).join('')}
+      ${Object.entries(s.pending || {}).map(([c,n]) => note(`${name(c)}：账本待卖 ${n} 股已冻结。`)).join('')}
       <div class="panel pad"><div id="sz-result" aria-live="polite"></div>
         <h3>${esc(name(code))} <small>${esc(mode && code === 'demo' ? '独立假设' : code + ' · ' + (stock(code).industry || '行业未核'))}</small></h3>
         <div class="fields sz-inputs">${field(code,'side','试算动作',[['buy','建仓 / 加仓'],['sell','减仓 / 清仓']])}
@@ -344,7 +446,7 @@
         ${field(code,'qty','试算股数','int','留空按上限')}${acct('cash','现金余额（元）','number','未计下方当日委托')}
         ${field(code,'exit','计划退出价','number','或用统一跌幅')}${field(code,'stress','压力退出价','number','跳空后能卖的价格')}
         ${field(code,'risk','单股计划上限（元）')}${field(code,'cap','单股压力上限（元）')}</div>
-        <div class="actions">${plans.map((p,i) => button('plan:'+i,`带入${p.method || '本股'}计划`)).join('')}${button('lot','录入持仓批次')}${button('buy','加入买单')}${button('sell','加入卖单')}</div>
+        <div class="actions">${choices.map((p,i) => p.reasonForReview ? '' : button('plan:'+i,`带入${p.method || '本股'}计划`)).join('')}${button('lot','录入持仓批次')}${button('buy','加入买单')}${button('sell','加入卖单')}</div>
         ${h ? note(`已标持有：成本 ${h.cost ?? '未填'}，仓位 ${h.size ? h.size+' 成' : '未填'}。录入批次时只带成本，请补股数和日期。`) : ''}
         ${note('价格、损失上限按元填。试算股数留空自动取上限，填 0 只看原仓。加入委托默认未成交；请勿重复录入持仓或扣款。')}
         <div id="sz-detail"></div>
@@ -357,7 +459,7 @@
           ${acct('total','账户计划上限（元）')}${acct('severe','账户压力上限（元）')}
           ${acct('sector','每行业计划上限（元）')}${acct('theme','每驱动计划上限（元）')}
           ${acct('peak','历史净值峰值（元）')}${acct('stop','暂停新增回撤（%）')}${acct('resume','恢复回撤（%）')}${acct('paused','已暂停，等恢复','checkbox')}</div>
-        ${note('个股退出价优先，空缺才按现价和统一跌幅算。可选上限留空不限制。回撤按本次账面净值核对，触线后勾选已暂停，达到恢复线才重算新增空间。')}</details>
+        ${note('手填个股价优先，清空后恢复自动参考。统一跌幅按原仓现价或新仓试算价计算。账本按当前回撤核对，历史暂停与恢复状态须本人核实。')}</details>
       <div class="panel pad"><h3>总账户 · 假设试算成交后</h3><div id="sz-total"></div></div>
       <details class="panel pad" id="sz-rows"${s.rows.length <= 2 && s.rows.length ? ' open' : ''}><summary>持仓和当日委托 · ${s.rows.length} 行</summary>
         ${note(`截至 ${d.day}。现金已扣持仓成本，尚未扣下列买单、未加下列卖单。已成交部分按实收付，未成交买单预占现金与风险，待卖不释放。`)}
@@ -367,7 +469,8 @@
       <details class="panel pad"><summary>费用、成交时点与损失口径</summary>
         ${note('佣金万 2.5，每单至少 5 元；过户费 0.001%，卖出另收印花税 0.05%。各项四舍五入到分，持仓每批按一单估费，可按交割单改。部分成交同一单只计一次最低佣金，余量预留整单费差。')}
         ${note('同股按先买先卖，最终退出假设各批已可卖且合成一单。今日新增最早下个交易日才可卖。盘后价仅作试算，不代表能倒回成交；跳空或连续跌停时可能一直卖不掉。')}
-        ${note('单股损失从含费成本起算，负数为赚；合计只加亏损，不用其他股票盈利抵扣。两次跌停按现价逐日九折取分，假设解封后按该价退出，仍封死则没有变现款。以上均非最大可能损失。')}</details>`;
+        ${note('单股损失从含费成本起算，负数为赚；合计只加亏损，不用其他股票盈利抵扣。两次跌停按现价逐日九折取分，假设解封后按该价退出，仍封死则没有变现款。以上均非最大可能损失。')}</details>
+      ${!mode && d.dailyRisk ? `<details class="panel pad"><summary>另看概览的空仓假设 · 独立于个人试算</summary>${d.dailyRisk(code)}</details>` : ''}`;
     refresh();
   }
 
@@ -529,20 +632,51 @@
     return html + linkage(rows,equity).html;
   }
 
+  function context(b, a) {
+    const t = setting(code), p = reference(code), x = b.focus;
+    const from = !empty(t.entry) ? '手填价' : !a.sell && p?.entry > 0 ? '计划价' :
+      !empty(t.mark) ? '手填现价' : ledger?.marks?.[code] ? '账本收盘' : '页面收盘';
+    const list = plans.get(code) || [];
+    const source = p ? `${p.method || '研究计划'} · ${p.state || '状态待核'} · ${p.asof || p.day}` :
+      list.length > 1 ? '多份计划，未自动选用' : list.length ? `${list[0].reasonForReview}，未自动选用` : '无对应计划';
+    const rates = !empty(s.fall) || !empty(s.gap) ? '自定' : batch.fall != null ? '概览' : '示例';
+    let html = note(`${source}。${from} ${money(a.px)} 元，计划 / 压力情景 ${money(x.plan)} / ${money(x.stress)} 元。` +
+      `缺价按${rates}跌幅 ${effective.fall}% / ${effective.gap}% 试算，手填优先。`);
+    if (ledger) {
+      const v = b.budget;
+      html += metrics([['账本现金',money(Math.round(ledger.cash*100))],['账本净资产',ledger.equity == null ? '待核' : money(Math.round(ledger.equity*100))],
+        ['本股已有风险',money(v.single)],['组合已有风险',money(v.used)]]) +
+        note(`预算按净资产的保守档试算，单笔 0.5% 最多 ${money(v.trade)} 元，单股累计 1.5% 最多 ${money(v.stock)} 元，组合 2% 最多 ${money(v.portfolio)} 元。原仓按现价至计划价加卖费估算，含待买，待卖不释放。`);
+    }
+    if (!a.sell && x.plan && x.stress) {
+      const one = exposure({...x,qty:0,cost:0,pending:0,reserve:0},100,a.px);
+      const verdict = b.available == null ? '现金和持仓待核，个人上限待核' : a.max ? '当前假设可容纳一手' : '当前条件不满足一手';
+      html += note(`一手假设需 ${money(one.basis)} 元，单独退出的计划 / 压力损失 ${money(one.planLoss)} / ${money(one.stressLoss)} 元。${verdict}。`);
+    }
+    return html;
+  }
   function refresh() {
     const status = root.querySelector('#sz-status'), result = root.querySelector('#sz-result'), total = root.querySelector('#sz-total');
     const detail = root.querySelector('#sz-detail');
-    status.textContent = notice || (mode ? `${mode} · 只在本次页面试算，不写入草稿或成交记录。` :
-      saved ? '输入自动保存在当前浏览器。这里只作假设，未接入交易。' : '未能保存，修改只在本页有效。');
+    const issues = ledger ? d.ledgerIssues?.() || [] : [];
+    if (ledger && draft.rows.some(r=>r.type!=='lot')) issues.push('独立草稿有委托，先核实剩余占用');
+    const blocked = issues.length ? `<p class="sz-alert">暂停新增额度 · ${esc(issues.join('、'))}</p>` : '';
+    status.textContent = notice || (ledger ? '按本机账本试算，未核实其他委托、预留与暂停状态。修改仅在副本有效，结果不代表交易指令。' :
+      mode ? `${mode} · 只在本次页面试算，不写入草稿或成交记录。` : d.ledgerError ? '账本未能核算，仅作假设。' :
+      saved ? '本机草稿仅作假设，输入自动保存在当前浏览器。未接入交易。' : '未能保存，修改只在本页有效。');
     try {
       if (s.day !== d.day) throw Error(`草稿为 ${s.day}，请先核对当日委托和价格，未确认前不沿用到新日期。`);
-      const b = book(s, code), a = trial(b, setting(code));
+      const b = book(effective, code), t = effective.by[code];
+      if (ledger) b.budget = ledgerBudget(b, ledger, t, issues);
+      const a = trial(b, t);
       const view = comparison(b, a);
-      result.innerHTML = view.summary;
+      const unknown = !ledger && !previous && !s.rows.length && b.available == null;
+      result.innerHTML = (a.sell || !empty(t.qty) && !a.q ? blocked : '') + (previous ? '' : context(b,a)) +
+        (unknown && !a.q ? note('未填现金，未核实持仓。仅展示独立情景。') : view.summary);
       detail.innerHTML = view.detail;
-      total.innerHTML = accountView(b, a);
+      total.innerHTML = unknown ? note('缺账户资料，暂不估算个人净资产和组合风险。') : accountView(b, a);
     } catch (error) {
-      result.innerHTML = `<p class="sz-alert">${esc(error.message)}</p>`;
+      result.innerHTML = blocked + `<p class="sz-alert">${esc(error.message)}</p>`;
       detail.innerHTML = '';
       total.innerHTML = note('输入待核对，暂不显示合计。');
     }
@@ -555,8 +689,11 @@
     if (!scope) return;
     const obj = scope === 'account' ? s : /^\d+$/.test(scope) ? s.rows[+scope] : setting(scope);
     obj[key] = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
-    if (key === 'mark' && scope === code && empty(obj.entry)) {
-      root.querySelector('[data-key="entry"]').value = obj.mark || stock(code).close || '';
+    effective = resolve();
+    for (const field of root.querySelectorAll?.('input[data-scope][type="number"]') || []) {
+      const {scope:c,key:k} = field.dataset;
+      if (field === e.target || /^\d+$/.test(c)) continue;
+      if (empty((c === 'account' ? s : s.by[c])?.[k])) field.value = (c === 'account' ? effective : effective.by[c])[k] ?? '';
     }
     notice = '';
     store();
@@ -568,25 +705,27 @@
     notice = '';
     const added = ['lot','buy','sell'].includes(action);
     if (['start','add','dip','top'].includes(action)) sample(action);
-    else if (action === 'restore') { mode = ''; s = draft; code = d.code; }
+    else if (action === 'restore') {
+      if (previous) restore();
+      else { manual = true; loadAccount(null); }
+    }
     else if (action === 'account') {
       const acc = d.account?.();
       if (!acc) { notice = '尚无可读取的成交账户，请先在成交页录入并核对。'; refresh(); return; }
-      mode = '成交持仓副本';
-      s = accountCopy(acc);
-      notice = '按账本收盘价、现金和余股试算，手填收盘优先。修改只在副本有效。';
+      manual = false;
+      loadAccount(acc);
     } else {
       const t = setting(code);
       if (action === 'renew') s.day = d.day;
       if (action.startsWith('plan:')) {
-        const v = activePlans()[+action.split(':')[1]];
-        if (!v) return;
+        const v = plans.get(code)?.[+action.split(':')[1]];
+        if (!v || v.reasonForReview) return;
         Object.assign(t, {entry:v.entry ?? '', exit:v.exit ?? '', risk:v.risk ?? ''});
         notice = `已带入${v.asof || ''} ${v.method || '本股'}计划，按 ${d.day} 行情试算。请核对压力价和现金。`;
       }
       if (action.startsWith('remove:')) s.rows.splice(+action.split(':')[1], 1);
       if (added) {
-        const px = t.entry || t.mark || stock(code).close;
+        const px = effective.by[code].entry;
         s.rows.push(action === 'lot' ? {type:'lot', code, price:(!mode && d.holdings?.[code]?.cost) || px, date:d.day} :
           {type:action, code, price:px, qty:t.qty || '', done:0});
         if (action !== 'lot') t.qty = '0';
@@ -601,20 +740,20 @@
     }
   });
   document.addEventListener('desk:ledger', () => {
-    if (mode !== '成交持仓副本') return;
-    s = draft;
-    mode = '';
-    notice = '账本已变更，旧副本已关闭。请重新读取成交持仓。';
+    if (previous) restore();
+    if (!manual) loadAccount(d.account?.());
+    notice = manual ? '账本已变更，当前仍为独立草稿。' : ledger ? '账本已更新。已重取现金、峰值和持仓，原副本的临时委托已清除。' : '未取得账本，当前仅展示草稿假设。';
+    form();
   });
   document.addEventListener('desk:stock', () => {
-    if (mode && mode !== '成交持仓副本') { s = draft; mode = ''; }
+    if (previous) restore();
     code = d.code;
     notice = '';
     form();
   });
   document.addEventListener('desk:view', e => {
     if (e.detail === 'risk') form();
-    else if (mode && mode !== '成交持仓副本') { s = draft; mode = ''; code = d.code; notice = ''; }
+    else if (previous) { restore(); notice = ''; }
   });
   form();
 })();

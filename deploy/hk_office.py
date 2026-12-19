@@ -13,7 +13,7 @@ from ashare import wealth_safari, wealth_service
 
 def archives():
     sources = [ROOT/'continuation', ROOT/'feed']
-    if (ROOT/'state/publish_enabled').is_file():
+    if (ROOT/'state/formal_enabled').is_file():
         sources.insert(0,ROOT/'state')
     for base in sources:
         path = base/'data/acceptance/wealth/W02/hongkong'

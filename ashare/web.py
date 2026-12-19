@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 import pandas as pd
 
-from . import assets, frozen, relay, report, rules, user_picks, viz, web_factors
+from . import assets, exchange_calendar, frozen, relay, report, rules, user_picks, viz, web_factors
 # 既有调用方从 web 取这些入口；各页在调用时才取公共外壳。
 from .web_doc import DOC_NOTE, NUMERIC_CELL, SIGNED_PCT, _md_cell, doc_page, md_html
 from .web_history import (HISTORY_TOC, SOURCE_KIND, STATUS_TASKS, STATUS_TEXT, _hist_chart,
@@ -42,6 +42,7 @@ PAGES = (('复盘', '最新.html'), ('盘中', '盘中.html'), ('发现', '发�
          ('规则', '规则.html'), ('因子', '因子研究.html'), ('自动运行', '自动运行.html'))
 LOCAL_PAGES = {'明日', '决策', '行情问答', '盘中跟踪', '消息中心', '自动运行'}
 COPY_PAGES = ('最新.html', '盘中.html', '历史.html', '体检.html', '规则.html')
+RESEARCH_LINK = '<a class="research-link" href="AI研究.html"><strong>AI 每日研究</strong><span>依据、复核与我的计划 ›</span></a>'
 # viewport-fit=cover：iPhone 上页面铺到刘海和底部横条下面，靠 CSS 的 env(safe-area-inset-*) 让开
 VIEWPORT = '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">'
 # 各页侧边栏「本页」里的小节：(锚点, 名字)。页面里没有的那节（比如还没插进来的今早竞价）由 NAV_SCRIPT 藏起来
@@ -63,6 +64,7 @@ def _e(v) -> str:
 
 def copy_page(page, available):
     """日期版可能保留旧导航，只去掉同步目录不提供的入口。"""
+    page = page.replace(RESEARCH_LINK, '')
     head, marker, tail = page.partition('<div class="views">')
     links, end, body = tail.partition('</div>')
     if not end:
@@ -95,13 +97,25 @@ def _doc(title: str, body: str, script: str = '', css: str = '') -> str:
             + (f'<script>{script}</script>\n' if script else '') + '</body>\n</html>\n')
 
 
-def refresh_archive(page: str) -> str:
+def refresh_archive(page: str, *, current_lists=None) -> str:
     """用当日已封存的正文、图表和业务脚本重新出页，不用今天的行情重算历史。"""
     title = re.search(r'<title>(.*?)</title>', page)
     start = page.index('<main class="wrap">')
     end = page.index("<script>\n(() => {\n  const nav = document.querySelector('nav.site')", start)
     script = page.rsplit('<script>', 1)[1].split('</script>', 1)[0]
-    return _doc(title[1], nav('复盘', toc=RECAP_TOC) + page[start:end], script)
+    body = page[start:end]
+    if current_lists is not None:
+        # 当前页仅用同日已封存的四榜更新交互，保留揭晓状态、预案、竞价和当时的行情。
+        universe = json.loads(re.search(r'id="universe">(.*?)</script>', body, re.S)[1])
+        if universe['lists'] != {k: list(df.code) for k, df in current_lists.items()}:
+            raise ValueError('四榜与本页记录不一致')
+        first = body.index('<div class="lt" id="lt">')
+        last = body.index('<div class="list" id="l-breakout"', first)
+        end_list = body.index('</div>', body.index('data-none hidden', last)) + len('</div>') if len(current_lists['breakout']) else body.index('</div>', last) + len('</div>')
+        advice = 'id="advice"' in body
+        body = body[:first] + _lists(current_lists, advice) + body[end_list:]
+        script = SCRIPT + CARD_SCRIPT + (ADVICE_SCRIPT if advice else '')
+    return _doc(title[1], nav('复盘', toc=RECAP_TOC) + body, script)
 
 
 def _num_attr(v) -> str:
@@ -199,7 +213,8 @@ def _row_attrs(r) -> str:
     ind = r.get('industry')
     ind = ind if isinstance(ind, str) else ''
     return (f' data-code="{_e(r["code"])}" data-ind="{_e(ind)}" data-net="{_num_attr(r.get("net_main"))}"'
-            f' data-am="{_num_attr(r.get("net_am"))}" data-pm="{_num_attr(r.get("net_pm"))}"')
+            f' data-am="{_num_attr(r.get("net_am"))}" data-pm="{_num_attr(r.get("net_pm"))}"'
+            f' data-change="{_num_attr(r.get("pct"))}"')
 
 
 def _frame(head: str, shown: str, rest: str = '', n_rest: int = 0, tid: str = '') -> str:
@@ -458,6 +473,7 @@ LIST_COLS = {'ladder': report.LADDER_COLS, **{key: cols for key, cols, _, _ in r
 LIST_HOW = {'all': '四张名单合在一起，一只票只列一次，顺序是连板、首板、回调、突破',
             'ladder': '按几板、首次封板早晚排序', **{key: how for key, _, _, how in report.LISTS}}
 FLOW_FILTERS = (('', '资金不限'), ('in', '全天主力净流入'), ('out', '全天主力净流出'),
+                ('riseOut', '上涨净流出'), ('fallIn', '下跌净流入'),
                 ('in-out', '上午流入、下午流出'), ('out-in', '上午流出、下午流入'))
 
 
@@ -501,9 +517,12 @@ def _lists(lists: dict, advice: bool = False, blind=None) -> str:
              f'<label><span class="sr">资金</span><select data-f="flow">{flow_opts}</select></label>'
              '<label class="q"><span class="sr">名称或代码</span><input type="search" data-f="q" placeholder="名称或代码" '
              'autocomplete="off"></label><button type="button" class="more" data-f="reset" hidden>清除筛选</button>'
+             '<button type="button" class="more" data-f="pick-matches" hidden>勾选筛选结果</button>'
              '<button type="button" class="more" data-f="copy">复制代码</button></div></details>'
              '<div class="picked" id="lt-picked" hidden><span id="lt-picked-n"></span>'
              '<span id="lt-picked-st" class="picked-st" aria-live="polite"></span>'
+             '<a class="more" data-f="research" hidden>批量研究</a><a class="more" data-f="basket" hidden>组合核对</a>'
+             '<button type="button" class="more" data-f="picked-only" aria-pressed="false" hidden>只看所选</button>'
              '<button type="button" class="more" data-f="copy-picked">复制所选</button>'
              + ('<button type="button" class="more" data-f="advice" aria-haspopup="dialog">分析所选</button>' if advice else '')
              + '<button type="button" class="more" data-f="clear-picked">清空</button>'
@@ -998,7 +1017,7 @@ CARD = """<dialog id="card" class="card" aria-labelledby="card-name"><div class=
 <button type="button" class="more" data-step="1">下一只</button></div></div></dialog>
 """
 
-SCRIPT = assets.text('recap.js')
+SCRIPT = assets.text('pick-list.js') + '\n' + assets.text('recap.js').replace('/*休市安排*/{}',json.dumps(exchange_calendar.HOLIDAYS))
 assert SCRIPT.count('__SHOW__') == 1
 SCRIPT = SCRIPT.replace('__SHOW__', str(report.SHOW))
 

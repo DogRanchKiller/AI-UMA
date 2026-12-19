@@ -1,4 +1,6 @@
 import json
+import sys
+from types import SimpleNamespace
 from datetime import datetime, timezone
 
 import pytest
@@ -6,11 +8,28 @@ import pytest
 from ashare import duty, guard, minute, paths
 
 
+def test_conflict_keeps_original_result(tmp_path,monkeypatch):
+    def busy(*args):
+        raise BlockingIOError
+    monkeypatch.setitem(sys.modules,'fcntl',SimpleNamespace(LOCK_EX=2,LOCK_NB=4,flock=busy))
+    monkeypatch.setattr(paths,'HOME',tmp_path)
+    monkeypatch.setattr(paths,'DATA',tmp_path/'data')
+    folder = paths.DATA/'automation/2026-12-16'
+    folder.mkdir(parents=True)
+    result = folder/'1540-close.json'
+    result.write_bytes(b'{"code":0}')
+    assert duty.launch('close',at('15:40')) == 1
+    assert result.read_bytes() == b'{"code":0}'
+    assert json.loads(next(folder.glob('1540-close.conflict-*.json')).read_bytes())['reason']=='lock_busy'
+
+
 def at(hm,day='2026-12-16'):
     return datetime.fromisoformat(day+'T'+hm+':36+08:00')
 
 
 def test_schedule_clock_lunch_and_simultaneous_jobs():
+    with pytest.warns(RuntimeWarning,match='2027'):
+        assert duty.due(at('09:26','2027-01-04')) == []
     with pytest.raises(ValueError,match='北京时间'):
         duty.due(at('09:30').astimezone(timezone.utc))
     times = [f'{i//60:02d}:{i%60:02d}' for i in range(1440)]

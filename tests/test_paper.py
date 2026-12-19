@@ -325,6 +325,7 @@ def test_top5_reject_and_audit(market, site, monkeypatch, top):
     cfg.parent.mkdir(parents=True)
     cfg.write_text('---\nmodel: demo\n---\n', encoding='utf-8')
     monkeypatch.setattr(paths, 'ROOT', site)
+    monkeypatch.setattr(paths, 'HOME', site)
     submit(site, dict(draft(), action='none'))
     audit = paper._orders()[0]['agent']
     assert audit['model'] == 'demo' and audit['config_sha256'] == paper._digest(cfg)

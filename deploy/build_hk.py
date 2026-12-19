@@ -2,6 +2,7 @@
 import argparse
 from hashlib import sha256
 from pathlib import Path
+import re
 
 from scripts import release
 
@@ -39,6 +40,18 @@ def content(src):
     return raw
 
 
+def wealth_guide(wealth):
+    """财富覆盖版保留自己的说明，共用文件从主站指南同步新增章节。"""
+    guide = content(wealth['docs/模块.md']).decode('utf8')
+    shared = content(ROOT/'docs/模块.md').decode('utf8')
+    headings = set(guide.splitlines())
+    for section in re.split(r'(?m)(?=^## `)', shared):
+        title = section.partition('\n')[0]
+        if title.startswith('## `') and title not in headings and 'ashare/'+title[4:-1] in wealth:
+            guide += '\n' + section.rstrip() + '\n'
+    return guide.encode('utf8')
+
+
 def build(dest):
     common = {name: ROOT/name for name in release.source_files(ROOT)}
     common['scripts/run_background.pyw'] = ROOT/'scripts/run_background.pyw'
@@ -50,15 +63,17 @@ def build(dest):
     # 财富程序使用自己的简报与页面协议。主站专有的页面和测试随 app 交付。
     main_only = {'ashare/assets/brief-worker.js', 'ashare/assets/site-twilight.css',
                  'ashare/assets/twilight.css', 'ashare/assets/twilight.js', 'ashare/assets/brief-changes.js',
-                 'ashare/brief_changes.py', 'ashare/value_review.py', 'tests/test_brief_changes.py',
+                 'ashare/value_review.py', 'tests/test_brief_changes.py',
                  'tests/test_value_review.py'}
     wealth = {n: p for n,p in common.items() if n not in main_only}
     wealth.update({n: overlay/n for n in release.source_files(overlay)})
+    # 研究页只读重放和决策页账本检查使用同一版接口，财富自选股仍用 journal-core。
+    wealth['ashare/assets/journal.js'] = common['ashare/assets/journal.js']
     sources = {'app/'+n: p for n,p in common.items()}
     sources.update({FINANCE+'/'+n: p for n,p in wealth.items()})
     sources.update({'preopen/app/'+n: p for n,p in common.items()})
     # 观察端从另一台机器运行，恢复旧备份时也需同版金融索引模块。
-    for name in ('hk_probe.py', 'observer.py', 'recover_hk.py', 'test_observer.py',
+    for name in ('hk_probe.py', 'hk_preopen.py', 'hk_runtime.py', 'hk_backup.py', 'observer.py', 'recover_hk.py', 'test_observer.py',
                  'install_hk.py', 'wealth/ashare/finance_db.py'):
         sources['app/deploy/'+name] = DEPLOY/name
     sources['app/docs/完整项目部署.md'] = ROOT/'docs/完整项目部署.md'
@@ -72,7 +87,7 @@ def build(dest):
     for name, source in sources.items():
         target = dest/name
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content(source))
+        target.write_bytes(wealth_guide(wealth) if name == FINANCE+'/docs/模块.md' else content(source))
     (dest/'bin/git').chmod(0o700)
     manifest = release.files(dest)
     release.write(dest/'program.json', manifest)

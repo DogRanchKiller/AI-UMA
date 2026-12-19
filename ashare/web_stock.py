@@ -9,7 +9,7 @@ from statistics import median
 
 import pandas as pd
 
-from . import assets, decision_auto, decision_feed, evidence, paths, themes, web
+from . import assets, decision_auto, decision_feed, evidence, exchange_calendar, paths, themes, web
 
 
 def disclosure_version(feed):
@@ -223,6 +223,13 @@ def page(data, study=None, *, report=None):
     if report is None:
         report = build(data, study)
     day = report['day']
+    # 账本重放只用未复权收盘价。问答和研究输入不需要这段历史。
+    desk = data['desk']
+    session = exchange_calendar.next_session(date.fromisoformat(day))
+    from . import supplement_close
+    report = dict(report, bookDates=desk['bookDates'], nextSession=session and session.isoformat(),
+                  supplement=supplement_close.build(day,desk['stocks']),
+                  prices={c: q.get('rawCents', []) for c, q in desk['stocks'].items()})
     note = ' · 最新快照缺失，已回退' if report['fallback'] else ''
     body = f'''<main class="wrap discover stock-page">
     <header class="top"><div><h1>个股分析</h1><p>{day} 收盘 · 沪深主板 {len(report['stocks']):,} 只{note}</p></div>
@@ -232,7 +239,8 @@ def page(data, study=None, *, report=None):
     <div id="analysis" hidden></div>
     <footer class="note">仅含当日有有效成交的沪深主板股票，排除 ST、退市整理和 N/C 新股。行业缺失时使用本机归类。行情随盘后复盘更新。</footer>
     </main><script type="application/json" id="stock-data">{web._json(report)}</script>'''
-    scripts = ('daily-change', 'discover-chart', 'stock-compare', 'trade-cost', 'stock-entry', 'stock')
-    script = '\n;\n'.join(assets.text(f'{name}.js') for name in scripts)
+    scripts = ('daily-change', 'discover-chart', 'stock-compare', 'trade-cost', 'stock-entry', 'stock-account', 'stock')
+    script = ('window.desk = {readOnlyJournal:true, bookDates:[], read:(_, fallback)=>fallback};\n'
+              + assets.text('journal.js') + '\n;\n' + '\n;\n'.join(assets.text(f'{name}.js') for name in scripts))
     css = assets.text('discover.css') + assets.text('stock.css')
     return web._doc('个股分析 · 沪深主板', web.nav('个股分析') + body, script, css)

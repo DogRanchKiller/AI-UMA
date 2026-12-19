@@ -135,8 +135,8 @@ def run(job):
     if job == 'questions':
         return _questions(day,root)
     if paths.HOME == paths.ROOT:
-        raise ValueError('本机已有 Camber 任务，不重复执行')
-    preview = not paths.PUSH_ENABLED
+        raise ValueError('此入口仅供独立运行目录使用')
+    preview = not paths.enabled('blind' if job in review.ROLES else 'paper')
     out = paths.DATA/('ai-trial' if preview else 'ai-runs')/day
     if job in review.ROLES:
         role = review.ROLES[job]
@@ -178,6 +178,8 @@ def run(job):
         model_info = dict(model=config['models'][job])
     else:
         config = None
+        if not paths.enabled('relay'):
+            raise ValueError('独立目录未启用外部模型')
         model_info = ai_relay.settings()
     digest = paper._digest(source)
     if job in review.ROLES:

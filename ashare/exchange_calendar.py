@@ -38,6 +38,14 @@ def is_session(day: date) -> bool | None:
     return not any(start <= md <= end for start, end in HOLIDAYS[day.year])
 
 
+def confirmed_sessions(start: date, end: date):
+    """只补公告完整覆盖的日期，未知年度仍由原始行情来源核实。"""
+    while start <= end:
+        if start.year in HOLIDAYS and is_session(start):
+            yield start
+        start += timedelta(days=1)
+
+
 def next_session(day: date) -> date | None:
     """遇到首个无法确认的工作日即停止，不能跳到后续已知交易日。"""
     while True:

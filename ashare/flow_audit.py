@@ -88,7 +88,7 @@ class Result:
         n = len(self.close.rows)
         if not self.split:
             return self.reason or '缺同股净额'
-        text = _coverage(self.split,n)
+        text = f'{self.close.source}同源 ' + _coverage(self.split,n)
         return text + ('，' + self.reason if self.reason else '')
 
 
@@ -137,6 +137,7 @@ def inspect(day, typical, *, publishing=None):
             count = len(paired) - len(invalid)
             if invalid:
                 reason = f'{len(invalid)} 只{next(iter(invalid.values()))}' if len(set(invalid.values())) == 1 else f'{len(invalid)} 只成交额异常'
+                reason += '，剔除 ' + '、'.join(sorted(invalid)[:10]) + (' 等' if len(invalid)>10 else '')
     return Result(day, noon, close, total, count, reason)
 
 
@@ -187,7 +188,8 @@ def report(day, typical):
         return lines + ['交易日历待核，未统计。', '']
     latest = rows[0]
     total = latest.board_total or ('—（新浪只核个股）' if latest.close.source == '新浪' else '—（未核实）')
-    lines += [f'**收盘个股**　{latest.close.detail}。主板合计 {total}。', '',
+    lines += [f'**午间个股**　{latest.noon.detail}。', '',
+              f'**收盘个股**　{latest.close.detail}。主板合计 {total}。', '',
               f'**午后分拆**　{latest.split_detail}。', '',
               '|可核天数|近 5 日|近 20 日|','|---|---|---|']
     for name, flags in [('东财收盘', [r.close.ok and r.close.source == '东财' for r in rows]),

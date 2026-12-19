@@ -143,6 +143,7 @@ function take(box, data) {
   const changed = S.ready && codes(S.data) !== codes(data);
   const pagesChanged = !S.data || S.data.pages_v !== data.pages_v;   // pages_v：pages.json 内容的摘要
   Object.assign(S, {box, data, dataError: '', sent: box.sent});
+  $('research-links').hidden = !data.recoveredDay;
   if (pagesChanged) S.pagesStale = true;
   if (changed) autoRun('quotes');   // 换名单也遵守交易时段和上一轮安排的取数间隔
   if (S.ready && pagesChanged && viewName() !== '盘中') route();
@@ -227,6 +228,7 @@ function viewName() {
   const m = /^#v=(.+)$/.exec(location.hash);
   let v = '盘中';
   try { if (m) v = decodeURIComponent(m[1]); } catch (e) { /* 手改坏的网址：回到盘中 */ }
+  if (S.data?.recoveredDay && ['决策','AI研究','事后复盘'].includes(v)) return v;
   return VIEWS.includes(v) ? v : '盘中';
 }
 
@@ -380,8 +382,38 @@ async function route() {
 if (CFG.online) {
   // 存档的复盘等页面可能早于新增栏目。只给嵌入页补缺少的入口和图标。
   $('view-f').addEventListener('load', () => {
-    const nav = $('view-f').contentDocument.querySelector('.site .views');
+    const frame = $('view-f'), doc = frame.contentDocument;
+    const nav = doc.querySelector('.site .views');
     if (!nav) return;
+    if (S.data?.recoveredDay && ['决策','AI研究','事后复盘','复盘'].includes(S.view)) {
+      const routes = {最新:'复盘',决策:'决策',AI研究:'AI研究',个股分析:'个股分析',发现:'发现',历史:'历史',盘中:'盘中',模拟:'模拟',
+        [S.data.recoveredDay+'-事后复盘']:'事后复盘'};
+      doc.getElementById('study-link')?.remove();
+      for (const a of doc.querySelectorAll('.top a[href="趋势研究.html"], .top a[href="自动运行.html"]')) {
+        if (a.previousSibling?.nodeType === 3) a.previousSibling.textContent = a.previousSibling.textContent.replace(/ · $/, '');
+        a.remove();
+      }
+      doc.addEventListener('click', e => {
+        const a = e.target.closest('a[href]');
+        if (!a || a.dataset.v) return;
+        const [file, hash] = a.getAttribute('href').split('#'), name = file.replace(/\.html$/, '');
+        if (!file && ['决策','AI研究'].includes(S.view)) {
+          e.preventDefault();
+          frame.contentWindow.location.hash = hash || '';
+        } else if (Object.hasOwn(routes, name)) {
+          e.preventDefault();
+          if (hash && name === '个股分析') frame.dataset.stock = hash;
+          else if (hash && name !== '盘中') frame.dataset.fragment = hash;
+          location.hash = '#v=' + routes[name];
+        }
+      });
+    }
+    if (frame.dataset.fragment) {
+      const hash = frame.dataset.fragment;
+      delete frame.dataset.fragment;
+      if (['事后复盘','复盘'].includes(S.view)) doc.getElementById(hash)?.scrollIntoView();
+      else frame.contentWindow.location.hash = hash;
+    }
     for (const a of viewLinks) {
       if (nav.querySelector(`[data-v="${a.dataset.v}"]`)) continue;
       const link = a.cloneNode(true), style = getComputedStyle(a);

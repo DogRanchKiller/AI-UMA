@@ -54,14 +54,21 @@
     if (incomplete) $('storage').textContent = '部分样本、统计或关注记录损坏，已跳过无效数据。';
   } catch { $('storage').textContent = storageError; }
   function loadHeld() {
+    held = [];
     try {
       const positions = JSON.parse(localStorage.getItem(ADV_KEY) || '{}');
       held = Object.keys(positions).filter(c => followCode(c) && positions[c] && typeof positions[c] === 'object');
+      const D = window.desk, rows = JSON.parse(localStorage.getItem('ashare.decision.v1.journal') || '[]');
+      if (D?.day && rows.length) {
+        const book = D.reviewBook(rows,D.day,D.bookDates,{});
+        if (book.checks.some(c=>c.money || c.qty)) throw Error('对账有差异');
+        held = [...new Set([...book.open.map(l=>l.code),...held])];
+      }
     } catch { $('storage').textContent = storageError; }
   }
   loadHeld();
   window.addEventListener('storage', e => {
-    if (e.key === ADV_KEY) loadHeld();
+    if (!e.key || e.key === ADV_KEY || e.key === 'ashare.decision.v1.journal') loadHeld();
     else if (e.key === FOLLOW_KEY) {
       try { watch = followCodes(JSON.parse(e.newValue)); } catch { $('storage').textContent = storageError; }
     } else return;

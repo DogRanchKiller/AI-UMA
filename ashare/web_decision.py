@@ -5,9 +5,10 @@ import base64
 import gzip
 import json
 import logging
+from datetime import date
 from html import escape
 
-from . import assets, paths, strategy_review, web, web_lab
+from . import assets, exchange_calendar, overseas, paths, strategy_review, web, web_lab
 from . import lens_attribution, lens_cases, lens_flow, lens_fundamentals, lens_market, lens_methods, lens_trend, lens_validation
 
 VIEWS = (('overview', '概览'), ('insights', '综合研究'), ('company', '公司与估值'), ('plans', '研究记录'), ('risk', '仓位风险'),
@@ -127,6 +128,16 @@ def build(data, *, update=False):
         daily.log(f'自动研究记录未生成 {type(exc).__name__} {str(exc)[:120]}')
     refresh_insights(data, result)
     result['tracking'] = _tracking(source['bookDates'], stocks)
+    # 在 D1 和各专项核验之后附加。海外指数可比个股档更新，只供本机观察。
+    result['world'] = overseas.latest(day)
+    from . import supplement_close
+    result['supplement'] = supplement_close.build(day, stocks)
+    if extra := result['supplement']:
+        filename = f"{extra['day']}-事后复盘.html"
+        if (paths.REPORTS / filename).is_file():
+            extra['recap'] = filename
+    target = exchange_calendar.next_session(date.fromisoformat(day))
+    result['nextSession'] = target and target.isoformat()
     return result
 
 
@@ -152,13 +163,15 @@ def page(data):
     <nav class="desk-tabs" aria-label="决策工具">{links}
       <select id="desk-switch" aria-label="切换决策工具">{''.join(f'<option value="{key}">{name}</option>' for key, name in VIEWS)}</select>
     </nav>
+    <section id="pick-risk" class="panel pad" aria-label="所选组合核对" hidden></section>
     <section id="desk-brief" aria-label="今日概览" hidden></section>
     <section id="daily-desk" aria-label="盘后自动计算" hidden></section>
     <section id="auto-research" hidden>{strategy_review.panel(data.get('autoResearch'))}</section>
     <div id="desk-stock"></div>{sections}
     <footer class="note">个人记录保存在当前浏览器。更换浏览器或清理网站数据前，请先导出记录。行情截至 {day}，行业缺失时采用本机归类。</footer>
     </main><script type="application/json" id="desk-data">{web._json(data)}</script>'''
-    scripts = ('daily-change', 'decision', 'research-plan', 'decision-sim', 'trade-cost', *PANELS, 'decision-summary')
+    scripts = ('daily-change', 'pick-list', 'decision', 'research-plan', 'decision-sim', 'trade-cost', 'stock-entry',
+               'stock-account', *PANELS, 'decision-summary', 'pick-risk')
     js = '\n;\n'.join(assets.text(f'{name}.js') for name in scripts)
     css = '\n'.join(assets.text(f'{name}.css') for name in ('decision', *PANELS)
                     if (assets.DIR / f'{name}.css').is_file())
@@ -170,6 +183,11 @@ def markdown(data):
     lines = [f"# 投资决策 · {data['day']} 收盘", '', '[打开本机交互页](决策.html) · [多周期行情](发现.html) · [候选证据](明日.html)', '',
               f"可查 {len(data['stocks']):,} 只主板股票。宽度统计按连续 61 个市场交易日有效的同一组股票计算。", '',
               '[趋势研究](趋势研究.html) · [模型研究与亏损复盘](决策.html#lab) · [完整研究报告](模型研究.md) · [自动运行核对](自动运行.md)', '']
+    if world := data.get('world'):
+        lines += ['## 海外收盘与沪深 300', '', world['summary'], '']
+        for row in world['rows']:
+            lines += [f"- {row['title']}　{row.get('take', '')}　{row['detail']}"]
+        lines += ['', *world['gaps'], '', *world['sources'], '']
     if data.get('insights'):
         lines += ['## 综合研究', '']
         for key, report in data['insights'].items():

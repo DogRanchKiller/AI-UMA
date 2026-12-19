@@ -34,6 +34,11 @@ def private_jobs() -> bool:
     return HOME == ROOT or (HOME / 'private_jobs_enabled').is_file()
 
 
+def enabled(feature: str) -> bool:
+    """独立实例逐项授权，发布站点不连带开通其他业务。"""
+    return HOME == ROOT or (HOME / f'{feature}_enabled').is_file()
+
+
 def day_dir(day) -> Path:
     return DAILY / str(day)
 

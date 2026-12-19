@@ -11,7 +11,23 @@ from . import backup, brief, paper, paths
 
 
 INCOME = ('research/factor-study/income/returns.csv', 'research/factor-study/income/rolling.csv')
+RESEARCH = (
+    'scout/????-??-??/*/scan.json', 'scout/????-??-??/*/event-*.json',
+    'scout-reviews/????-??-??/s[hz]??????-????????-??????-??????.json',
+    'scout-eligibility/strategies/*/*.json', 'scout-eligibility/plans/????-??-??/*/*.json',
+    'scout-execution/confirmed.json', 'supplement-close/????-??-??.json',
+    'supplement-close/????-??-??-sources/*.json', 'supplement-close/????-??-??-sources/*.json.gz',
+    'supplement-close/????-??-??-sources/market.candidate.csv', 'supplement-close/????-??-??-sources/flow/*.csv',
+    'supplement-close/????-??-??-sources/flow/来源说明.md', 'supplement-close/????-??-??-sources/flow/raw/*.json',
+    *(f'research-evidence/????-??-??/{folder}/*.{ext}' for folder, extensions in (
+        ('context', ('csv', 'json', 'html')), ('exchange', ('json', 'meta', 'empty', 'xlsx')),
+        ('flow-check', ('json', 'json.gz', 'jsonl')), ('market', ('json', 'jsonl')),
+        ('minute', ('json', 'jsonl')), ('notice', ('json', 'sha256')),
+        ('notice/raw', ('json', 'jsonl', 'PDF', 'jpg'))) for ext in extensions),
+)
+RESEARCH_ROOTS = tuple({pattern.partition('/')[0] + '/' for pattern in RESEARCH})
 PATTERNS = (
+    *RESEARCH, 'backup-receipts/????-??-??.json',
     *backup.FILES, 'themes/????-??-??.csv', 'themes/????-??-??_blocks.csv', 'recs/????-??-??.json',
     'automation/????-??-??-noon.txt', 'automation/????-??-??-close.txt',
     'decision/????-??-??.json', 'decision/D1/plans/????-??-??.json', 'decision/D1/book/????-??-??.json',
@@ -143,7 +159,7 @@ def save(day):
     previous = max(folder.glob('????-??-??.json'), default=None)
     if previous:
         missing = _load(previous.stem).keys() - files.keys()
-        missing = sorted(p for p in missing if p in INCOME or p.startswith(('paper/', 'paper-a2/', 'decision/D1/', 'minute/20',
+        missing = sorted(p for p in missing if p in INCOME or p.startswith((*RESEARCH_ROOTS, 'paper/', 'paper-a2/', 'decision/D1/', 'minute/20',
                          'brief/', 'factors/', 'income-forward/', 'focus-forward/', 'p0-forward/', 'dialogue/events/',
                          'research/factor-study/p0/inputs-v2/', 'research/factor-study/paired/inputs/', 'research/model-lab/blind/'))
                          or p.endswith(('/midday.sha256', '/registration.json', '/registry.json', '/three-day.json', '/audit-protocol.json')))

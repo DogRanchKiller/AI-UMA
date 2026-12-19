@@ -78,6 +78,23 @@
     const [key, draft] = [code+method, drafts.get(code+method)];
     dirty = !!draft;
     const defaults = {...latest, change:'', result:'', ...draft};
+    const fresh = !latest && !draft && stocks[code];
+    if (fresh) {
+      const q = stocks[code], flow = desk.flows?.[code]?.net, report = desk.feed?.reports?.[code];
+      const news = desk.feed?.news?.[code]?.rows || [];
+      const changes = [`${day} 收盘 ${q.close} 元`,q.r20!=null && `近 20 日 ${q.r20.toFixed(2)}%`,
+        Number.isFinite(flow) && `主力净额 ${(flow/1e4).toFixed(1)} 万元`,q.industry && `行业 ${q.industry}`];
+      const risks = [q.close<q.ma20 && '收盘低于 20 日线',flow<0 && '资金净流出',!report && '财报待补',
+        !desk.feed?.news?.[code] && '公告待补',news[0]?.title && `核实公告「${news[0].title}」`];
+      defaults.reason = changes.filter(Boolean).join('，')+'。';
+      defaults.counter = [...risks.filter(Boolean),help].join('。');
+      if (desk.world) {
+        defaults.variable = '海外收盘与沪深 300';
+        defaults.observed = desk.world.rows.map(r=>r.title).join('，');
+        defaults.source = desk.world.sources[0];
+        defaults.transmission = desk.world.summary;
+      }
+    }
     const date = defaults.due || nextCheck(period);
     const text = (k, hint = '', needed = false) => `<label>${fields[k]}${needed ? ' · 必填' : ''}<textarea name="${k}" maxlength="1200" rows="2" placeholder="${esc(hint)}" ${needed ? 'required' : ''}>${esc(defaults[k])}</textarea></label>`;
     const input = (k, type='text', value=defaults[k]) => `<label>${fields[k]}<input name="${k}" type="${type}" value="${esc(value)}" ${type === 'number' ? 'step="any" min="0" inputmode="decimal"' : 'maxlength="200"'} ${k === 'due' ? 'required' : ''}></label>`;
@@ -89,6 +106,7 @@
       ${due().length ? `<details open><summary>到期复核</summary>${due().map(row).join('')}</details>` : ''}
       <div class="plan-methods" role="group" aria-label="研究方法">${methods.map(m => `<button class="more" aria-pressed="${m === method}" data-method="${m}">${m}${byMethod.has(m) ? ' · '+esc(byMethod.get(m).state) : ''}</button>`).join('')}</div>
       <div class="plan-guide"><b>${period === '事件' ? '关键事件复核' : '按'+period+'复核'}</b>　${help}</div>
+      ${fresh ? '<p class="note">已根据收盘、资金、披露和海外行情生成草稿，供复核。保存后保留当时的读数。</p>' : ''}
       <form id="plan-form">
         <div class="fields"><label>当前判断<select name="state">${select(states, defaults.state)}</select></label>${input('due','date',date)}${input('benchmark','text',defaults.benchmark ?? benchmark)}</div>
         <div class="fields">${text('reason','为什么关注，支持证据是什么？',true)}${text('counter','出现什么事实后原判断不再成立？',true)}</div>

@@ -34,11 +34,13 @@
   function account() {
     const a = d.account();
     if (!a) return `<p class="note"><a href="#journal">我的持仓</a>　${d.ledgerError ? '账本未能核算，请检查成交归因。' : '本机暂无成交记录'}</p>`;
+    const conflicts = d.ledgerConflicts();
+    if (conflicts.length) return `<p class="note"><a href="#journal">核对我的账本</a>　${esc(conflicts.join('。'))}。持仓占比与风险预算待核。</p>`;
     if (!a.positions.length) return `<p><a href="#journal">我的账本</a>　现金 ${fmt(a.cash)} 元 · 空仓</p>`;
     const heading = `<h3>我的持仓 <small><a href="#journal">持仓变化与组合风险</a></small></h3>`;
     const summary = `<p>${new Set(a.positions.map(r=>r.code)).size} 只 · 现金 ${fmt(a.cash)} 元 · ${a.equity == null ? '总资产待核' : `持仓占总资产 ${percent(100*(a.equity-a.cash)/a.equity)}`}</p>`;
-    if (cfg === defaults || a.equity == null) return heading + summary +
-      `<p class="note">${a.equity == null ? '缺收盘价，请在账本补齐。' : '未设置个人试算情景。保存概览中的假设后，可对比持仓加减一手。'}</p>`;
+    if (a.equity == null || d.ledgerIssues().length) return heading + summary +
+      `<p class="note">${esc(d.ledgerIssues().join('。'))}。请核对账本后再比较加减仓。</p>`;
     let result;
     try { result = d.accountRisk(a,cfg); }
     catch (error) { return heading + summary + `<p>试算待核：${esc(error.message)}</p>`; }
@@ -51,13 +53,34 @@
         <td>${money(p.stressLoss)}</td><td>${action(add)}${add.why.length?' · '+esc(add.why.join('、')):''}</td>
         <td>${cut ? `${cut.q} 股 · ${action(cut)}` : '无可卖股数'}</td></tr>`;
     });
-    return `${heading}${summary}<p class="note">以下套用已保存的四榜假设：计划跌 ${cfg.fall}%，压力跌 ${cfg.gap}%，单股上限 ${fmt(cfg.cap)} 元。不是原始退出条件。</p>
+    return `${heading}${summary}<p class="note">以下套用${cfg===defaults?'默认':'已保存的'}四榜假设，计划跌 ${cfg.fall}%，压力跌 ${cfg.gap}%，单股压力上限 ${fmt(cfg.cap)} 元。原始退出条件另核。</p>
       ${metrics([['持仓浮盈亏',money(total.value-total.cost)],['最大单股占净值',percent(100*Math.max(...rows.map(x=>x.before.value))/equity)],
         ['计划情景损失',money(total.plan)],['压力情景损失',money(total.stress)]])}
       <details><summary>${rows.length} 只持仓 · 资金、跌幅和加减仓对比</summary>
       ${table('持仓与试算',['股票','股数','浮盈亏','权重','主力净额','较含费成本跌 '+cfg.fall+'%','压力净损失','增一手 · 均价 / 损失','减仓 · 均价 / 损失'],line)}
       <p>按当日收盘试算，增一手包括低于成本时补仓；减仓受 T+1 和冻结量限制。均价计买费，压力净损失含本次已实现损益，负值为盈利。组合损失逐股取正再加总，不用盈利抵销。</p></details>`;
   }
+
+  d.portfolioReview = focus => {
+    const a = d.account();
+    if (!a || !focus.length) return '';
+    const rows = focus.filter(c=>stocks[c]).map(c=>{
+      try {
+        const x = stockAccount(d,c,d.read), q=stocks[c];
+        const t = entryBudget({cash:0,cap:0,budget:0,...x,shares:100});
+        const flags = [x.cost && q.close<=x.cost*.93+1e-9 && '收盘达到成本 −7% 线',
+          flow(c)<0 && '主力净流出', q.close<q.ma20 && '收在 20 日线下',
+          !feed.news[c] && '缺公告记录', !feed.reports[c] && '财报待补'].filter(Boolean);
+        const detail = x.blocked || `新增一手压力损失 ${money(t.chosen.pressure)} 元，${t.chosen.reasons.join('、')||'在试算额度内'}。情景上限 ${t.max} 股`;
+        return `<div>${link(c)}　${esc(x.holding)}<p>${esc(detail)}。</p>
+          ${d.supplement?.prices[c]?`<p>${esc(supplementalMark(d.supplement,c,x.qty))}</p>`:''}
+          <p class="note">${flags.length ? esc(flags.join('，'))+'。' : ''}${esc(x.notes.join('。'))}。</p>
+          <a href="#risk/${c}">核对组合约束</a>　<a href="个股分析.html#${c}">个股试算</a></div>`;
+      } catch (e) { return `<p>${link(c)}　${esc(e.message)}</p>`; }
+    });
+    return `<details class="brief-watch" id="portfolio-review" ${rows.length<=3?'open':''}><summary>持仓与关注试算 · ${rows.length} 只 · ${d.day} 收盘</summary>
+      <p class="note">逐只独立试算，额度不能相加。未确认委托和操作时间，不能据此认定可交易。</p>${rows.join('')}</details>`;
+  };
 
   d.dailyRisk = c => {
     let batch;

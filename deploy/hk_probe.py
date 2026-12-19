@@ -28,6 +28,10 @@ def success(key, due, data, wealth, wx):
         if (r['job'] != job or type(r['code']) is not int or r['code'] != 0
                 or not due <= start < due + timedelta(minutes=1) or end < start):
             return None
+        if key == '05':
+            report = json.loads((data/'automation/latest.json').read_bytes())
+            if (report['day'] != day or not report['checks'] or not all(c['ok'] is True for c in report['checks'].values())):
+                return None
         return end
     if key == '07':
         folder = data/'daily'/day
@@ -73,16 +77,13 @@ def collect(plan, data, wealth, wx):
 
 
 if __name__ == '__main__':
-    from hk_runtime import ACTIVE, FORMAL, NOW, OLD, ROOT, START
-
-    formal = (FORMAL/'publish_enabled').is_file()
-    home = OLD if NOW.date() < START else FORMAL if formal else ACTIVE
-    os.environ['ASHARE_HOME'] = str(home)
+    from hk_runtime import ROOT, current_home
     sys.path.insert(0, str(ROOT/'app'))
+    home = current_home()
+    os.environ['ASHARE_HOME'] = str(home)
     data = home/'data'
-    base = ROOT/'feed/data' if str(NOW.date()) == '2026-12-18' else data
     plan = json.loads(sys.argv[1])
-    records = collect(plan, data, base/'acceptance/wealth/W02/hongkong', Path.home()/'.ashare-wechat')
+    records = collect(plan, data, data/'acceptance/wealth/W02/hongkong', Path.home()/'.ashare-wechat')
     now = datetime.now(BJ).isoformat()
     records['00'] = [now, now]
     print(json.dumps(records))

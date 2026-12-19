@@ -23,6 +23,10 @@ function page(stocks = {[code]:stock}, market = dates) {
   const document = {getElementById:id => id==='risk'?risk:root, addEventListener(){}};
   vm.runInNewContext(sizing, {document,window:{desk}});
   vm.runInNewContext(source, {document,window:{desk,confirm:()=>true}});
+  if (!store.has('journal')) {
+    assert.equal(desk.ledgerIssues()[0], '尚无可核入金记录');
+    assert.equal(desk.ledgerConflicts().length, 0);
+  }
   const click = (journal, value = '') => root.onclick({target:{closest:() => ({dataset:{journal},value})}});
   return {click, html:() => root.innerHTML, account:() => structuredClone(desk.account()),
     risk:()=>desk.accountRisk(desk.account(),{fall:7,gap:10,cap:400}),

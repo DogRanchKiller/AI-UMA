@@ -143,6 +143,7 @@ def test_small_pool_and_audit(market, site, monkeypatch, price, stop):
     cfg.parent.mkdir(parents=True)
     cfg.write_text('---\nmodel: test-a2\n---\n')
     monkeypatch.setattr(paths, 'ROOT', site)
+    monkeypatch.setattr(paths, 'HOME', site)
     data = proposal(top5=[B,C,D,E,A])
     data['buys'][0].update(max_price=price, stop=stop)
     assert '单子收下了' in submit(site, data)

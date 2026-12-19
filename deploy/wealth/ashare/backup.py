@@ -1,10 +1,11 @@
 """仅备份每日复盘的公开行情数据和用户点评到指定私库。"""
 import filecmp
+import hashlib
 import json
 import re
 import shutil
 import subprocess
-from datetime import date
+from datetime import date, datetime
 from functools import partial
 from pathlib import Path
 
@@ -28,7 +29,7 @@ def _paper_files():
 
 
 def sync_paper(log, folder='paper'):
-    if not paths.PUSH_ENABLED or not (paths.DATA / 'backup_enabled').is_file():
+    if not paths.enabled('backup') or not (paths.DATA / 'backup_enabled').is_file():
         return {'pushed': False, 'commit': None, 'error': '没开备份'}
     repo = paths.DATA / 'backup'
     git = partial(online._git, cwd=repo)
@@ -70,8 +71,38 @@ def sync_paper(log, folder='paper'):
         return {'pushed': False, 'commit': commit, 'error': error}
 
 
+def _daily_hashes(day):
+    files = [p for p in paths.day_dir(day).glob('*') if p.name in DAILY]
+    files.append(paths.DATA/'brief'/f'{day}.json')
+    return {p.relative_to(paths.DATA).as_posix():hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in files if p.is_file() and p.resolve()==p.absolute()}
+
+
+def check_receipt(day):
+    repo = paths.DATA/'backup'
+    try:
+        proof = json.loads((paths.DATA/'backup-receipts'/f'{day}.json').read_bytes())
+        files = _daily_hashes(day)
+        if (proof['day'] != str(day) or proof['files'] != files or proof['pushed'] is not True or f'brief/{day}.json' not in files
+                or not all(f'daily/{day}/{name}' in files for name in ('market.csv','picks.csv','summary.json'))):
+            return False, '备份日期或原件摘要不符'
+        commit = proof['commit']
+        if not re.fullmatch('[0-9a-f]{40}',commit):
+            return False, '备份提交号无效'
+        git = partial(online._git,cwd=repo)
+        online._check_remote(git,REMOTE)
+        tip = git('rev-parse','refs/remotes/origin/main').stdout.strip()
+        git('merge-base','--is-ancestor',commit,tip)
+        online._verify_files(commit,files,repo=repo)
+        if tip != commit:
+            online._verify_files(tip,files,repo=repo)
+        return True, f'{day} 推送回执 {commit[:12]}，核对 {len(files)} 份日档'
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return False, '未核实推送回执和对应提交'
+
+
 def sync(log, day=None, *, note=False):
-    if not paths.PUSH_ENABLED:
+    if not paths.enabled('backup'):
         return
     repo = paths.DATA / 'backup'
     if not (paths.DATA / 'backup_enabled').is_file():
@@ -128,18 +159,28 @@ def sync(log, day=None, *, note=False):
         if note or day is not None:
             online._check_index(git, added)
             for i in range(0,len(added),100):
-                git('add','--',*added[i:i+100])
+                git('-c','core.autocrlf=false','add','--',*added[i:i+100])
+            if not note:
+                originals = [name for name in added if name.startswith(f'daily/{day}/') or name==f'brief/{day}.json']
+                if originals:
+                    git('-c','core.autocrlf=false','add','--renormalize','--',*originals)
             online._check_index(git, added)
             if git('diff','--cached','--quiet',check=False).returncode:
                 git('commit', '-q', '-m', message)
-        if day is not None and not note:
-            pending.unlink(missing_ok=True)
         if git('rev-parse','--verify','--quiet','refs/heads/main',check=False).returncode:
             return
         ref = 'refs/remotes/origin/main'
-        if git('rev-parse','--verify','--quiet',ref,check=False).returncode == 0 and not git('rev-list','-1',ref+'..main').stdout.strip():
+        if day is None and git('rev-parse','--verify','--quiet',ref,check=False).returncode == 0 and not git('rev-list','-1',ref+'..main').stdout.strip():
             return
-        online._push(git, repo, True)
+        commit = online._push(git,repo,True,receipt=True)
+        if day is not None and not note:
+            from .daily import _write_text
+            hashes = _daily_hashes(day)
+            if hashes:
+                online._verify_files(commit,hashes,repo=repo)
+            proof = dict(day=str(day),commit=commit,files=hashes,pushed=True,at=datetime.now().isoformat(timespec='seconds'))
+            _write_text(json.dumps(proof),paths.DATA/'backup-receipts'/f'{day}.json')
+            pending.unlink(missing_ok=True)
         result, msg = 'ok','每日数据已备份'
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         result, msg = 'error',f'每日备份失败：{exc}'

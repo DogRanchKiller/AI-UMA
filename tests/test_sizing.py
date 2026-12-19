@@ -104,7 +104,8 @@ assert.equal(Object.keys(data).length,0);
 
 def test_report_scenarios_and_draft():
     run(r'''
-assert.match(result(),/上限 0 股/);
+assert.match(result(),/一手假设需 1,227.01 元.*96.59 \/ 132.57 元.*个人上限待核/);
+assert.doesNotMatch(result()+total(),/已持 0 股|上限 0 股|20,000.00/);
 account('cash',3456); input('entry',15);
 const snapshot=JSON.stringify(data);
 click('start');
@@ -164,6 +165,11 @@ def test_account_copy_concentration_and_correlation():
 const acc={positions:[{code:b,qty:100,price:5.92,fee:5.01,date:day}],cash:9408,equity:10000,peak:11000};
 desk.account=()=>acc; click('account');
 account('fall',7); account('gap',10); input('risk',500); input('driver','能源'); input('driver','能源',b);
+assert.match(result(),/上限 0 股.*回撤暂停.*单笔计划超限/);
+account('stop',12); account('peak',10000); assert.match(result(),/回撤暂停/);
+assert.equal(acc.peak,11000);
+acc.peak=10000; events['desk:ledger']();
+input('exit',11.83);
 account('sector',150); assert.match(result(),/上限 100 股/);
 account('theme',100); assert.match(result(),/上限 0 股/); assert.match(result(),/驱动超限/);
 account('theme',150); assert.match(total(),/驱动 · 能源 2/); assert.match(total(),/10 1.00 2/);
@@ -172,13 +178,114 @@ assert.match(total(),/驱动 · 能源 累计跌 15% 272.10/);
 assert.match(total(),/组合波动与压力情景 · 10\/10 个可比日/);
 stocks[b].series[3]=null; input('risk',501); assert.match(total(),/8 — 1/);
 assert.match(total(),/组合波动与压力情景 · 8\/10 个可比日 组合日波动 —/);
-account('stop',9); assert.match(result(),/回撤暂停/);
+account('peak',11000); account('stop',9); assert.match(result(),/回撤暂停/);
 account('resume',5); account('paused',true); account('peak',10700); assert.match(result(),/上限 0 股/);
-account('peak',10200); assert.match(result(),/上限 100 股/);
+account('peak',10200); assert.match(result(),/上限 0 股.*恢复须本人确认/);
+account('paused',false); assert.match(result(),/上限 100 股/);
 account('keep',9400); assert.match(result(),/可用现金不足/);
-assert.equal(data.sizing,undefined); assert.equal(acc.peak,11000);
+assert.equal(data.sizing,undefined); assert.equal(acc.peak,10000);
 click('restore'); assert.match(result(),/未填现金/);
 acc.positions[0].date='2026-12-10'; acc.pending={[b]:100}; select(b); click('account');
 assert.match(result(),/待卖 100 · 可再卖 0/);
 input('side','sell'); input('qty',100); assert.match(result(),/本次按未卖出算/);
+''')
+
+
+def test_automatic_ledger_reprices_without_reusing_generated_fields():
+    run(r'''
+const acc={positions:[{code:b,qty:100,price:3,fee:5,date:dates[0]}],cash:19400,equity:20000,
+  peak:20000,marks:{[b]:6},pending:{[b]:100}};
+desk.account=()=>acc;
+data.plans=[{code:a,day,asof:day,method:'波段趋势',entry:12,exit:11.5,risk:65,state:'未触发'},
+  {code:b,day,asof:day,method:'持有',exit:5.2,state:'持有中'}];
+data.batch={cash:99999,fall:5,gap:10,cap:200};
+events['desk:view']({detail:'risk'});
+assert.match(result(),/未触发.*计划价 12.00.*11.50 \/ 10.80/);
+assert.match(result(),/账本现金 19,400.00 账本净资产 20,000.00 .*组合已有风险 85.27/);
+assert.match(result(),/上限 100 股/);
+assert.doesNotMatch(result()+total(),/99,999/);
+desk.ledgerConflicts=()=>['持仓收盘缺失或与账本冲突'];
+events['desk:ledger']();
+assert.match(node.innerHTML,/账本冲突.*风险预算待核/);
+assert.doesNotMatch(node.innerHTML,/20,000\.00|85\.27|上限 100 股/);
+desk.ledgerConflicts=()=>[];
+events['desk:ledger']();
+assert.match(result(),/账本净资产 20,000\.00 .*组合已有风险 85.27/);
+input('entry',11.9); input('risk',1000); input('qty',100);
+assert.match(result(),/手填价 11.90.*单股累计 1.5% 最多 65.00 元/);
+select(b); assert.match(result(),/账本收盘 6.00.*本股已有风险 85.27/);
+assert.match(result(),/已持 100 股.*待卖 100 · 可再卖 0/);
+assert.equal(acc.positions[0].qty,100);
+acc.marks[b]=6.2; acc.cash=19380; acc.pending={}; events['desk:ledger']();
+assert.match(result(),/账本收盘 6.20.*组合已有风险 105.27.*待卖 0 · 可再卖 100/);
+select(a); assert.match(result(),/手填价 11.90.*试买 100 股/);
+input('entry',''); data.plans.push({...data.plans[0],state:'已失效'});
+events['desk:view']({detail:'risk'}); assert.match(result(),/页面收盘 12.22.*11.61 \/ 11.00/);
+assert.equal(data.sizing,undefined);
+desk.account=()=>null; events['desk:ledger']();
+assert.match(result(),/个人上限待核/); assert.doesNotMatch(result()+total(),/19,380|105.27|已持 100/);
+''')
+
+
+def test_automatic_budget_counts_existing_risk_and_rejects_unverified_inputs():
+    run(r'''
+const acc={positions:[{code:b,qty:1000,price:2,fee:5,date:day}],cash:14080,equity:20000,peak:20000};
+desk.account=()=>acc; boot();
+assert.match(result(),/组合已有风险 417.82.*上限 0 股.*组合计划超限/);
+select(b); assert.match(result(),/单股累计超限/);
+acc.positions=[]; acc.cash=20000; acc.peak=null; events['desk:ledger']();
+assert.match(result(),/上限 0 股.*回撤未核/);
+acc.peak=20000; acc.equity=acc.cash=18600; events['desk:ledger']();
+assert.match(result(),/上限 0 股.*回撤暂停/);
+acc.equity=acc.cash=20000; events['desk:ledger']();
+assert.match(result(),/上限 200 股/);
+input('risk',0); assert.match(result(),/上限 0 股.*单股计划超限/);
+input('risk',''); input('exit',5.92); assert.match(result(),/上限 0 股.*计划退出价须低于/);
+''')
+
+
+def test_only_current_single_plan_is_used_automatically():
+    run(r'''
+const p={code:a,day,asof:day,method:'趋势',entry:10,exit:9,risk:22,due:'2026-12-14'};
+for (const [list,reason] of [
+  [[{...p,day:dates[0]}],/非同日行情/],
+  [[{...p,due:'2026-12-13'}],/到期待核/],
+  [[{...p,due:'2026-12-12'}],/到期待核/],
+  [[p,{...p,method:'成长'}],/多份计划/],
+  [[p,{code:a,day,method:'成长'}],/多份计划/],
+  [[p,{...p,state:'已结束'}],/无对应计划/]
+]) {
+  data.plans=list; events['desk:view']({detail:'risk'});
+  assert.match(result(),reason);
+  assert.match(result(),/页面收盘 12.22.*11.36 \/ 11.00/);
+  assert.doesNotMatch(node.innerHTML,/data-key="risk"[^>]*value="22"/);
+}
+data.plans=[p,{...p,method:'成长',state:'已失效'}]; events['desk:view']({detail:'risk'});
+assert.match(result(),/计划价 10.00.*9.00 \/ 9.00/);
+assert.equal(data.sizing,undefined);
+''')
+
+
+def test_ledger_issues_stop_new_risk_and_keep_draft_separate():
+    run(r'''
+account('cash',5432); input('entry',19); click('lot'); input('qty',100,0);
+const draft=JSON.stringify(data.sizing);
+const acc={positions:[],cash:20000,equity:20000,peak:20000};
+desk.account=()=>acc;
+let issues=['曾触及 7% 回撤暂停线，恢复须本人确认','对账有差异','净值或历史回撤待核'];
+desk.ledgerIssues=()=>issues;
+boot();
+assert.match(result(),/页面收盘 12.22.*上限 0 股.*曾触及 7%.*对账有差异.*历史回撤待核/);
+assert.doesNotMatch(result()+total(),/5,432.00|已持 100 股|19.00 元/);
+input('qty',0); assert.match(result(),/暂停新增额度.*对账有差异/);
+input('qty',''); input('entry',12); input('risk',1000); account('cash',80000);
+assert.match(result(),/上限 0 股.*对账有差异/);
+assert.equal(JSON.stringify(data.sizing),draft); assert.equal(acc.cash,20000);
+issues=[]; events['desk:ledger']();
+assert.match(result(),/手填价 12.00.*上限 100 股/);
+assert.match(total(),/账面现金 20,000.00/);
+click('restore'); assert.match(result(),/手填价 19.00.*已持 100 股/);
+assert.match(total(),/账面现金 5,432.00/);
+events['desk:ledger'](); assert.match(total(),/账面现金 5,432.00/);
+assert.equal(JSON.stringify(data.sizing),draft);
 ''')

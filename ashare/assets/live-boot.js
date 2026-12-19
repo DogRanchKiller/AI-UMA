@@ -282,9 +282,10 @@ const pageLoads = new Map();
 let pageIndex = null;
 
 function viewName() {
-  const m = /^#v=(.+)$/.exec(location.hash);
+  const m = /^#v=([^&]+)/.exec(location.hash);
   let v = '盘中';
   try { if (m) v = decodeURIComponent(m[1]); } catch (e) { /* 手改坏的网址：回到盘中 */ }
+  if (S.data?.recoveredDay && ['决策','AI研究','事后复盘'].includes(v)) return v;
   if (CFG.online && S.data?.lists?.some(r => 'pct' in r)) {
     if (!location.hash) return '总览';
     if (['总览','资产','AI助手','消息','完整复盘','完整发现','完整个股分析'].includes(v)) return v;
@@ -398,6 +399,9 @@ async function route() {
     if (a.dataset.v === v) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   });
   const view = $('view'), f = $('view-f'), msg = $('view-msg');
+  const list = /&list=(\d{4}-\d\d-\d\d\/(?:picks|replay))$/.exec(location.hash)?.[1];
+  if (f.dataset?.destination && f.dataset.destination!==v) delete f.dataset.fragment;
+  if (list && ['决策','AI研究'].includes(v)) f.dataset.fragment = list;
   const quick = CFG.online && S.data?.lists?.some(r => 'pct' in r) &&
     ['总览','资产','复盘','AI助手','消息','发现','个股分析'].includes(target) && !(target === '个股分析' && f.dataset.stock);
   if (CFG.online) {
@@ -416,6 +420,11 @@ async function route() {
   if (v === '盘中') { briefView(); return; }
   if (S.view === v && !S.pagesStale && !f.hidden) {
     if (v === '个股分析' && f.dataset.stock) f.contentWindow.dispatchEvent(new Event('hashchange'));
+    if (f.dataset?.fragment) {
+      f.contentWindow.location.hash = f.dataset.fragment;
+      delete f.dataset.fragment;
+      delete f.dataset.destination;
+    }
     return;
   }
   // iframe 里的页面自带栏目，显示时铺满窗口；取数中或取不到时让出外层的栏目，好切到别处
@@ -457,8 +466,44 @@ async function route() {
 if (CFG.online) {
   // 存档的复盘等页面可能早于新增栏目。只给嵌入页补缺少的入口和图标。
   $('view-f').addEventListener('load', () => {
-    const nav = $('view-f').contentDocument.querySelector('.site .views');
+    const frame = $('view-f'), doc = frame.contentDocument;
+    const nav = doc.querySelector('.site .views');
     if (!nav) return;
+    if (S.data?.recoveredDay && ['决策','AI研究','事后复盘','复盘'].includes(S.view)) {
+      const routes = {最新:'完整复盘',决策:'决策',AI研究:'AI研究',个股分析:'个股分析',发现:'完整发现',历史:'历史',盘中:'盘中',模拟:'模拟',
+        [S.data.recoveredDay+'-事后复盘']:'事后复盘'};
+      // srcdoc 中普通相对链接会在子框里重新打开站点。页内路由只改子框的 hash。
+      doc.addEventListener('click', e => {
+        const a = e.target.closest('a[href]');
+        if (!a || a.dataset.v) return;
+        const [file, hash] = a.getAttribute('href').split('#'), name = file.replace(/\.html$/, '');
+        if (!file && ['决策','AI研究'].includes(S.view)) {
+          e.preventDefault();
+          frame.contentWindow.location.hash = hash || '';
+        } else if (Object.hasOwn(routes, name)) {
+          e.preventDefault();
+          if (hash && name === '个股分析') frame.dataset.stock = hash;
+          else if (hash && name !== '盘中') {
+            frame.dataset.fragment = hash;
+            frame.dataset.destination = routes[name].replace(/^完整/,'');
+          }
+          const list = /^\d{4}-\d\d-\d\d\/(picks|replay)$/.test(hash) ? '&list='+hash : '';
+          location.hash = '#v=' + routes[name] + list;
+        }
+      });
+      doc.getElementById('study-link')?.remove();
+      for (const a of doc.querySelectorAll('.top a[href="趋势研究.html"], .top a[href="自动运行.html"]')) {
+        if (a.previousSibling?.nodeType === 3) a.previousSibling.textContent = a.previousSibling.textContent.replace(/ · $/, '');
+        a.remove();
+      }
+    }
+    if (frame.dataset.fragment) {
+      const hash = frame.dataset.fragment;
+      delete frame.dataset.fragment;
+      delete frame.dataset.destination;
+      if (['事后复盘','复盘'].includes(S.view)) doc.getElementById(hash)?.scrollIntoView();
+      else frame.contentWindow.location.hash = hash;
+    }
     if (S.data?.lists?.some(r => 'pct' in r)) twilight.connect(nav.ownerDocument, S.view);
     for (const a of viewLinks) {
       if (nav.querySelector(`[data-v="${a.dataset.v}"]`)) continue;

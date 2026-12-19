@@ -302,8 +302,14 @@ def test_private_backup_allowlist_gate_and_pending(tmp_path, monkeypatch):
         calls.append(args)
         if args[0]=='init': (kw['cwd']/'.git').mkdir()
         code=int(args[0]=='diff' or args[-1]=='refs/remotes/origin/main')
+        if args[0]=='rev-parse' and args[-1]=='refs/heads/main':
+            return CompletedProcess(args,0,'a'*40,'')
         return CompletedProcess(args,code,backup.REMOTE if args[0]=='remote' else '', '')
     monkeypatch.setattr(online,'_git',git)
+    def verify(commit,hashes,*,repo):
+        assert commit=='a'*40 and repo==tmp_path/'backup'
+        assert list(hashes)==['daily/2026-12-04/market.csv']
+    monkeypatch.setattr(online,'_verify_files',verify)
     backup.sync(print,'2026-12-04'); assert not calls
     (tmp_path/'backup_enabled').touch();(tmp_path/'notes.json').write_text('{}');(tmp_path/'site_key.json').touch()
     (tmp_path/'frozen_impl.json').write_bytes(b'{"test":true}')

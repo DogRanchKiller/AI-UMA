@@ -63,6 +63,11 @@ function show(code) {
   const m = CARDS[code];
   if (!m) return;
   const k = m.k;
+  const study = document.getElementById('card-review');
+  if (study) {
+    study.hidden = !document.querySelector(`#l-all tr[data-code="${code}"]`);
+    study.href = `AI研究.html#${study.dataset.day}/${code}`;
+  }
   const stock = document.getElementById('card-stock');
   if (stock && document.querySelector('.views a[data-v="个股分析"]')) {
     stock.hidden = false;

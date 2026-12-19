@@ -59,6 +59,9 @@ def test_seal_trial_resume_and_submit_once(market,site,monkeypatch,job):
     assert '已有隔离' in evening.run(job)
     assert deadlines.order_status(DAY,job) == deadlines._NO_ORDER
     monkeypatch.setattr(paths,'PUSH_ENABLED',True)
+    assert '已有隔离' in evening.run(job)
+    (site/'paper_enabled').touch()
+    monkeypatch.setattr(paths,'PUSH_ENABLED',False)
     with monkeypatch.context() as m:
         m.setattr(paper,'order',lambda *a,**kw: (_ for _ in ()).throw(InterruptedError()))
         with pytest.raises(InterruptedError):

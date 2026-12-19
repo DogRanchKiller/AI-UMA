@@ -15,7 +15,7 @@ STATUS_TASKS = (('auction', '竞价对照', '交易日 9:26'), ('midday', '午�
                 ('online', '线上页推送', '每次更新后'), ('backup', '数据备份', '盘后复盘之后'),
                 ('checkup', '体检和规则实验', '手动'),
                 ('live', '重出盘中页', '手动'), ('backfill', '补历史复盘', '手动'))
-STATUS_TEXT = {'ok': ('完成', 'ok'), 'skip': ('跳过', 'skip'), 'error': ('出错', 'err')}
+STATUS_TEXT = {'ok': ('完成', 'ok'), 'skip': ('跳过', 'skip'), 'error': ('出错', 'err'), 'pending': ('待发布','skip')}
 
 
 def _status(status: dict) -> str:
@@ -52,13 +52,13 @@ def _slots(slots: dict | None) -> str:
     for r in slots['rows']:
         cells = ''.join(f'<td><span class="st {r[k]["state"]}">{_e(r[k]["text"])}</span>'
                         + (f'<small>{_e(r[k]["note"])}</small>' if r[k]['note'] else '') + '</td>' for k, _, _ in SLOT_COLS)
-        trs.append(f'<tr><td class="name">{_md(r["day"])}</td>{cells}</tr>')
+        trs.append(f'<tr data-day="{_e(r["day"])}"><td class="name">{_md(r["day"])}</td>{cells}</tr>')
     since = slots.get('since')
     old = not since or any(r['day'] < since for r in slots['rows'])
     return (f'<div class="tbl status-t slots"><table><thead><tr><th scope="col" class="name">交易日</th>{head}</tr></thead>'
             f'<tbody>{"".join(trs)}</tbody></table></div>'
             '<p class="note">「有」= 这一档的数存下来了，后面是存下的时刻。竞价只能在 9:25–9:30、午间只能在 11:30–13:00 取，'
-            '过了补不回来；盘后晚上或第二天开机会补。'
+            '过了补不回来。表格是生成时的快照。2026-12-18 起定时任务已停用，需手动刷新。'
             + ((f'{since[5:]} 以前' if since else '现在') + '还没有运行记录，只看文件在不在。' if old else '') + '</p>')
 
 
@@ -410,4 +410,16 @@ def history_page(rows: list[dict], status: dict, generated: datetime, themes_ok:
                      '蓝为正常，黄为注意，红为断线，灰为未使用'),
             _section('status', '运行状态', _slots(slots) + _status(status or {}))]
     return _doc('历史和运行状态', nav('历史', toc=HISTORY_TOC) + '<main class="wrap hist-wrap">\n' + '\n'.join(body) + '\n</main>\n'
-                + viz.tag())
+                + viz.tag(), '''(() => {
+  const now = new Date(Date.now()+8*3600e3).toISOString().slice(0,16);
+  const ends = ['09:30','13:00','15:40'];
+  document.querySelectorAll('.slots tr[data-day]').forEach(row => {
+    row.querySelectorAll('td:not(.name)').forEach((cell,i) => {
+      const label = cell.querySelector('.st.none');
+      if (label && row.dataset.day+'T'+ends[i] <= now) {
+        label.textContent = '快照已过期';
+        label.className = 'st skip';
+      }
+    });
+  });
+})();''')

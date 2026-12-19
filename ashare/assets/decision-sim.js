@@ -124,7 +124,7 @@
       <h3>${date} 开盘 <small>${orders?orders+' 笔预案 · 仅限这次开盘':s.issue?'暂停执行':'没有新指令'}</small></h3>
       ${main.map(r=>detail(r)).join('')}
       ${portfolio()}
-      <p><a href="盘中.html#watch">盘中核验</a>　<a href="历史.html#mine">回看两版计划</a>　<a href="#journal">D1 成交与未成交</a></p>
+      <p>${window.top === window ? '<a href="盘中.html#watch">盘中核验</a>　<a href="历史.html#mine">回看两版计划</a>' : '盘中核验与两版计划回看仅限本机'}　<a href="#journal">D1 成交与未成交</a></p>
       <details id="sim-screen"><summary>筛选依据 · 等待 ${p.counts['等待']||0} 只 · 待核 ${p.counts['待核']||0} 只</summary>
         <p>${esc(market.note)}。${market.sector?'当日行业涨幅中位数前三：'+esc(market.sector)+'。':''}</p>
         <p>扫描 ${Object.keys(p.scan).length+rows.filter(r=>r.close).length} 只，逐项复核 ${rows.length} 只。另有 ${p.outside} 只触发量价条件，未入围补数。${esc(p.funds.join('；'))}。指数仅观察。</p>

@@ -72,6 +72,37 @@ def changes(root, base):
     return {line.split('\t',2)[-1] for line in tracked.split('\0') if line} | (set(added.split('\0')) - {''})
 
 
+def snapshot(root, dest):
+    """按工作区实际字节封存可重建三棵程序树的源码，包括未跟踪的新文件。"""
+    names = set(source_files(root))
+    names.update('deploy/wealth/'+rel for rel in source_files(root/'deploy/wealth'))
+    for pattern in ('deploy/*.py', 'deploy/runtime-versions.txt', 'deploy/reader/preopen.html', 'docs/*.md'):
+        names.update(p.relative_to(root).as_posix() for p in root.glob(pattern))
+    listed = git(root, 'ls-files', '-co', '-z', '--exclude-standard', '--', 'ashare', 'scripts', 'tests', 'deploy')
+    missing = set(listed.split('\0')) - names - {''}
+    if missing:
+        raise ValueError(f'源码清单漏项或源文件缺失：{sorted(missing)}')
+    if os.path.lexists(dest):
+        raise ValueError('封存请使用全新目录')
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        tree = Path(tmp)/'source'
+        expected = {}
+        for rel in sorted(names):
+            src = root/rel
+            if src.resolve() != src or not src.is_file():
+                raise ValueError(f'封存源不是普通文件：{rel}')
+            target = tree/rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, target)
+            expected[rel] = digest(src)
+        if files(tree) != expected or any(digest(root/n) != h for n,h in expected.items()):
+            raise ValueError('封存期间源码有变化')
+        write(Path(tmp)/'manifest.json', dict(base=git(root,'rev-parse','HEAD'), files=expected, version=key(expected)))
+        Path(tmp).rename(dest)
+    print('已封存',len(expected),'份源码和资源',key(expected))
+
+
 def new_tree(root, name):
     if not re.fullmatch('[a-z][a-z0-9-]{0,47}', name):
         raise ValueError('工作树名称用小写英文、数字和短横线')
@@ -388,6 +419,7 @@ def main():
     sub = parser.add_subparsers(dest='cmd',required=True)
     sub.add_parser('status', help='本机版本、工作树冲突和已验版本').add_argument('--remote',action='store_true')
     sub.add_parser('new',help='新建独立开发树').add_argument('name')
+    sub.add_parser('snapshot',help='封存当前工作区的三端构建源码及摘要').add_argument('target',type=Path)
     init = sub.add_parser('init',help='从已核验的非个人日终恢复目录初始化')
     init.add_argument('snapshot',type=Path)
     init.add_argument('sha256')
@@ -406,6 +438,8 @@ def main():
         status(root, store, args.remote)
     elif args.cmd == 'new':
         new_tree(root, args.name)
+    elif args.cmd == 'snapshot':
+        snapshot(root, args.target.absolute())
     elif args.cmd == 'init':
         store.parent.mkdir(exist_ok=True)
         initialize(store, args.snapshot, args.sha256)

@@ -56,6 +56,7 @@ def test_review_uses_requested_relay_and_records_only_public_settings(endpoint, 
     monkeypatch.setattr(paths,'PUSH_ENABLED',False)
     monkeypatch.setattr(paths,'DATA',tmp_path/'data')
     (tmp_path/'private_jobs_enabled').touch()
+    (tmp_path/'relay_enabled').touch()
     monkeypatch.setattr(paper,'_now',lambda:datetime.fromisoformat(day+'T21:37:40+08:00'))
     packet = review._packets({'b'*16:dict(date=day,horizon=3,facts={'vx':1.5})})['analyst']
     paper._write(paths.DATA/'research/model-lab/blind'/day/'analyst.json',packet)
@@ -159,12 +160,13 @@ def test_scheduled_close_only_current_session_and_retry_after_failure(endpoint, 
     automation.run('close',now)
     automation._note.assert_called_once_with(day,'close')
     relay._save('fixture-credential',relay.settings())
+    (tmp_path/'relay_enabled').touch()
     with pytest.raises(ValueError,match='收盘批次'):
         automation.run('close',now)
     monkeypatch.setattr(automation,'_text',lambda d,slot:'主板盘面' if d == day else '')
-    with monkeypatch.context() as m:
-        m.setattr(paths,'PUSH_ENABLED',False)
-        automation.run('close',now)
+    (tmp_path/'relay_enabled').unlink()
+    automation.run('close',now)
+    (tmp_path/'relay_enabled').touch()
     endpoint.assert_not_called()
     reply = endpoint.return_value.getresponse.return_value
     reply.status = 503

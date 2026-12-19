@@ -20,7 +20,7 @@ from time import monotonic
 import numpy as np
 import pandas as pd
 
-from . import board, paths
+from . import board, exchange_calendar, paths
 from .net import repair_deadline
 
 COLS = ['date', 'code', 'open', 'high', 'low', 'close', 'preclose', 'volume', 'amount', 'adj']
@@ -98,7 +98,13 @@ def upsert(df: pd.DataFrame, new: pd.DataFrame, *, calendar=(), traded=None) -> 
     out.loc[stale, 'adj'] = np.nan
     out = out.reset_index(drop=True)
     adj = out['adj'].to_numpy(float).copy()
-    market_gaps = set(map(str, calendar)) - set(out['date'])
+    sessions = set(map(str, calendar))
+    # 指数日线也会漏中间交易日。用交易所日历补齐核对区间，个股停牌仍看成交证据。
+    if sessions:
+        begin = date.fromisoformat(min(sessions))
+        end = date.fromisoformat(max(max(sessions), new.date.max()))
+        sessions.update(map(str, exchange_calendar.confirmed_sessions(begin, end)))
+    market_gaps = sessions - set(out['date'])
     # 不用 groupby.apply：只有一只股票时 pandas 会把返回的 Series 摊成一行，赋值全变 NaN
     for code, idx in out.groupby('code').indices.items():
         if code in first_new.index:

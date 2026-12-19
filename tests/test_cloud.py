@@ -44,6 +44,8 @@ def test_pack_then_verify_from_extracted_app(trial, monkeypatch):
         file.parent.mkdir(parents=True, exist_ok=True)
         file.touch()
     personal = ('data/minute/watch.txt', 'data/minute/2026-12-11/slots/0930.json',
+                'data/scout/2026-12-14/v1/scan.json', 'data/research-evidence/2026-12-14/notice/raw/123.PDF',
+                'data/scout-eligibility/plans/2026-12-14/v1/test.json', 'data/supplement-close/2026-12-14.json',
                 'data/user_picks/receipts.jsonl', '复盘/分钟核对.md', '复盘/因子研究.html')
     for rel in personal:
         (trial / rel).parent.mkdir(parents=True, exist_ok=True)

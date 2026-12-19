@@ -45,6 +45,23 @@ def _amount(value):
     return '—' if value is None else f'{value:,.2f}'
 
 
+def order_evidence(root, signal):
+    """调用方先核资料包和订单，推送凭证另列，远端受理时刻另核。"""
+    action = '已交单'
+    try:
+        order = paper._read(root/'orders'/f'{signal}.json')
+        action = '主动无委托' if order['order']['action'] == 'none' else '有委托'
+        proof = paper._read(root/'orders'/f'{signal}.receipt.json')
+        received = datetime.fromisoformat(order['received_at'])
+        stamp = datetime.fromisoformat(proof['local_time'])
+        if (proof['pushed'] is True and proof.get('commit') and received <= stamp
+                and stamp < datetime.fromisoformat(signal+'T19:00:00+08:00')):
+            return action+'，截止前有本地推送回执'
+        return action+'，推送结果或回执时间待核'
+    except ERRORS:
+        return action+'，交单回执缺失或异常，待核'
+
+
 def _paper(name, day, frame):
     with paper._account_dir(name):
         root = paths.PAPER
@@ -71,13 +88,26 @@ def _paper(name, day, frame):
             raise ValueError('成交、净值或基准与原包重放不符')
         if name == 'A2' and ledger['ranking_extra'] != paper._ranking_extra(nights, packs, days, lookup, account, discarded):
             raise ValueError('剔除连板基准不符')
-    if any(deadlines.order_status(r['order']['signal_day'], name) for r in records):
-        raise ValueError('收单时刻或原单校验异常')
+    evidence = []
+    for signal, target in zip([account['start'], *days], days):
+        issue = deadlines.order_status(signal, name)
+        if target in orders:
+            if issue:
+                raise ValueError(f'{signal} 收单时刻或原单校验异常')
+            status = order_evidence(root, signal)
+        elif issue in (deadlines._NO_PACK, deadlines._NO_ORDER):
+            status = '缺单，' + ('无资料包' if issue == deadlines._NO_PACK else '已封包')
+        else:
+            raise ValueError(f'{signal} 交单与结算不符，{issue}')
+        trial = (paths.DATA/'ai-trial'/signal/f'{name}.json').is_file()
+        evidence.append(f'|{signal}|{target}|{status}|{"有，不计交单" if trial else "—"}|')
     fees = sum((t['buy_fee'] or 0) + (t['sell_fee'] or 0) for t in agent['trades'])
     flag = '（估值待核）' if agent['undetermined'] else ''
     return [f'## {name} · {len(days)}/{account["end_n"]} 个结算日{flag}', '',
             f'已结算对应的交单 {len(orders)}/{len(days)} 晚，完成 {v["round_trips"]} 笔往返，成交税费 {fees:.2f} 元。'
             f'权益 {_amount(v["equity"])} 元，较本金 {v["vs_capital"]:+.2f} 元。', '',
+            f'期末持仓 {len(agent["positions"])} 只。主动无委托可能仍有持仓。远端受理时间另核。', '',
+            '|信号日|结算日|正式交单|试跑草稿|', '|---|---|---|---|', *evidence, '',
             f'同票机械卖出 {_amount(mirror["equity"][-1])} 元，沪深 300 {_amount(curve[-1] if curve else None)} 元，'
             f'{len(shadow["final"])} 个随机替身中位数 {_amount(shadow["p50"][-1])} 元（{sum(shadow["undetermined"])} 个待核）。', '',
             '未到观察终点，不能按当前领先或落后判断有效。' if len(days) < account['end_n'] else v['text'], '']

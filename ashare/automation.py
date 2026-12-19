@@ -1,5 +1,6 @@
 """本机定时补漏、日终核对和离线周检。"""
 import argparse
+import csv
 import json
 import re
 import subprocess
@@ -278,9 +279,12 @@ def _local_pages(day, feed, check):
             turns = current.get('rounds', [])
             full = sum(t['batches'] == current['period'] and t['valid'] == t['expected'] for t in turns)
             complete = current.get('start') == '09:30' and current['through'] == '15:00' and full > 0
+            incomplete = [f"{t['start']}–{t['end']} 缺 {t['expected']-t['valid']} 点" for t in turns
+                          if t['valid'] < t['expected'] and 'start' in t and 'end' in t]
             check('名单外轮巡', not replay and complete and seen == len(outside) and received == expected > 0,
                   f"截至 {current['through']}，名单外 {seen}/{len(outside)} 只，{received}/{expected} 个报价点" +
-                  ('，旧档回放' if replay else f"，从 {current.get('start') or '待核'} 起完整 {full} 轮"))
+                  ('，旧档回放' if replay else f"，从 {current.get('start') or '待核'} 起完整 {full} 轮") +
+                  ('，缺点轮次不作连续比较。'+'，'.join(incomplete) if incomplete else ''))
         except errors:
             check('名单外轮巡',False,'缺当日完整轮巡核对')
 
@@ -554,7 +558,7 @@ def inspect_day(day):
     check('名单跟踪',*_tracking_coverage(day))
     summary = _read(folder/'summary.json')
     check('涨跌停与炸板',all(summary.get(k) is not None for k in ('zt','dt','zb')) and not summary.get('pool_missing'))
-    check('收盘发布',_ready(day))
+    check('收盘发布',*run_status.close_archive(day, _ready))
     for slot, label in daily.NOTE_SLOTS.items():
         _, old, expected = _note_plan(day,slot)
         if not old:
@@ -575,6 +579,16 @@ def inspect_day(day):
             detail += f"，{sum(g > 0 for g in gaps)} 只有缺档，最长缺 {max(gaps)} 档"
             if delays:
                 detail += f"，有效报价最大延迟 {max(delays)} 秒"
+        if minute.get('missing_slots'):
+            detail += '，整档缺失 ' + '、'.join(minute['missing_slots'][:10])
+        if minute.get('valid') != minute.get('expected'):
+            file = root/'minute'/day/'detail.csv'
+            if file.is_file():
+                with file.open(encoding='utf-8-sig',newline='') as stream:
+                    bad = [f"{r['minute']} {r['code']} {r['issues']}" for r in csv.DictReader(stream)
+                           if r.get('day') == day and r.get('issues') and r.get('minute') and r.get('code')]
+                if bad:
+                    detail += '，不可比较 ' + '、'.join(bad[:8]) + (' 等' if len(bad)>8 else '')
         check('分钟采样与核对',minute.get('day') == day and minute.get('valid',0)>0 and not minute.get('market_issue')
               and minute.get('valid') == minute.get('expected') and not minute.get('missing_slots'),detail)
     _local_pages(day,feed,check)
@@ -598,7 +612,14 @@ def inspect_day(day):
     check('D1预案',sealed,str(next_day or '交易日历待核') + ('' if sealed else '，封存时间、日期或版本待核'))
     if any(p.stem <= day for folder in ('plans','book') for p in (decision/'D1'/folder).glob('????-??-??.json')):
         ok = sim_review.balanced(_read(decision/'D1'/'book'/f'{day}.json'),day)
-        check('D1结算',ok,'现金、持仓与权益相符' if ok else '结算日期、现金、持仓或权益待核')
+        detail = '现金、持仓与权益相符' if ok else '结算日期、现金、持仓或权益待核'
+        if not ok:
+            latest = max((p for p in (decision/'D1/book').glob('????-??-??.json') if p.stem < day), default=None)
+            if latest and sim_review.balanced(book := _read(latest), latest.stem):
+                detail += f'，{latest.stem} 账面持仓 {len(book["account"]["positions"])} 只'
+            if (decision/'D1/plans'/f'{day}.json').is_file() and not (decision/'D1/book'/f'{day}.json').exists():
+                detail += f'，{day} 已有预案，尚未结算'
+        check('D1结算',ok,detail)
     check('模型研究', lab.get('day') == day and 'split' in lab.get('stages',{}).get('9',{}) and (reports/'模型研究.md').is_file(),
           '只核记录，效果见下方模拟与归因')
     now = datetime.now(decision_feed.BJ).strftime('%Y-%m-%d %H:%M')
@@ -612,7 +633,9 @@ def inspect_day(day):
             continue
         ledger = _read(root/directory/'ledger.json')
         problem = deadlines.order_status(day,name)
-        detail = problem
+        detail = problem or sim_review.order_evidence(root/directory, day)
+        if (root/'ai-trial'/day/f'{name}.json').is_file():
+            detail += '，另有试跑草稿，不计交单'
         if problem == deadlines._NO_PACK:
             if not checks['收盘发布']['ok']:
                 detail += '，上游复盘未就绪'
@@ -627,15 +650,24 @@ def inspect_day(day):
         check(name+'模拟单',not problem,detail)
         if day > start:
             ok = sim_review.settled(ledger,name,day)
-            check(name+'结算',ok,day if ok else '结算日、账户、指纹或净值待核')
+            detail = day if ok else '结算日、账户、指纹或净值待核'
+            last = ledger.get('last_settled')
+            agent = ledger.get('agent')
+            positions = agent.get('positions') if isinstance(agent,dict) else None
+            if not ok and isinstance(last,str) and last < day and isinstance(positions,(list,dict)):
+                detail += f'，账本截至 {last}，持仓 {len(positions)} 只，{day} 尚未结算'
+            check(name+'结算',ok,detail)
     for name, key in [('线上更新','online'),('每日备份','backup')]:
         record = _read(root/'status.json').get(key,{})
         ok = record.get('result') == 'ok' and record.get('at','') >= day+' 15:00'
         if ok and key == 'backup':
+            from . import backup
             dest = root/'backup'/'daily'/day
             ok = all((folder/file).is_file() and (dest/file).is_file() and paper._digest(folder/file) == paper._digest(dest/file)
                      for file in ('market.csv','picks.csv','summary.json'))
         detail = record.get('at','')
+        if ok and key == 'backup':
+            ok, detail = backup.check_receipt(day)
         if key == 'online':
             verified, reason = online.check_receipt(day,feed)
             ok = ok and verified
@@ -715,7 +747,7 @@ def _audit(day, repair):
                 attempt('盘中与线上',_call,'ashare','live')
             elif missing('盘中页'):
                 attempt('试跑盘中页',daily.refresh_live)
-        if paths.PUSH_ENABLED and missing('每日备份'):
+        if paths.enabled('backup') and missing('每日备份'):
             from . import backup
             attempt('每日备份',backup.sync,daily.log,date.fromisoformat(day))
         checks = inspect_day(day)
@@ -751,8 +783,15 @@ def _audit(day, repair):
 def run(job, now):
     day, clock = str(now.date()), now.strftime('%H:%M')
     if job == 'report':
-        latest = max((p.parent.name for p in paths.DAILY.glob('????-??-??/summary.json') if p.parent.name <= day),default=day)
-        daily.log(f'{latest} 自动运行核对，待核 {"、".join(_audit(latest,False)) or "无"}')
+        target = now.date()
+        while exchange_calendar.is_session(target) is False:
+            target -= timedelta(days=1)
+        if exchange_calendar.is_session(target) is None:
+            raise ValueError(exchange_calendar.coverage_warning(target))
+        issues = _audit(str(target),False)
+        daily.log(f'{target} 自动运行核对，待核 {"、".join(issues) or "无"}')
+        if issues:
+            raise ValueError(f'{target} 日终未通过：'+ '、'.join(issues))
         return
     if job == 'weekly':
         if now.weekday() < 5:
@@ -786,7 +825,12 @@ def run(job, now):
         daily.log(f'{day} window {detail}')
         return status, detail
     elif job == 'morning' and '08:00' <= clock < '09:15':
-        _call('ashare','reveal')
+        try:
+            _call('ashare','reveal')
+        finally:
+            if paths.HOME == paths.ROOT and paths.private_jobs():
+                _call('ashare.premarket')
+        return 'ok', '盘前流程完成'
     elif job == 'noon' and '11:35' <= clock < '13:00':
         _note(day,'noon')
     elif job == 'close' and '15:40' <= clock < '20:45':
@@ -817,9 +861,9 @@ def main():
         run_status.record('automation','error',str(exc))
         daily.log(f'{job} 自动任务失败 {exc}')
         raise
-    if job == 'window':
-        status, detail = result or ('skip', '休市，跳过')
-        run_status.record('automation',status,'window ' + detail)
+    if job in ('window','morning'):
+        status, detail = result or ('skip', '休市或不在执行时段，跳过')
+        run_status.record('automation',status,job + ' ' + detail)
     elif job != 'report':
         run_status.record('automation','ok',job)
 

@@ -2,6 +2,8 @@ from datetime import datetime, timedelta
 import json
 import os
 import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -10,6 +12,113 @@ from deploy import hk_probe, observer, recover_hk
 
 NOW = datetime(2026, 12, 18, 9, 34, tzinfo=hk_probe.BJ)
 DUE = '2026-12-18T09:26:00+08:00'
+
+
+@pytest.mark.parametrize('reply,status', [({'errcode':0,'msgid':'private-id'},'accepted'),
+                                          ({'errcode':45009},'rejected'),({'errcode':0},'unknown')])
+def test_sender_receipt_read_by_probe(tmp_path, monkeypatch, reply, status):
+    monkeypatch.setattr(sys,'path',sys.path.copy())
+    monkeypatch.setitem(sys.modules,'fcntl',SimpleNamespace())
+    monkeypatch.setitem(sys.modules,'wechat_hk',SimpleNamespace(API='https://invalid/',unlock=lambda:None,
+                                                              authorize=lambda _:('test','recipient','template')))
+    from deploy import hk_preopen as sender
+    clock = NOW.replace(hour=8,minute=50)
+    monkeypatch.setattr(sender,'WX',tmp_path)
+    monkeypatch.setattr(sender,'STATE',tmp_path)
+    with pytest.raises(ValueError,match='未启用通知'):
+        sender.send(clock.date(),'sample','')
+    (tmp_path/'notify_enabled').touch()
+    monkeypatch.setattr(sender,'now',lambda:clock)
+    session = MagicMock()
+    session.return_value.__enter__.return_value.post.return_value = SimpleNamespace(ok=True,status_code=200,json=lambda:reply)
+    monkeypatch.setattr(sender.requests,'Session',session)
+    if status == 'accepted':
+        sender.send(clock.date(),'sample','')
+    else:
+        with pytest.raises(RuntimeError,match=status):
+            sender.send(clock.date(),'sample','')
+    raw = (tmp_path/'analysis-20261218-preopen.json').read_bytes()
+    assert json.loads(raw)['status']==status and b'private-id' not in raw and b'recipient' not in raw
+    assert hk_probe.success('09',clock,tmp_path,tmp_path,tmp_path)==(clock if status=='accepted' else None)
+
+
+def test_report_requires_current_checks(tmp_path):
+    due = NOW.replace(hour=22,minute=15)
+    folder = tmp_path/'automation/2026-12-18'
+    folder.mkdir(parents=True)
+    (folder/'2215-report.json').write_text(json.dumps(dict(job='report',start=due.isoformat(),end=due.isoformat(),code=0)))
+    for day,ok,expected in [('2026-12-17',True,None),('2026-12-18',False,None),('2026-12-18',True,due)]:
+        (folder.parent/'latest.json').write_text(json.dumps(dict(day=day,checks={'close':{'ok':ok}})))
+        assert hk_probe.success('05',due,tmp_path,tmp_path,tmp_path)==expected
+
+
+def test_handover_uses_verified_instance_and_next_session(tmp_path,monkeypatch):
+    monkeypatch.setitem(sys.modules,'fcntl',SimpleNamespace())
+    monkeypatch.setattr(os,'umask',lambda mask:None)
+    monkeypatch.setattr(os,'environ',dict(os.environ))
+    from deploy import hk_runtime as runtime
+    old = tmp_path/'retired/state'
+    formal = tmp_path/'state'
+    active = tmp_path/'continuation'
+    for path in (old,formal,active):
+        path.mkdir(parents=True)
+    for name,value in [('ROOT',tmp_path),('ACTIVE',active),('FORMAL',formal),('NOW',NOW)]:
+        monkeypatch.setattr(runtime,name,value)
+    config = tmp_path/'handover.json'
+    config.write_text(json.dumps(dict(source=str(old),last='2026-12-17')))
+    assert runtime.handover()==(old.resolve(),NOW.date()-timedelta(days=1),NOW.date())
+    (formal/'publish_enabled').touch()
+    with pytest.raises(RuntimeError,match='退场'):
+        runtime.prepare()
+    with pytest.raises(RuntimeError,match='接续目录'):
+        runtime.current_home()
+    (formal/'formal_enabled').touch()
+    (formal/'publish_enabled').unlink()
+    runtime.prepare()
+    with pytest.raises(RuntimeError,match='未补齐'):
+        runtime.current_home()
+    folder = formal/'data/daily/2026-12-17'
+    folder.mkdir(parents=True)
+    for name,text in [('market.csv','trade_date,code\n2026-12-16,sh600000\n'),('picks.csv','code'),('summary.json','{"day":"2026-12-17"}'),('published.txt','已发布')]:
+        (folder/name).write_text(text,encoding='utf8')
+    with pytest.raises(RuntimeError,match='未补齐'):
+        runtime.current_home()
+    (folder/'market.csv').write_text('trade_date,code\n2026-12-17,sh600000\n')
+    assert runtime.current_home()==formal
+    config.write_text(json.dumps(dict(source=str(old),last='2026-12-18')))
+    assert str(runtime.handover()[2])=='2026-12-21'
+    with pytest.raises(RuntimeError,match='未到接续交易日'):
+        runtime.current_home()
+
+
+def test_backup_keeps_stopped_continuation_and_source(tmp_path,monkeypatch):
+    monkeypatch.setattr(sys,'path',sys.path.copy())
+    monkeypatch.setitem(sys.modules,'fcntl',SimpleNamespace())
+    monkeypatch.setattr(os,'umask',lambda mask:None)
+    monkeypatch.setattr(os,'environ',dict(os.environ))
+    from deploy import hk_runtime as runtime
+    old = tmp_path/'retired/state'
+    active = tmp_path/'continuation'
+    for name,value in [('ROOT',tmp_path),('ACTIVE',active),('FORMAL',tmp_path/'state'),('PRE',tmp_path/'preopen')]:
+        monkeypatch.setattr(runtime,name,value)
+    monkeypatch.setitem(sys.modules,'hk_runtime',runtime)
+    from deploy import hk_backup
+    for home in (old,active,runtime.FORMAL,runtime.PRE/'state'):
+        (home/'data').mkdir(parents=True)
+        (home/'data/picks.csv').write_bytes(b'record')
+    (tmp_path/'handover.json').write_text(json.dumps(dict(source=str(old),last='2026-12-17',comment='local')))
+    (active/'prepared').write_text(f'{old}\n2026-12-17\n2026-12-18')
+    catalog = runtime.FORMAL/'data/wt/finance-1217/data/db-test/catalog'
+    catalog.mkdir(parents=True)
+    (catalog/'current.json').write_text('{"slot":"test","batches":[]}')
+    monkeypatch.setattr(hk_backup.subprocess,'check_output',lambda *a,**kw:b'["data/picks.csv"]')
+    work = tmp_path/'work'
+    work.mkdir()
+    files = {name:path for path,name in hk_backup.sources(work)}
+    assert files.get('continuation/data/picks.csv') == active/'data/picks.csv'
+    assert files.get('previous/data/picks.csv') == old/'data/picks.csv'
+    assert json.loads(files['handover.reference.json'].read_bytes()) == dict(source=str(old.resolve()),last='2026-12-17')
+    assert 'handover.json' not in files and not any(n.endswith('_enabled') for n in files)
 
 
 def sample(plan, root, clock=NOW):
