@@ -34,6 +34,18 @@
 .research details{border-top:1px solid var(--line)}
 .research summary{padding:11px 0;min-height:44px;font-weight:600}
 .research summary span{float:right;font-size:14px;color:var(--text2);font-weight:400}
+.research details#forward{padding-block:0;font-variant-numeric:tabular-nums}
+#forward>summary{font-size:16px}
+#forward>summary small{display:block;margin-top:2px}
+#forward .forward-pick{border-top:1px solid var(--line);padding-top:10px}
+#forward .byline b{color:var(--text)}
+#forward p{margin:5px 0 10px}
+#forward>p:last-child{margin:0;padding-bottom:12px}
+#forward h3{font-size:15px;margin:8px 0}
+#forward .forward-days{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;margin-bottom:8px}
+#forward .forward-days small{display:block}
+#forward i{font-style:normal}
+#forward .returns th:nth-child(2){width:16%}
 .research details p,.research blockquote{margin:0 0 12px;color:var(--text2)}
 .research details b{color:var(--text)}
 .research ul{list-style:none;padding:0;margin:0;max-height:54vh;overflow-y:auto}

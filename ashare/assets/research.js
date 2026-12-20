@@ -2,7 +2,7 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const days = JSON.parse($('records').textContent), dates = Object.keys(days);
-  const latest = dates.at(-1), lastRun = dates.findLast(d => days[d].runs.length || days[d].scout.version || days[d].recovered) || latest;
+  const latest = dates.at(-1), lastRun = dates.findLast(d => days[d].runs.length || days[d].scout.version || days[d].recovered || days[d].forward?.groups) || latest;
   const priceDay = dates.findLast(d=>Object.keys(days[d].prices).length);
   const esc = s => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   const money = n => n == null ? '待核' : n.toLocaleString('zh-CN', {minimumFractionDigits:2, maximumFractionDigits:2}) + ' 元';
@@ -862,6 +862,37 @@
     if ([null,FOLLOW_KEY,ADV_KEY,accountKey,pickList.key(day,true),pickList.key(day,false)].includes(e.key)) selectedStudy();
   });
 
+  function forward(data) {
+    if (data === undefined) return '';
+    if (!data || data.invalid) return `<section class="panel sub" id="forward">R21 前向模拟 · ${data ? '封存校验未通过，结果待核' : '当日暂无封存'}</section>`;
+    const {groups, candidates, tracked, timely, observed, at} = data;
+    const empty = groups.filter(g=>g.status==='空仓').length;
+    const selected = candidates.filter(c=>c.groups.length).length;
+    const headline = empty===5 ? '五组均空仓' : ['持仓','在途','空仓'].map(status=>{
+      const count = groups.filter(g=>g.status===status).length;
+      return count ? `${count} 组${status}` : '';
+    }).filter(Boolean).join('，');
+    const result = !timely ? '仅核算已有持仓' : !candidates.length ? '无原始候选' :
+      selected ? `${candidates.length} 条候选，${selected} 条入选` : `${candidates.length} 条候选均未入选`;
+    const point = p => p.change == null ? p.status : `<i class="${p.change>0?'up':p.change<0?'down':''}">${p.change>0?'+':''}${p.change.toFixed(2)}%</i>`;
+    const rows = candidates.map(c=>`<div class="forward-pick">
+      <div class="byline"><b>${c.code} · ${c.kind}</b><small>${c.groups.join('、') || '未入选'}</small></div>
+      <p>${c.reason}。</p>${c.missing ? `<p class="sub">同业相对强度缺测，未计入。${c.kind==='趋势'?'趋势的市场占比筛选不依赖此项。':''}</p>` : ''}
+      <div class="forward-days">${[1,2,3].map(n=>{
+        const p = c.follow.find(x=>x.horizon===n);
+        return `<div><small>第 ${n} 日${p?' · '+short(p.day):''}</small>${p?point(p):'待跟踪'}</div>`;
+      }).join('')}</div></div>`).join('');
+    return `<details class="panel" id="forward"><summary>R21 前向模拟 · ${headline}
+      <small>${result} · 登记后新样本 ${observed} 天</small></summary>
+      ${rows}${tracked.length ? `<h3>前期候选跟踪</h3>${tracked.map(t=>`<div class="byline">${short(t.signal)} ${t.code} · ${t.kind}　${short(t.day)} 第 ${t.horizon} 日 ${point(t)}</div>`).join('')}` : ''}
+      ${rows || tracked.length ? '<p class="sub">从候选日收盘起累计涨跌，按逐日昨收衔接，未扣费用。</p>' : ''}
+      <table class="returns"><caption>${short(day)} 收盘 · 五组独立模拟</caption>
+       <thead><tr><th>方案</th><th>状态</th><th>已结笔数</th><th>最大回撤</th><th>回撤暂停</th></tr></thead>
+       <tbody>${groups.map(g=>`<tr><th scope="row">${g.name}</th><td>${g.status}</td><td>${g.closed}</td><td>${g.drawdown.toFixed(2)}%</td><td>${g.pause?`${short(g.pause)} 起`:'—'}</td></tr>`).join('')}</tbody></table>
+      ${groups.filter(g=>g.declined).map(g=>`<p class="sub">${g.name}放弃意向 · ${g.declined}</p>`).join('')}
+      <p class="sub">${at} ${timely?'按时封存':'未按时封存或缺交易日历，不新增意向'}。${groups.some(g=>g.status==='在途')?'在途意向尚未成交。':''}仅用于规则观察。</p></details>`;
+  }
+
   $('dates').innerHTML = dates.map(d => {
     const item = days[d], status = item.runs.at(-1)?.status || (item.invalid ? '待核' : item.recovered ? '事后重建' : '缺档');
     return `<button data-day="${d}">${short(d)}<small>${status}</small></button>`;
@@ -883,7 +914,7 @@
     const previous = prev?.target === day ? prev.runs.at(-1) : null;
     const missing = item.invalid ? `<p class="warn">${item.invalid} 份原件待核，未引用。</p>` : '';
     const articles = item.runs.map((run,i) => article(run,i ? item.runs[i-1] : previous,item.target)).join('');
-    $('report').innerHTML = discovery(item) + missing + (articles || `<article class="panel"><h2>${day} · 无可用 AI 收盘记录</h2>
+    $('report').innerHTML = forward(item.forward) + discovery(item) + missing + (articles || `<article class="panel"><h2>${day} · 无可用 AI 收盘记录</h2>
       <p>${item.recovered?'原收盘时段未见 AI 回执。以上逐股研究按实际补录时间保存。':'无法给出当日判断、反证或次日条件。请选择有记录的日期回看。'}</p></article>`) + context(item);
     drawChoices();
     showReviews();

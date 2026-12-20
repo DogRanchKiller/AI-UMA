@@ -29,6 +29,8 @@ def printed_slots(day):
             continue
         if 'hk_runtime.py' in command:
             mode = command.partition('hk_runtime.py ')[2].split()[0]
+        elif 'hk_wealth.py notify' in command:
+            mode = 'notify'
         else:
             mode = 'backup' if 'hk_backup.py save' in command else 'pages'
         for h in expand(hour,24):
@@ -65,6 +67,7 @@ def test_supplemental_windows_and_switches():
     day = date(2026,12,21)
     plan = schedule.coverage(day)
     expected = {'preopen':['08:45'], 'pages':['21:45'], 'backup':['22:45'],
+                'notify':['08:30','11:35','14:30','16:30'], 'research':['07:55','18:10','21:50'],
                 'wealth.am':['09:46','09:51','09:58'], 'wealth.noon':['12:36','12:41','12:48'],
                 'wealth.close':['16:26','16:31','16:38'], 'wealth.final':['19:36','19:41','19:48']}
     slots = printed_slots(day)
@@ -88,3 +91,17 @@ def test_cli_only_prints(tmp_path, monkeypatch, capsys):
     schedule.main(['--date','2026-12-20'])
     assert json.loads(capsys.readouterr().out)['events'] == [dict(at='22:45', mode='backup', job='backup')]
     assert not list(tmp_path.iterdir())
+
+
+def test_formal_cron_coexists_with_one_day_trial():
+    trial = b'* 9-16 21 12 * cd /tmp/test && python trial.py tick # ashare-links-only-20261221\n'
+    other = b'# unrelated\n0 12 * * * echo local\n'
+    merged = schedule.merged_cron(other+trial)
+    assert merged.startswith(other+trial)
+    assert schedule.merged_cron(merged)==merged
+    assert schedule.merged_cron(merged,remove=True)==other+trial
+    # 单日试跑已按精确行退出后，正式撤档不能把试跑重新装回去。
+    assert schedule.merged_cron(merged.replace(trial,b''),remove=True)==other
+    jobs = merged[len(other+trial):].decode().splitlines()
+    assert jobs == [s for s in schedule.template().splitlines() if s[:1].isdigit()]
+    assert all('TZ=Asia/Shanghai' in s and s.endswith('# uma-full-hk') for s in jobs)

@@ -63,7 +63,9 @@ def close_files(home, day='2026-12-17'):
         (folder/name).write_text(text,encoding='utf8')
     uni = json.dumps(dict(day=day,lists={'first':['sh600000']}))
     (home/'复盘'/f'{day}.html').write_text('<script type="application/json" id="universe">'+uni+'</script>',encoding='utf8')
-    (home/'复盘'/f'{day}.md').write_text('# 12月17日（周四） 主板复盘\n正文',encoding='utf8')
+    stamp = datetime.fromisoformat(day)
+    title = f"# {stamp.month}月{stamp.day}日（周{'一二三四五六日'[stamp.weekday()]}） 主板复盘"
+    (home/'复盘'/f'{day}.md').write_text(title+'\n正文',encoding='utf8')
 
 
 @pytest.fixture
@@ -132,6 +134,51 @@ def test_check_handover_without_configuration_is_read_only(hk_instance,capsys):
         runtime.current_home()
 
 
+def test_formal_start_checks_unpublished_sessions_before_today(hk_instance,monkeypatch):
+    runtime,_,_ = hk_instance
+    monkeypatch.setattr(runtime,'NOW',NOW.replace(day=21,hour=16))
+    assert runtime.formal_status()['close_gaps'][0]['day']=='2026-12-18'
+    (runtime.FORMAL/'formal_enabled').touch()
+    with pytest.raises(ValueError,match='2026-12-18'):
+        runtime.current_home()
+    close_files(runtime.FORMAL,'2026-12-18')
+    assert runtime.current_home()==runtime.FORMAL
+    assert [g['day'] for g in runtime.formal_status()['close_gaps']]==['2026-12-21']
+
+
+def test_formal_status_reports_gap_without_rewriting_history(hk_instance,monkeypatch,capsys):
+    from ashare import decision_sim, paths
+    runtime,_,_ = hk_instance
+    monkeypatch.setattr(runtime,'NOW',NOW.replace(day=21,hour=8))
+    data = runtime.FORMAL/'data'
+    for flag in ('formal_enabled','private_jobs_enabled','research_jobs_enabled'):
+        (runtime.FORMAL/flag).touch()
+    for folder in ('paper','paper-a2'):
+        (data/folder).mkdir()
+        (data/folder/'ledger.json').write_text('{"last_settled":"2026-12-17"}')
+    d1 = data/'decision/D1'
+    (d1/'book').mkdir(parents=True)
+    (d1/'plans').mkdir()
+    (d1/'book/2026-12-17.json').write_text('{"day":"2026-12-17","account":{"positions":{}}}')
+    (d1/'plans/2026-12-18.json').write_text(json.dumps(dict(day='2026-12-17',target='2026-12-18',
+                                    sealed='2026-12-17T20:50:00+08:00',version=2,rows=[])))
+    before = {p:p.read_bytes() for p in runtime.ROOT.rglob('*') if p.is_file()}
+    runtime.run('check-formal')
+    report = json.loads(capsys.readouterr().out)
+    assert report['baseline']=='2026-12-17' and report['day']=='2026-12-21'
+    assert report['books']==dict.fromkeys(('A1','A2','D1'),'2026-12-17')
+    assert [r['day'] for r in report['close_gaps']]==report['pending_d1']==['2026-12-18']
+    assert not report['today_plan_exists']
+    monkeypatch.setattr(paths,'DATA',data)
+    monkeypatch.setattr(paths,'DAILY',data/'daily')
+    _,_,issue = decision_sim._ledger('2026-12-21',True,runtime.NOW.replace(hour=21))
+    assert issue=='2026-12-18 待结算，暂停新预案'
+    for mode in ('midday','close','feed'):
+        with pytest.raises(ValueError,match='旧入口'):
+            runtime.run(mode)
+    assert before == {p:p.read_bytes() for p in runtime.ROOT.rglob('*') if p.is_file()}
+
+
 @pytest.mark.parametrize('change',['missing','active','digest','source flag','source date','formal date'])
 def test_handover_rechecks_source_after_formal_switch(hk_instance,change):
     runtime,old,_ = hk_instance
@@ -198,6 +245,7 @@ def test_prepare_keeps_target_permissions(hk_instance,monkeypatch):
 
 
 def test_backup_keeps_stopped_continuation_and_source(tmp_path,monkeypatch):
+    monkeypatch.setattr(type(tmp_path),'home',lambda:tmp_path)
     monkeypatch.setattr(sys,'path',sys.path.copy())
     monkeypatch.setitem(sys.modules,'fcntl',SimpleNamespace())
     monkeypatch.setattr(os,'umask',lambda mask:None)
@@ -209,6 +257,8 @@ def test_backup_keeps_stopped_continuation_and_source(tmp_path,monkeypatch):
         monkeypatch.setattr(runtime,name,value)
     monkeypatch.setitem(sys.modules,'hk_runtime',runtime)
     from deploy import hk_backup
+    for key in ('ROOT','ACTIVE','FORMAL','PRE'):
+        monkeypatch.setattr(hk_backup,key,getattr(runtime,key))
     for home in (old,active,runtime.FORMAL,runtime.PRE/'state'):
         (home/'data').mkdir(parents=True)
         (home/'data/picks.csv').write_bytes(b'record')
@@ -232,6 +282,29 @@ def test_backup_keeps_stopped_continuation_and_source(tmp_path,monkeypatch):
     (old.parent/'manifest.json').write_bytes(b'{"batch":2}')
     with pytest.raises(ValueError, match='退场回执'):
         list(hk_backup.sources(work))
+
+
+def test_failed_books_preserve_pending_archive_without_verified_receipt(hk_instance,monkeypatch,tmp_path):
+    runtime,_,_ = hk_instance
+    monkeypatch.setitem(sys.modules,'hk_runtime',runtime)
+    from deploy import hk_backup
+    folder = tmp_path/'private-backup'
+    work = folder/'tmp'
+    (work/'restored/state').mkdir(parents=True)
+    previous = folder/'verified.json'
+    previous.write_bytes(b'previous')
+    target = folder/'hongkong-1.tar.gz'
+    target.write_bytes(b'verified')
+    archive = work/target.name
+    archive.write_bytes(b'pending')
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    failure = hk_backup.subprocess.CalledProcessError(1,'books')
+    monkeypatch.setattr(hk_backup.subprocess,'check_output',MagicMock(side_effect=failure))
+    with pytest.raises(hk_backup.subprocess.CalledProcessError):
+        hk_backup.verify_books(work/'restored',archive,digest,folder)
+    assert (folder/'pending.tar.gz').read_bytes()==b'pending'
+    assert (folder/'pending.tar.sha256').read_text().split()==[digest,'pending.tar.gz']
+    assert previous.read_bytes()==b'previous' and target.read_bytes()==b'verified'
 
 
 def sample(plan, root, clock=NOW):

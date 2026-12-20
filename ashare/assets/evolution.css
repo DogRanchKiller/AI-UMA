@@ -1,0 +1,15 @@
+.evolution #evo-ask{display:flex;gap:8px}
+.evolution #journal{display:grid;gap:14px;grid-template-columns:minmax(0,1fr)}
+.evolution #journal>.panel{margin:0}
+.evolution #dates{margin-bottom:12px}
+.evolution #evo-ask button{flex:none;padding:0 16px;background:var(--panel3);font-weight:600}
+.evolution #evo-keys{display:flex;flex-wrap:wrap;gap:0 12px}
+.evolution #evo-keys button{font-size:14px;padding:0}
+.evolution #evo-answer{white-space:pre-line}
+.evolution #evo-answer:empty{margin:0 0 6px}
+.evolution .panel>h2{margin-bottom:12px}
+.evolution select{margin-bottom:12px}
+.evolution details p{margin:0 0 12px}
+.evolution summary{color:var(--text);font-size:15px}
+.evolution details[open]>summary{color:var(--accent)}
+.evolution .conclusion{margin:6px 0}

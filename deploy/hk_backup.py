@@ -25,7 +25,14 @@ def business():
                     'acceptance/wealth/W02/hongkong/*/*.done','minute/????-??-??/guard.jsonl',
                     'ai-trial/????-??-??/*.json','ai-trial/????-??-??/attempts/*/*.json',
                     'ai-runs/????-??-??/*.json','ai-runs/????-??-??/attempts/*/*.json',
-                    'automation/????-??-??/*.json','online_receipt.json','pages_readback.json'):
+                    'evolution/runs/????????.json','evolution/registrations/*.json',
+                    'evolution/lab/????-??-??/*/manifest.json','evolution/lab/????-??-??/*/result.json',
+                    'research/evo-r21/registration.json','research/evo-r21/lock.json',
+                     'research/evo-r21/forward/????-??-??.json','research/evo-r21/forward/????-??-??.md',
+                     'research/evo-r21/daily/increments/*/*.csv','research/evo-r21/daily/increments/*/*.parquet',
+                     'research/evo-r21/daily/increments/*/*.json','research/evo-r21/daily/status.json',
+                    'automation/????-??-??/*.json','automation/latest.json','runs.jsonl','status.json',
+                    'online_receipt.json','online_repack.pending','pages_readback.json'):
         files.update(data.glob(pattern))
     files.update(paths.REPORTS.glob('*.html'))
     files.update(paths.REPORTS.glob('*.md'))
@@ -81,7 +88,7 @@ def sources(work):
             p = finance/'data/finance-local/batches'/batch/name
             yield p,p.relative_to(ROOT).as_posix()
     for pattern in ('hk_*.py','bin/git','reader/preopen.html','office/office.json','office/market.json',
-                    'app/runtime-versions.txt','app/docs/完整项目部署.md','app/deploy/hk_probe.py',
+                    'app/docs/完整项目部署.md','app/deploy/hk_probe.py',
                     'app/deploy/observer.py','app/deploy/recover_hk.py','app/deploy/test_*.py',
                     'app/deploy/hk_*.py',
                     'app/deploy/install_hk.py','app/deploy/wealth/ashare/finance_db.py',
@@ -97,9 +104,28 @@ def sources(work):
     for pattern in ('hk_preopen.py','reports/*.json','app/docs/模拟账户完善讨论-2026-12-07.md'):
         for p in PRE.glob(pattern):
             yield p,'preopen/'+p.relative_to(PRE).as_posix()
-    for pattern in ('analysis-*.json','wechat_hk.py'):
+    for pattern in ('analysis-*.json','self-test-once.json','wechat_hk.py'):
         for p in (Path.home()/'.ashare-wechat').glob(pattern):
             yield p,'wechat/'+p.name
+
+
+def verify_books(check, archive, digest, folder):
+    # 仅在 cloud.restore 已核对整包和所有文件后调用。落后的账本不能使新采集的证据随临时目录消失。
+    for home in ('state','previous','continuation'):
+        if not (check/home).is_dir():
+            continue
+        try:
+            books = subprocess.check_output([sys.executable,'-I','-B',check/'app/deploy/recover_hk.py','books'],
+                           env=dict(os.environ,ASHARE_HOME=str(check/home)),cwd=check/'app',timeout=300)
+        except (subprocess.CalledProcessError,subprocess.TimeoutExpired):
+            pending = folder/'pending.tar.gz'
+            proof = archive.parent/'pending.tar.sha256'
+            proof.write_text(f'{digest}  {pending.name}\n')
+            archive.replace(pending)
+            proof.replace(pending.with_suffix('.sha256'))
+            print('账本核验未通过',home,'仅保留待核包',pending.name,flush=True)
+            raise
+        print('恢复业务核验',home,json.loads(books.splitlines()[-1])['day'])
 
 
 def save():
@@ -143,12 +169,7 @@ def save():
                 raise ValueError('恢复缺文件 '+name)
         if not os.access(check/'bin/git',os.X_OK):
             raise ValueError('恢复的 Git 入口无法执行')
-        for home in ('state','previous','continuation'):
-            if (check/home).is_dir():
-                # 用恢复出的程序和模拟账本复核封存原件，禁止借用在线目录。
-                books = subprocess.check_output([sys.executable,'-I','-B',check/'app/deploy/recover_hk.py','books'],
-                               env=dict(os.environ,ASHARE_HOME=str(check/home)),cwd=check/'app',timeout=300)
-                print('恢复业务核验',home,json.loads(books.splitlines()[-1])['day'])
+        verify_books(check, archive, digest, folder)
         # DuckDB 视图绑定原机绝对路径。用恢复件在内存重建视图，避免误读在线文件。
         finance = check/'state/data/wt/finance-1217'
         subprocess.run([sys.executable,'-B','-c','''

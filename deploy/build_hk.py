@@ -56,6 +56,9 @@ def build(dest):
     common = {name: ROOT/name for name in release.source_files(ROOT)}
     common['scripts/run_background.pyw'] = ROOT/'scripts/run_background.pyw'
     common['docs/趋势研究.md'] = ROOT/'docs/趋势研究.md'
+    # 历史研究重放和 R21 登记校验需要各轮原始规格。
+    for spec in (ROOT/'docs').glob('*R[0-9]*.md'):
+        common['docs/'+spec.name] = spec
     for name in SPECS:
         if 'docs/'+name not in common:
             raise ValueError(f'缺模拟规格：{name}')

@@ -108,6 +108,18 @@ def test_incomplete_index_cannot_bridge_a_confirmed_session(env):
     assert out.iloc[0].adj == 1 and pd.isna(out.iloc[1].adj)
 
 
+def test_formal_catchup_preserves_missing_snapshot(env,monkeypatch,tmp_path):
+    missing, saved = date(2026,12,17), date(2026,12,18)
+    monkeypatch.setattr(paths, 'HOME', tmp_path)
+    (tmp_path/'formal_enabled').touch()
+    monkeypatch.setattr(sources, 'trade_days', lambda *_: [missing, saved])
+    daily._write_csv(_snap(saved), paths.day_dir(saved)/'market.csv')
+    rebuilt = []
+    monkeypatch.setattr(daily, '_reprocess', lambda days, **kw: rebuilt.extend(days))
+    daily._catch_up(date(2026,12,21))
+    assert rebuilt == [saved]
+
+
 def test_partial_calendar_at_new_year(env,monkeypatch):
     day = date(2027,1,5); latest = day - timedelta(days=1)
     daily._write_text('{"day":"2027-01-04"}',paths.day_dir(latest)/'summary.json')

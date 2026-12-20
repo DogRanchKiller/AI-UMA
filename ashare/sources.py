@@ -283,7 +283,7 @@ def qq_lines(codes: list[str]) -> list[tuple[str, list[str]]]:
     return lines
 
 
-def _qq(codes: list[str], window: tuple[str, str] | None = None) -> list[dict]:
+def _qq(codes: list[str], window: tuple[str, str] | None = None, *, timed=False) -> list[dict]:
     """window：('092500', '093000') 这样的时分秒区间，只要报价时刻落在里面的行（竞价用：9:25 前是虚拟价，9:30 后混进连续竞价）。"""
     lines = qq_lines(codes)
     _, as_of = snapshot_request.get()
@@ -306,6 +306,8 @@ def _qq(codes: list[str], window: tuple[str, str] | None = None) -> list[dict]:
                      'open': v[5], 'volume': v[6], 'high': v[33], 'low': v[34], 'pct': v[32],
                      'amount': amount[2] if len(amount) == 3 else None, 'turnover': v[38], 'vol_ratio': v[49],
                      'trade_date': stamp[:8]})
+        if timed:
+            rows[-1]['quote_time'] = f'{stamp[8:10]}:{stamp[10:12]}:{stamp[12:]}'
     return rows
 
 

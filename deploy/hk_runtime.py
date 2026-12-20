@@ -249,13 +249,96 @@ def current_home():
     if (FORMAL/'formal_enabled').is_file():
         if (FORMAL/'prepared').exists() or (FORMAL/'formal_enabled').is_symlink():
             raise RuntimeError('正式目录含试跑接续标记或授权来源不符')
-        for day in published_after(ACTIVE,last):
+        from ashare import exchange_calendar
+        # 接续目录本身可能缺整天。当日尚需运行收盘任务，不能先要求当天的输出。
+        required = set(published_after(ACTIVE,last))
+        required.update(map(str,exchange_calendar.confirmed_sessions(start,NOW.date()-timedelta(days=1))))
+        for day in sorted(required):
             verify_close(FORMAL,day)
         return FORMAL
     trial_permissions()
     if not ready():
         raise RuntimeError('接续目录未就绪，请核对来源和退场记录')
     return ACTIVE
+
+
+def formal_status():
+    """只读盘点接管后的缺档。账本日期和预案存在性不代表业务验收通过。"""
+    from ashare import exchange_calendar
+    # 正式开关关闭时也要能在启动前列出全部缺档。
+    old,last,start = handover()
+    verify_baseline(old,last)
+    today = NOW.date()
+    through = today if NOW.hour >= 15 else today-timedelta(days=1)
+    gaps = []
+    for day in exchange_calendar.confirmed_sessions(start,through):
+        try:
+            verify_close(FORMAL,day)
+        except (OSError,ValueError) as exc:
+            gaps.append(dict(day=str(day), issue=str(exc)))
+    data = FORMAL/'data'
+    d1 = data/'decision/D1'
+    books = {key:json.loads(path.read_bytes())['last_settled'] if path.is_file() else None
+             for key,path in [('A1',data/'paper/ledger.json'),('A2',data/'paper-a2/ledger.json')]}
+    books['D1'] = max((p.stem for p in (d1/'book').glob('????-??-??.json')),default=None)
+    pending = sorted(p.stem for p in (d1/'plans').glob('????-??-??.json')
+                     if p.stem<=str(through) and not (d1/'book'/p.name).is_file())
+    flags = sorted(p.name for p in FORMAL.glob('*_enabled') if p.is_file())
+    return dict(day=str(today), baseline=str(last), close_gaps=gaps, books=books,
+                pending_d1=pending, today_plan_exists=(d1/'plans'/f'{today}.json').is_file(),
+                enabled=flags, data_backup_enabled=(data/'backup_enabled').is_file(),
+                calendar=exchange_calendar.coverage_warning(today))
+
+
+def research(source):
+    from ashare import exchange_calendar, paths
+    if source != FORMAL or not paths.research_jobs():
+        raise ValueError('未开启正式研究')
+    if exchange_calendar.is_session(NOW.date()) is not True:
+        return
+    folder = source/'data/automation'/str(NOW.date())
+    folder.mkdir(parents=True, exist_ok=True)
+    receipt = folder/f'{NOW:%H%M}-research.json'
+    if receipt.exists():
+        raise ValueError('研究批次已有回执')
+    result = dict(start=NOW.isoformat(), job='research', steps={}, code=None)
+    with receipt.open('x') as f:
+        json.dump(result,f)
+    jobs = [('forward', ['ashare.forward_daily','--fetch']), ('quality', ['ashare.market_readiness'])]
+    trial = Path.home()/'ashare-lab'/f'links-{NOW:%Y%m%d}'/'state/data/market-links/links.sqlite'
+    if trial.is_file():
+        jobs[-1][1].extend(['--links-db',str(trial)])
+    phase = '盘前' if NOW.hour < 9 else '晚间'
+    evolution = ['ashare.evolution','run','--phase',phase]
+    if phase=='晚间' and paths.enabled('relay') and paths.enabled('evolution_ai'):
+        evolution.append('--ai')
+    jobs.extend([('evolution',evolution),('report',['ashare.web_research'])])
+    for name, command in jobs:
+        log = folder/f'{NOW:%H%M}-research-{name}.log'
+        with log.open('xb') as output:
+            try:
+                proc = subprocess.run([sys.executable,'-B','-m',*command],cwd=ROOT/'app',
+                                      stdout=output,stderr=subprocess.STDOUT,timeout=1500 if name=='forward' else 360)
+                code = proc.returncode
+            except subprocess.TimeoutExpired:
+                code = 124
+        result['steps'][name] = code
+        if name=='quality' and code==0:
+            try:
+                quality = json.loads(log.read_bytes())
+                result['quality'] = quality['status']
+                result['gaps'] = quality['gaps']
+            except (ValueError,KeyError):
+                result['steps'][name] = 1
+        result['end'] = datetime.now(NOW.tzinfo).isoformat()
+        if name=='report':
+            result['code'] = int(any(result['steps'].values()))
+        temp = receipt.with_suffix('.tmp')
+        temp.write_text(json.dumps(result, ensure_ascii=False),encoding='utf8')
+        temp.replace(receipt)
+    print(result['start'],result['steps'],result.get('quality'),flush=True)
+    if result['code']:
+        raise SystemExit(1)
 
 
 def run(mode, args=()):
@@ -280,15 +363,19 @@ def run(mode, args=()):
         return
     if args:
         raise ValueError('只有 check-handover 接受候选来源参数')
+    if mode=='check-formal':
+        print(json.dumps(formal_status(),ensure_ascii=False))
+        return
+    if mode in ('midday','close','feed'):
+        raise ValueError(f'旧入口 {mode} 已停用，请按 hk_schedule.py 的当分钟 tick 调度')
     if mode=='prepare':
         return prepare()
     source = current_home()
     if not (source/'private_jobs_enabled').is_file():
         raise RuntimeError('未启用独立任务')
     os.environ['ASHARE_HOME']=str(source)
-    if mode in ('midday','close','feed'):
-        # 接续后统一由 duty 采集。
-        return
+    if mode=='research':
+        return research(source)
     if mode=='preopen':
         import fcntl
         sys.path.insert(0,str(PRE))

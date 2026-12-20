@@ -1377,6 +1377,10 @@ def _catch_up(before: date, pools_too: bool = False, *, deadline=None) -> date |
     days = []
     for d in calendar:
         summary = paths.day_dir(d) / 'summary.json'
+        if (paths.HOME != paths.ROOT and paths.enabled('formal') and not summary.exists()
+                and not (summary.parent/'market.csv').is_file()):
+            log(f'{d} 缺正式行情原件，保留缺档，历史日线仅供研究')
+            continue
         if not summary.exists() or (pools_too and (not _has_pools(d) or
                                     json.loads(summary.read_text(encoding='utf-8')).get('pool_missing'))):
             days.append(d)

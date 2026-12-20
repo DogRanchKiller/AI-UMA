@@ -144,32 +144,45 @@ def recorded(receipt):
     raise RuntimeError(f"微信回执待核 {state['status']} errcode={state.get('errcode')}，保留原件")
 
 
-def send(today, text, url, *, retry=False):
-    if not (STATE/'notify_enabled').is_file():
-        raise ValueError('盘前未启用通知')
-    key = today.strftime('%Y%m%d')
-    receipt = WX/f'analysis-{key}-preopen.json'
-    if not retry and recorded(receipt):
+def deliver_notice(receipt, message_id, text, url, allowed, *, retry_rejection=False):
+    if recorded(receipt):
         return
-    token, user, template = wx.authorize(wx.unlock())
-    payload = dict(touser=user,template_id=template,client_msg_id=f'ai-preopen-{key}-once',
-                   data={'notice':{'value':text}})
-    if url:
-        payload['url'] = url
-    clock = now()
-    if clock.date()!=today or not '08:45'<=clock.strftime('%H:%M')<'09:25':
+    if not allowed(now()):
         raise ValueError('outside_window')
-    record = dict(time=clock.isoformat(),status='attempt',length=len(url),sha256=hashlib.sha256(url.encode()).hexdigest(),retry=retry)
-    if retry:
-        prior=read(receipt)
-        if (prior['status']!='rejected' or prior.get('retry') or prior.get('errcode') not in (-1,40001,40014,42001)
-                or prior['sha256']!=record['sha256']):
-            raise ValueError('不满足微信重试条件')
-        record['previous']=prior
+    if not text or len(text)>20 or not text.isprintable() or '://' in text:
+        raise ValueError('invalid_notice')
+    record = dict(time=now().isoformat(), status='authorizing', length=len(url),
+                  sha256=hashlib.sha256(url.encode()).hexdigest(), retry=False)
+    with receipt.open('x') as f:
+        json.dump(record,f)
+    while True:
+        try:
+            token, user, template = wx.authorize(wx.unlock())
+            clock = now()
+            if not allowed(clock):
+                raise ValueError('outside_window')
+        except (Exception, SystemExit) as exc:
+            record.update(status='blocked',error=type(exc).__name__,finish=now().isoformat())
+            dump(receipt,record)
+            raise RuntimeError('微信发送前检查失败，未提交') from None
+        payload = dict(touser=user,template_id=template,client_msg_id=message_id,
+                       data={'notice':{'value':text}})
+        if url:
+            payload['url'] = url
+        record.update(time=clock.isoformat(),status='attempt')
         dump(receipt,record)
-    else:
-        with receipt.open('x') as f:
-            json.dump(record,f)
+        submit(receipt,record,token,payload)
+        if record['status']=='accepted':
+            return
+        if (retry_rejection and not record['retry'] and record['status']=='rejected'
+                and record['errcode'] in (-1,40001,40014,42001) and allowed(now())):
+            record = dict(time=now().isoformat(),status='authorizing',length=len(url),
+                          sha256=record['sha256'],retry=True,previous=record)
+            continue
+        raise RuntimeError(f"微信未确认受理 {record['status']} errcode={record['errcode']}")
+
+
+def submit(receipt, record, token, payload):
     try:
         with requests.Session() as session:
             session.trust_env=False
@@ -182,16 +195,37 @@ def send(today, text, url, *, retry=False):
         dump(receipt,record)
         raise RuntimeError('微信发送结果未知，待核对实收') from None
     code=reply.get('errcode')
-    accepted=result.status_code==200 and type(code) is int and code==0 and bool(reply.get('msgid'))
-    record.update(status='accepted' if accepted else 'rejected' if type(code) is int and code else 'unknown',
-                  has_msgid=bool(reply.get('msgid')),
+    msgid=reply.get('msgid')
+    valid_id=(type(msgid) is int and msgid>0) or (isinstance(msgid,str) and bool(msgid.strip()))
+    status='unknown'
+    if result.status_code==200 and type(code) is int:
+        if code==0 and valid_id:
+            status='accepted'
+        elif code and msgid is None:
+            status='rejected'
+    record.update(status=status,has_msgid=valid_id,
                   http=result.status_code,errcode=code if type(code) is int else None,finish=now().isoformat())
     dump(receipt,record)
-    print(record)
-    if not retry and record['status']=='rejected' and record['errcode'] in (-1,40001,40014,42001):
-        return send(today,text,url,retry=True)
-    if not accepted:
-        raise RuntimeError(f"微信未确认受理 {record['status']} errcode={record['errcode']}")
+    print(status,record['finish'],record['http'],record['errcode'],'link',bool(record['length']))
+
+
+def send(today, text, url):
+    if not (STATE/'notify_enabled').is_file():
+        raise ValueError('盘前未启用通知')
+    key = today.strftime('%Y%m%d')
+    if url and not (len(url)<=2000 and (
+            re.fullmatch(re.escape(URL)+r'[A-Za-z0-9_-]{70,}',url) or
+            re.fullmatch(r'https://dogranchkiller\.github\.io/ashare-live/b'+key+r'\.html\?v=[0-9a-f]{10}',url))):
+        raise ValueError('invalid_brief_link')
+    def allowed(clock):
+        return (clock.date()==today and '08:45'<=clock.strftime('%H:%M')<'09:25'
+                and (STATE/'notify_enabled').is_file())
+    deliver_notice(WX/f'analysis-{key}-preopen.json',f'ai-preopen-{key}-once',text,url,
+                   allowed,retry_rejection=True)
+
+
+def self_test_once():
+    deliver_notice(WX/'self-test-once.json','uma-self-test-once','本人测试·请核对锁屏提醒','',lambda clock: True)
 
 
 def main(job, deliver=None):
@@ -212,16 +246,24 @@ def main(job, deliver=None):
             return
         if not '08:45'<=clock.strftime('%H:%M')<'09:25':
             raise ValueError('outside_window')
-    stage='资料待核，今日先观望'
+    stage='盘前资料待核，暂无全文'
     try:
-        packet=inputs(today)
-        stage='AI未完成，今日先观望'
-        report=analyse(packet)
+        plan=DATA/'decision/D1/plans'/f'{today}.json'
+        if plan.exists():
+            packet=inputs(today)
+            stage='盘前分析未完成，暂无全文'
+            report=analyse(packet)
+            title='盘前'
+        else:
+            from ashare import forward_brief
+            report=forward_brief.render(DATA,today)
+            title='盘前研究'
+        stage='盘前全文保存失败'
         dump(ROOT/'reports'/f'{today}-{job}.json',report)
-        stage='简报加密失败，请稍后查看'
+        stage='盘前全文链接生成失败'
         url=link(report,(ROOT/'reader.bin').read_bytes())
-        print(today,job,packet['source'],packet['screened'],len(packet['candidates']),len(url))
-        text=f'{today:%m/%d}盘前·点开看全文'
+        print(today,job,title,report[1],len(url))
+        text=f'{today:%m/%d}{title}·点开看全文'
     except Exception as exc:
         print(stage,type(exc).__name__)
         if job=='preview':
@@ -233,6 +275,12 @@ def main(job, deliver=None):
 
 if __name__=='__main__':
     os.umask(0o077)
+    if sys.argv[1:]==['self-test-once']:
+        try:
+            self_test_once()
+        except Exception as exc:
+            raise SystemExit('self_test_failed_'+type(exc).__name__) from None
+        sys.exit(0)
     with (ROOT/'job.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         try:

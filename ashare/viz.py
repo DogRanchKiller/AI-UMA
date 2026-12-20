@@ -168,6 +168,10 @@ def pipeline(status: dict, row: dict | None, themes_ok: bool | None, slots: dict
     for nid, label, (state, detail), z in (('page', '本机网页', page, -1.05), ('online', '线上页 ashare-live', (on_state, on_detail), 0),
                                            ('backup', '私库备份 ashare-data', (bk_state, bk_detail), 1.05)):
         nodes.append({'id': nid, 'label': label, 'state': state, 'detail': detail, 'pos': [2.5, .7, z], 'kind': 'out'})
+    if status.get('market-links'):
+        state, detail, _ = _task('market-links', status['market-links'])
+        nodes.append(dict(id='market-links', label='多源试采', state=state, detail=detail,
+                          pos=[2.5, .7, 2.1], kind='out'))
     layers = [{'label': '数据源', 'pos': [-2.5, -.45, -2.5]}, {'label': '计划任务', 'pos': [0, -.1, -2.5]},
               {'label': '结果', 'pos': [2.5, .25, -2]}]
     return {'kind': 'links', 'nodes': nodes, 'edges': [list(e) for e in EDGES], 'layers': layers}

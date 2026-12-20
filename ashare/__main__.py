@@ -226,6 +226,13 @@ def main(argv=None) -> int:
             record_result()
     else:
         online.retry_pending(daily.log)
+    if (args.cmd in ('auction', 'midday', 'close') and paths.research_jobs() and not daily.reports_only.get()
+            and (paths.DATA/'evolution'/'runs').is_dir() and result != 'skip'):
+        from . import evolution
+        try:
+            evolution.run('事件' if result == 'error' else None)
+        except Exception as exc:
+            daily.log(f'本机进化研究未更新：{type(exc).__name__}')
     backup.sync(daily.log, backup_day, note=note_written)
     try:
         if args.cmd != 'password' and (paths.REPORTS / '历史.html').is_file():

@@ -6,7 +6,7 @@ import math
 from datetime import date, datetime, timedelta, timezone
 
 from . import assets, exchange_calendar, paths, scout, scout_archive, scout_review, scout_track, sources, web
-from . import overseas, research_context, scout_eligibility, scout_evidence, supplement_close
+from . import overseas, research_context, scout_eligibility, scout_evidence, supplement_close, web_forward
 
 BJ = timezone(timedelta(hours=8))
 BAD_RECORD = (OSError, ValueError, KeyError, TypeError, AttributeError)
@@ -273,7 +273,8 @@ def build(today):
         if day <= today:
             files.setdefault(day, []).append(file)
     days = {}
-    history = set()
+    forward = web_forward.read(paths.DATA, today)
+    history = {date.fromisoformat(day) for day in forward or {}}
     for root in ('scout-reviews', 'scout'):
         for folder in (paths.DATA / root).glob('????-??-??'):
             try:
@@ -288,6 +289,8 @@ def build(today):
             day = str(current)
             target = exchange_calendar.next_session(current)
             item = dict(target=str(target) if target else '', runs=[], invalid=0, **_context(day))
+            if day >= web_forward.START:
+                item['forward'] = forward.get(day) if forward is not None else {'invalid': True}
             versions, item['rejected'] = _scans(day, today)
             item['scout'], item['older'] = versions[0], versions[1:]
             item['reviews'], item['unverified'] = scout_review.records(day)
@@ -366,7 +369,9 @@ def write(*, studies=False, refresh_home=True):
     study_error = None
     if studies:
         try:
-            from . import web_study
+            from . import web_study, web_evolution
+            from .evo_store import Book
+            web_evolution.write(Book())
             _write_text(web_study.page(days), paths.REPORTS / '专项研究.html')
         except Exception as exc:
             study_error = exc

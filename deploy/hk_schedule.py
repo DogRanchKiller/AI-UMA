@@ -17,6 +17,7 @@ BJ = timezone(timedelta(hours=8))
 WEALTH = {'am': (9, 46), 'noon': (12, 36), 'close': (16, 26), 'final': (19, 36)}
 RETRIES = (0, 5, 12)
 VENV = '../venv/bin/python -B'
+TAG = '# uma-full-hk'
 COMMANDS = {
     # tick 内部按业务加锁，90 分钟任务不应挡住下一分钟的采样或同刻其他任务。
     'tick': f'timeout -k 15s 92m {VENV} hk_runtime.py tick',
@@ -24,6 +25,10 @@ COMMANDS = {
     'guard': (r'guard_minute=$(date +\%H\%M) && sleep 32 && test "$guard_minute" = "$(date +\%H\%M)" && '
               f'timeout -k 10s 75s {VENV} hk_runtime.py guard'),
     'preopen': 'test -f state/notify_enabled && timeout -k 10s 20m /usr/bin/python3 -I -B hk_runtime.py preopen',
+    'notify': (r'test -f state/notify_enabled && timeout -k 5s 55s /usr/bin/python3 -I -B hk_wealth.py '
+               r'notify "$(date +\%H\%M)" >> notify.log 2>&1'),
+    'research': ('test -f state/research_jobs_enabled && flock -n research-run.lock '
+                 f'timeout -k 15s 50m {VENV} hk_runtime.py research >> research-run.log 2>&1'),
     'wealth': f'timeout -k 10s 11m {VENV} hk_runtime.py wealth',
     'pages': ('test -f state/publish_enabled && '
               'PYTHONPATH="$PWD/app" ../venv/bin/python -B -c "from datetime import date; '
@@ -41,6 +46,8 @@ def week_slots():
         modes['backup'].add(22*60 + 45)
         if weekday <= 5:
             modes['preopen'].add(8*60 + 45)
+            modes['notify'].update((8*60+30, 11*60+35, 14*60+30, 16*60+30))
+            modes['research'].update((7*60+55, 18*60+10, 21*60+50))
             modes['pages'].add(21*60 + 45)
             for hour, minute in WEALTH.values():
                 modes['wealth'].update(hour*60 + minute + delta for delta in RETRIES)
@@ -87,8 +94,18 @@ def template():
         if mode not in ('tick','guard'):
             allowed = '|'.join(f'{hour:02d}{minute:02d}' for minute in minutes)
             prefix += rf'case "$(date +\%H\%M)" in {allowed}) ;; *) exit 0 ;; esac && '
-        lines.append(f'{fields} umask 077; {prefix}{COMMANDS[mode]} # uma-full-hk')
+        lines.append(f'{fields} umask 077; export TZ=Asia/Shanghai PATH=/usr/bin:/bin; {prefix}{COMMANDS[mode]} {TAG}')
     return '\n'.join(lines)
+
+
+def merged_cron(original, *, remove=False):
+    # 隔离试跑按整行精确撤档，保留其他任务的原始字节，不改全局环境。
+    keep = b''.join(line for line in original.splitlines(keepends=True) if not line.rstrip().endswith(TAG.encode()))
+    if remove:
+        return keep
+    if keep and not keep.endswith(b'\n'):
+        keep += b'\n'
+    return keep + b''.join(line.encode()+b'\n' for line in template().splitlines() if line.endswith(TAG))
 
 
 def coverage(day):
@@ -117,8 +134,14 @@ def coverage(day):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--date', type=date.fromisoformat, help='按北京时间打印计划覆盖 JSON')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--date', type=date.fromisoformat, help='按北京时间打印计划覆盖 JSON')
+    mode.add_argument('--merge', action='store_true', help='从标准输入读取现有 crontab，输出合并稿')
+    mode.add_argument('--remove', action='store_true', help='从标准输入读取现有 crontab，输出撤除正式任务后的内容')
     args = parser.parse_args(argv)
+    if args.merge or args.remove:
+        sys.stdout.buffer.write(merged_cron(sys.stdin.buffer.read(),remove=args.remove))
+        return
     print(json.dumps(coverage(args.date),ensure_ascii=False,indent=2) if args.date else template())
 
 

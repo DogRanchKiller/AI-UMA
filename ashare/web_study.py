@@ -42,6 +42,7 @@ def project(key, report):
 def page(days):
     body = '''<main class="wrap research study">
 <header class="top"><h1>专项研究</h1><a id="back-research" href="AI研究.html">返回每日研究</a></header>
+<a href="AI进化中心.html">AI 进化中心 · 日报、任务与策略 ›</a>
 <div id="dates" role="group" aria-label="研究日期"></div>
 <div id="panes" role="group" aria-label="研究栏目">
 <button data-pane="market">个股与行业</button><button data-pane="audit">研究与核验</button><button data-pane="ask">本机问答</button></div>

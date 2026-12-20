@@ -43,7 +43,7 @@ PAPER = ('account.json', 'ledger.json', 'hs300.csv', 'settled.csv', 'corrections
          'inputs/????-??-??/k_????????.md')
 
 
-def _state_files(personal):
+def _state_files(personal, *, research=False):
     from . import backup, brief, local_backup
 
     # 只复用业务备份中明确允许迁移的研究类别，分钟和浏览器选择不在其中。
@@ -53,6 +53,11 @@ def _state_files(personal):
                'research/method-study.json', 'research/factor-study/', 'research/model-lab/')
     yield from brief.archives()
     patterns = [*backup.FILES, *STATE, *(p for p in local_backup.PATTERNS if p.startswith(allowed))]
+    if research:
+        patterns.extend(p for p in local_backup.RESEARCH if p.endswith('/scan.json') or
+                        p.startswith(('scout-reviews/', 'research-evidence/', 'supplement-close/')))
+        for name in ('AI研究.html', '????-??-??-事后复盘.html'):
+            yield from paths.REPORTS.glob(name)
     if personal:
         patterns.extend(PERSONAL)
         patterns.extend(local_backup.RESEARCH)
