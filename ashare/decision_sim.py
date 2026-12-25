@@ -7,7 +7,7 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, time, timedelta, timezone
 from statistics import mean
 
-from . import board, daily, decision_auto as rules, evidence, exchange_calendar, minute, paths, plan_review, sources, user_picks
+from . import bars as history_bars, board, daily, decision_auto as rules, evidence, exchange_calendar, minute, paths, plan_review, sources, user_picks
 
 
 BJ = timezone(timedelta(hours=8))
@@ -221,6 +221,46 @@ def _settle(day, plan, previous, bars):
                 trades=trades, checks=checks, results=results, cohorts=cohorts, planned=bool(plan))
 
 
+def _halt(day, plan, previous):
+    """停采日当作没有交易：指令作废，持仓、现金、估值和持有天数都不动，对照样本缺档。"""
+    trades = [dict(code=r['code'], name=r['name'], action=r['action'], qty=r['qty'], method=r['method'], fee=0,
+                   trigger=r['reason'], opening=None, reason='停采，当日不交易，指令作废')
+              for r in plan['rows'] if r['qty']] if plan else []
+    results, cohorts = _compare(day, plan, trades, {}, previous['cohorts'])
+    return dict(day=day, account=previous['account'], equity=previous['equity'], peak=previous['peak'],
+                draw=previous.get('draw'), realized=previous['realized'], trades=trades, checks={}, results=results,
+                cohorts=cohorts, planned=bool(plan), paused=previous.get('paused') or previous.get('day') or day)
+
+
+def _rebase(day, state, bars):
+    """停采后首日把估值接到前一日收盘。日线从停采前连到昨日、复权因子没变才接，否则留待核。"""
+    since, positions = state['paused'], state['account']['positions']
+    if not positions:
+        return
+    frame = history_bars.load()
+    frame = frame[frame.code.isin(positions) & (frame.date >= since) & (frame.date <= day)]
+    for code, p in positions.items():
+        if code not in bars or p.get('stale'):
+            continue
+        rows = frame[frame.code == code].sort_values('date')
+        old = rows[rows.date < day]
+        cents = [round(x*100) for x in old.close]
+        if (cents and old.date.iloc[0] == since and cents[0] == p['mark'] and cents[-1] == bars[code]['prev']
+                and rows.adj.notna().all() and rows.adj.max() - rows.adj.min() < 1e-9):
+            p['mark'] = bars[code]['prev']
+        else:
+            p['stale'] = '昨收基准变化，权益待核'
+
+
+def _advance(day, plan, previous, bars):
+    """正式结算和复核重放共用的一天。"""
+    if paths.paused(day):
+        return _halt(day, plan, previous)
+    if previous.get('paused'):
+        _rebase(day, previous, bars)
+    return _settle(day, plan, previous, bars)
+
+
 def _ledger(day, update, now):
     root = _root()
     starts = [f.stem for folder in ('plans', 'book') for f in (root/folder).glob('????-??-??.json') if f.stem <= day]
@@ -243,10 +283,10 @@ def _ledger(day, update, now):
                 _seal_target(plan, datetime.fromisoformat(plan['sealed']), stamp)
             bars = _market(stamp)
             # 只剩对照组时，缺档日仍占一个市场日，不能把后一天的价格当成到期价。
-            if not bars and (plan or state['account']['positions']):
+            if not bars and not paths.paused(stamp) and (plan or state['account']['positions']):
                 issue = stamp + ' 待结算，暂停新预案'
                 break
-            state = _settle(stamp, plan, state, bars)
+            state = _advance(stamp, plan, state, bars)
             _save(path, state)
         else:
             issue = stamp + ' 待结算，暂停新预案'
@@ -377,6 +417,6 @@ def report(d, *, update=False, now=None):
             _review(h)
     return dict(plan=plan, trial=trial, account=state['account'], equity=state['equity'], realized=state['realized'], issue=issue, status=status,
                 portfolio=_portfolio(plan, state, issue), capital=rules.CAPITAL,
-                fees=sum(t['fee'] for t in fills), fills=len(fills), sessions=len(history), pnl=pnl,
+                fees=sum(t['fee'] for t in fills), fills=len(fills), sessions=sum(not h.get('paused') for h in history), pnl=pnl,
                 worst=min((h['draw'] for h in history if h['draw'] is not None), default=None),
                 history=history[-30:][::-1], comparison=comparison)

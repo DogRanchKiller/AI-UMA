@@ -361,6 +361,7 @@ def test_missing_day_repairs_close_first_and_does_not_backfill_intraday(local,mo
 
 
 def test_year_boundary_and_local_snapshot_run_only_in_audit(local,monkeypatch):
+    monkeypatch.setattr(auto.exchange_calendar, 'HOLIDAYS', {2026: auto.exchange_calendar.HOLIDAYS[2026]})
     day='2026-12-31'
     monkeypatch.setattr(auto,'_call',lambda *args:None)
     daily._write_text('code,name',local/'picks.csv')

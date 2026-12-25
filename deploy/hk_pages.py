@@ -16,7 +16,7 @@ from ashare.daily import _write_text
 
 HOST = 'dogranchkiller.github.io'
 PREFIX = '/ashare-live/'
-BASE_FILES = {'index.html', 'brief-worker.js', 'data.json', 'pages.json', 'pages-index.json'}
+BASE_FILES = {'index.html', 'brief-worker.js', 'data.json', 'pages-index.json'}
 EMPTY_HASH = hashlib.sha256(b'').hexdigest()
 BATCH_SECONDS = 300
 

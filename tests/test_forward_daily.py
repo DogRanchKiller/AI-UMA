@@ -139,22 +139,23 @@ def test_full_release_revisions_rejected_even_with_valid_receipts(book, tmp_path
     assert daily.main(['--source', str(bad)]) == 1 and '原回执' in status()['error']
 
 
-def test_fetch_uses_release_digests_and_retains_only_delta(book, tmp_path, monkeypatch):
+def publish(monkeypatch, source, updated='2026-12-21T07:30:00Z'):
     import requests
 
-    source = market(tmp_path / 'release', [*book, '2026-12-21'])
     assets = []
     responses = {}
+    calls = []
     for i, name in enumerate(daily.FILES):
         url = 'https://github.com/angle1597/ashare-data/releases/download/data-latest/' + name
         file = source / name
         responses[url] = file.read_bytes()
-        assets.append(dict(name=name, id=i, updated_at='2026-12-21T07:30:00Z', browser_download_url=url,
+        assets.append(dict(name=name, id=i, updated_at=updated, browser_download_url=url,
                            digest='sha256:' + daily.digest(file), size=file.stat().st_size))
     responses['https://api.github.com/repos/angle1597/ashare-data/releases/tags/data-latest'] = (
         json.dumps(dict(assets=assets)).encode())
 
     def get(url, **kwargs):
+        calls.append(url)
         reply = requests.Response()
         reply.status_code = 200
         reply._content = responses[url]
@@ -162,6 +163,12 @@ def test_fetch_uses_release_digests_and_retains_only_delta(book, tmp_path, monke
         return reply
 
     monkeypatch.setattr(requests, 'get', get)
+    return assets, responses, calls
+
+
+def test_fetch_uses_release_digests_and_retains_only_delta(book, tmp_path, monkeypatch):
+    source = market(tmp_path / 'release', [*book, '2026-12-21'])
+    assets, responses, _ = publish(monkeypatch, source)
     parquet = assets[1]['browser_download_url']
     responses[parquet] = b'wrong bytes'
     assert daily.main(['--fetch']) == 1 and '回执' in status()['error']
@@ -170,6 +177,112 @@ def test_fetch_uses_release_digests_and_retains_only_delta(book, tmp_path, monke
     increment = daily.DAILY / 'increments/2026-12-21'
     assert daily.receipts(increment)['daily_bs.parquet']['source']['digest'] == assets[1]['digest']
     assert pd.read_parquet(increment / 'daily_bs.parquet').date.tolist() == ['2026-12-21'] * 2
+
+
+def test_stalled_release_probe_and_wait_preserve_seed(book, monkeypatch, capsys):
+    monkeypatch.setattr(Clock, 'at', '2026-12-23T21:50:00+08:00')
+    _, _, calls = publish(monkeypatch, daily.SEED, '2026-12-18T09:45:00Z')
+    seed = daily.FORWARD / '2026-12-18.json'
+    old = seed.read_bytes()
+    assert daily.main(['--probe']) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info['day'] == '2026-12-18' and info['target_day'] == '2026-12-23'
+    assert info['download_needed'] is False and info['observed'] == 0
+    assert not daily.DAILY.exists()
+    assert daily.main(['--fetch']) == 2
+    assert status()['state'] == 'waiting' and status()['day'] == '2026-12-18'
+    assert status()['pending_days'] == ['2026-12-21', '2026-12-22', '2026-12-23']
+    assert status()['release_updated_at'] == '2026-12-18T17:45:00+08:00'
+    assert calls == ['https://api.github.com/repos/angle1597/ashare-data/releases/tags/data-latest'] * 2
+    assert not (daily.DAILY / 'increments').exists()
+    assert list(daily.FORWARD.iterdir()) == [seed] and seed.read_bytes() == old
+
+
+@pytest.mark.parametrize('day,field,value', [
+    ('2026-12-22', 'digest', 'broken'),
+    ('2026-12-22', 'previous', 'broken'),
+    ('2026-12-22', 'observed', 99),
+    ('2026-12-22', 'observed', 2.0),
+    ('2026-12-21', 'digest', 'broken'),
+])
+def test_wait_and_probe_reject_broken_chain_before_request(book, tmp_path, monkeypatch, capsys, day, field, value):
+    for stamp in ('2026-12-21', '2026-12-22'):
+        monkeypatch.setattr(Clock, 'at', stamp + 'T18:10:00+08:00')
+        assert daily.main(['--source', str(market(tmp_path / stamp, [stamp]))]) == 0
+    monkeypatch.setattr(Clock, 'at', '2026-12-23T18:10:00+08:00')
+    _, _, calls = publish(monkeypatch, daily.SEED, '2026-12-18T09:45:00Z')
+    file = daily.FORWARD / f'{day}.json'
+    row = json.loads(file.read_bytes())
+    row[field] = value
+    if field != 'digest':
+        # 即使本行摘要自洽，断链或虚增观察日仍须被拒绝。
+        row.pop('digest')
+        row['digest'] = daily._digest(row)
+    file.write_text(json.dumps(row), encoding='utf8')
+    old = status()
+    capsys.readouterr()
+    assert daily.main(['--probe']) == 1
+    probe = json.loads(capsys.readouterr().out)
+    assert probe['state'] == 'failed' and day in probe['error'] and 'observed' not in probe
+    assert status() == old
+    assert daily.main(['--fetch']) == 1
+    assert status()['state'] == 'failed' and day in status()['error'] and 'observed' not in status()
+    assert not calls and not (daily.FORWARD / '2026-12-23.json').exists()
+
+
+def test_repacked_release_same_day_waits_only_after_history_check(book, tmp_path, monkeypatch):
+    source = market(tmp_path / 'delta', ['2026-12-21'])
+    assert daily.main(['--source', str(source)]) == 0
+    monkeypatch.setattr(Clock, 'at', '2026-12-22T18:10:00+08:00')
+    dates = [*book, '2026-12-21']
+    _, _, calls = publish(monkeypatch, market(tmp_path / 'same', dates), '2026-12-22T08:00:00Z')
+    assert daily.main(['--fetch']) == 2 and len(calls) == 3
+    assert status()['state'] == 'waiting' and status()['observed'] == 1
+    publish(monkeypatch, market(tmp_path / 'revised', dates, revised=True), '2026-12-22T09:00:00Z')
+    assert daily.main(['--fetch']) == 1 and '历史行情变化' in status()['error']
+
+
+def test_delayed_release_catches_up_once_then_continues_before_cutoff(book, tmp_path, monkeypatch):
+    monkeypatch.setattr(Clock, 'at', '2026-12-23T18:10:00+08:00')
+    dates = [*book, '2026-12-21', '2026-12-22']
+    source = market(tmp_path / 'through22', dates)
+    publish(monkeypatch, source, '2026-12-22T10:00:00Z')
+    assert daily.main(['--fetch', '--day', '2026-12-23']) == 1
+    assert daily.main(['--source', str(source)]) == 1
+    assert daily.main(['--fetch']) == 2
+    result = status()
+    assert result['state'] == 'late' and result['day'] == '2026-12-22' and result['timely'] is False
+    assert result['skipped'] == ['2026-12-21'] and result['pending_days'] == ['2026-12-23']
+    assert result['observed'] == 2 and result['at'] == Clock.at
+    assert not (daily.FORWARD / '2026-12-21.json').exists()
+    path = daily.FORWARD / '2026-12-22.json'
+    old = path.read_bytes()
+    row = json.loads(old)
+    assert not any(o['signal'] == row['day'] for a in row['accounts'].values() for o in a['orders'])
+    monkeypatch.setattr(Clock, 'at', '2026-12-23T21:50:00+08:00')
+    _, _, calls = publish(monkeypatch, source, '2026-12-23T11:00:00Z')
+    assert daily.main(['--fetch']) == 2 and status()['state'] == 'waiting'
+    assert len(calls) == 1 and status()['observed'] == 2
+    monkeypatch.setattr(Clock, 'at', '2026-12-24T07:55:00+08:00')
+    publish(monkeypatch, market(tmp_path / 'through23', [*dates, '2026-12-23']), '2026-12-23T22:00:00Z')
+    assert daily.main(['--fetch']) == 0
+    assert status()['state'] == 'sealed' and status()['day'] == '2026-12-23'
+    assert status()['pending_days'] == [] and status()['observed'] == 3
+    assert json.loads((daily.FORWARD / '2026-12-23.json').read_bytes())['previous'] == row['digest']
+    assert daily.main(['--check']) == 0 and path.read_bytes() == old
+
+
+@pytest.mark.parametrize('dates,updated,reason', [
+    (['2026-12-22'], '2026-12-22T11:00:00Z', '缺交易日'),
+    (['2026-12-21', '2026-12-22'], '2026-12-22T06:59:00Z', '早于'),
+    (['2026-12-24'], '2026-12-24T09:00:00Z', '其他日期'),
+])
+def test_lag_does_not_relax_calendar_or_close_check(book, tmp_path, monkeypatch, dates, updated, reason):
+    monkeypatch.setattr(Clock, 'at', '2026-12-23T21:50:00+08:00')
+    publish(monkeypatch, market(tmp_path / 'bad', [*book, *dates]), updated)
+    assert daily.main(['--fetch']) == 1 and reason in status()['error']
+    assert not (daily.DAILY / 'increments').exists()
+    assert [p.stem for p in daily.FORWARD.glob('*.json')] == [daily.study.START]
 
 
 def test_last_closed_day():

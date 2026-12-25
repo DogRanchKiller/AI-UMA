@@ -71,15 +71,14 @@
     nav.before(skip);
   }
   // 手机上滚过标题后，顶栏仍能辨认当前栏目，尤其是从「更多」打开的页面。
-  const brand = nav.querySelector('.brand'), phone = matchMedia('(max-width:640px)');
+  const brand = nav.querySelector('.brand');
   if (brand && page) {
     const label = () => {
       const current = views.querySelector('[aria-current=page]')?.dataset.v || page;
       const name = current === '复盘' ? '完整复盘' : names[current] || current;
-      brand.textContent = nav.querySelector('.tw-nav-home') ? name : phone.matches ? `UMA · ${name}` : 'UMA';
+      brand.textContent = name;
     };
     label();
-    phone.addEventListener('change', label);
     new MutationObserver(label).observe(views, {subtree:true, attributes:true, attributeFilter:['aria-current']});
   }
   if (page === '复盘') {

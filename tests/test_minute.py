@@ -50,6 +50,32 @@ def details(archive):
         return {(r['code'], r['minute']): r for r in csv.DictReader(f)}
 
 
+def test_live_sampling_waits_for_quote_refresh_without_extra_requests(archive, monkeypatch):
+    now = at('09:31', 3)
+    calls = []
+
+    def advance(seconds):
+        nonlocal now
+        now += timedelta(seconds=seconds)
+
+    def fetch(batch):
+        calls.append(now)
+        stamp = '20261211093059' if now.second < 12 else '20261211093112'
+        return [(A, quote(A, '09:31', stamp=stamp).split('="')[1].split('~'))]
+
+    monkeypatch.setattr(minute, '_now', lambda: now)
+    monkeypatch.setattr(minute.time, 'sleep', advance)
+    monkeypatch.setattr(sources, 'qq_lines', fetch)
+    minute.capture()
+    minute.capture()
+    assert json.loads((archive/'slots/0931.json').read_bytes())['rows'][A]['issues'] == []
+    minute._collect([A], at('09:31', 0), minute._now, rotating=True)
+    now = at('09:32', 36)
+    minute.capture()
+    assert calls == [at('09:31', 18), at('09:31', 28), at('09:32', 36)]
+    assert json.loads((archive/'slots/0932.json').read_bytes())['rows'][A]['issues'] == ['过期报价']
+
+
 def test_session_day_evidence_and_no_lookahead(archive, qq):
     for hm in ('09:29', '11:31', '12:30', '12:59', '15:01'):
         assert minute.capture(clock=lambda: at(hm)).startswith('跳过')

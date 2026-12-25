@@ -1,8 +1,67 @@
 import hashlib
 import json
-from datetime import date
+from datetime import date, datetime
 
 from ashare import daily, live, paths, scout_review, web, web_research
+from test_scout_independent import A, B, C, DAY, TARGET, market
+from test_scout_monitor import _slot
+
+
+def _market_page(market, monkeypatch):
+    from ashare import minute, radar, scout_archive as store, scout_monitor
+
+    data, clock = market
+    scan = store.scout.build(DAY)
+    for candidate in scan['candidates']:
+        stock = scan['universe'][candidate['code']]
+        stock.update(origin='首板', pct=10)
+        candidate.update(name=stock['name'], industry='银行', origin='首板')
+    scan['coverage'] = '当日初筛 3 只'
+    monkeypatch.setattr(store.scout, 'build', lambda day: scan if day == DAY else dict(
+        day=day, coverage='未完成收盘初筛', candidates=[], industries=[], gaps=[]))
+    version = store.freeze(DAY, 'seal', discovery=data)
+    clock[0] = datetime.fromisoformat(TARGET+'T17:00:00+08:00')
+    folder = paths.DATA/'minute'/TARGET
+    for hm, price in [('09:30', 10.10), ('09:31', 10.22), ('09:32', None)]:
+        _slot(folder, 'slots', hm, [] if price is None else [(A, '甲', 10, price)])
+    daily._write_text(f'code,name,trade_date,preclose,open,close,volume\n{A},甲,{TARGET},10,10,10.15,300\n',
+                      paths.day_dir(TARGET)/'market.csv')
+    monitor = scout_monitor.Monitor(TARGET, closed=True)
+    radar.replay(folder, dict(day=TARGET, codes=[A]), dict(day=TARGET, prior=DAY, start=0, names={},
+                 groups=[], history={}), minute.SLOTS[:3], monitor=monitor)
+    file = folder/'scout-monitor.json'
+    record = monitor.finish('09:32')
+    record['batches'][0]['stocks'][A]['private'] = 'DO_NOT_EMBED'
+    radar._save(record, file)
+    return file, version
+
+
+def test_market_and_daily_monitor_have_separate_dates(market, monkeypatch):
+    file, version = _market_page(market, monkeypatch)
+    days = web_research.build(date.fromisoformat(TARGET))
+    scan = days[DAY]['scout']
+    assert scan['independent'] and scan['market'][A]['high'] == 10.2
+    assert scan['market'][B]['status'] == '待核' and '可见财报' in scan['market'][B]['reasons']
+    assert scan['market'][C]['status'] == '放弃' and not scan['eligibility']['plans']
+    assert not days[DAY]['monitor'] and 'market' not in days[TARGET]['scout']
+    batch, = days[TARGET]['monitor']['batches']
+    assert batch['version'] == version and batch['source'] == DAY
+    assert [r['observe'] for r in batch['changes']] == [A, None, None, A]
+    assert batch['changes'][1]['lost'] == [dict(code=A, price=10.22, issue='超过封存上限')]
+    assert batch['changes'][2]['waiting'] == A
+    assert batch['stocks'][A]['results'][0]['pct'] == 1.5
+    assert 'DO_NOT_EMBED' not in web_research.page(days)
+    record = json.loads(file.read_bytes())
+    for change in (dict(version='other'), dict(day=TARGET), dict(horizon=2), dict(order=[B])):
+        file.write_text(json.dumps(dict(record, batches=[record['batches'][0] | change])), encoding='utf8')
+        result = web_research._monitor(TARGET, days)
+        assert result['rejected'] == 1 and not result['batches']
+    file.write_text(json.dumps(dict(record, day=DAY)), encoding='utf8')
+    assert not web_research._monitor(TARGET, days)['batches']
+    file.write_text(json.dumps(record), encoding='utf8')
+    (paths.DATA/'decision'/f'{DAY}.json').write_text('{}', encoding='utf8')
+    changed = web_research.build(date.fromisoformat(TARGET))
+    assert 'market' not in changed[DAY]['scout'] and not changed[TARGET]['monitor']['batches']
 
 
 def test_research_replay_rejects_wrong_day_gaps_and_changed_files(tmp_path, monkeypatch):

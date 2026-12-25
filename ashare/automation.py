@@ -480,7 +480,7 @@ def _forward_check(day, now=None):
                 or not (root/'history.json').is_file()):
             return False,'因子登记或历史参照不符'
         fields = set(factors.definitions()) - set(factors.AUCTION)
-        count = total = 0
+        count = total = paused = 0
         while stamp < date.fromisoformat(day):
             stamp += timedelta(days=1)
             session = exchange_calendar.is_session(stamp)
@@ -493,6 +493,9 @@ def _forward_check(day, now=None):
             if at >= start:
                 return False,f'{signal} 收盘前未登记'
             folder = paths.day_dir(signal)
+            if paths.paused(signal) and not (root/f'{signal}.json').exists():
+                paused += 1
+                continue
             if _read(folder/'summary.json').get('day') != signal:
                 return False,f'{signal} 缺当日复盘'
             picks = daily._read_csv(folder/'picks.csv')
@@ -526,7 +529,7 @@ def _forward_check(day, now=None):
         if (data['version']!=version[:8] or data['through']!=through or data['at']!=reg['at'] or data['errors']
                 or data['forward']['locked']!=count or data['forward']['n']!=total):
             return False,'封存与因子页汇总不符'
-        return True,f'{version[:8]} 历史截至 {through}，已封存 {count} 日 {total} 条'
+        return True,f'{version[:8]} 历史截至 {through}，已封存 {count} 日 {total} 条' + (f'，停采 {paused} 日没有封存' if paused else '')
     except (OSError,ValueError,TypeError,KeyError,AttributeError,IndexError):
         return False,'登记、封存或页面无法核对'
 
@@ -782,6 +785,7 @@ def _audit(day, repair):
 
 def run(job, now):
     day, clock = str(now.date()), now.strftime('%H:%M')
+    failed = None
     if job == 'report':
         target = now.date()
         while exchange_calendar.is_session(target) is False:
@@ -796,17 +800,19 @@ def run(job, now):
     if job == 'weekly':
         if now.weekday() < 5:
             return
-        from . import checkup, position_study
+        from . import checkup, position_study, resource_guard
         failures = []
         try:
-            checkup.main(daily.log)
+            with resource_guard.heavy('weekly'):
+                checkup.main(daily.log)
             daily.write_doc_pages()
         except Exception as exc:
             failures.append(f'体检和规则 {exc}')
         try:
             if not (paths.DATA/'position_study'/'registration.json').is_file():
                 raise ValueError('仓位退出实验原登记缺失')
-            position_study.main([])
+            with resource_guard.heavy('weekly'):
+                position_study.main([])
         except Exception as exc:
             failures.append(f'仓位实验 {exc}')
         run('report',now)
@@ -836,8 +842,16 @@ def run(job, now):
     elif job == 'close' and '15:40' <= clock < '20:45':
         _note(day,'close')
         if session is True:
-            from . import ai_relay
+            from . import ai_relay, daily_picks
             daily.log(f'{day} AI 收盘分析：{ai_relay.scheduled_close(day)}')
+            try:
+                daily.log(f'{day} AI 每日精选：{daily_picks.scheduled(day)}')
+            except (OSError, ValueError, KeyError) as exc:
+                # 傍晚首轮日线常未到齐，留给 19 点那轮；精选出错不能拦住收评和补推。
+                daily.log(f'{day} AI 每日精选未生成：{exc}')
+                failed = exc if clock >= '19:00' else None
+            if (paths.DATA/'online_repack.pending').exists():
+                online.retry_pending(daily.log)
     elif job == 'audit' and clock >= '21:30':
         issues = _audit(day,True)
         if issues:
@@ -846,6 +860,8 @@ def run(job, now):
         return
     if job in ('noon','close') and paths.PUSH_ENABLED and (paths.DATA/'online_repack.pending').exists():
         raise ValueError('点评已写入，线上页仍待补推')
+    if failed:
+        raise ValueError(f'每日精选未生成：{failed}')
     daily.log(f'{day} {job} 完成')
 
 

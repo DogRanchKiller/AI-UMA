@@ -17,7 +17,14 @@ LABELS = {'00': '香港连接', 'clock': '两端时钟偏差超过两分钟', 'c
           '09': '盘前微信受理（阅读待本人核实）', '10': '正式推送回执',
           '11': '财富早盘', '12': '财富午间', '13': '财富收盘', '14': '财富晚间',
           '15': '盘前微信缺全文链接', 'runtime': '香港运行目录或交接配置',
-          '16': '分钟采样质量', '17': '匿名盲评结果', '18': '香港冷备与隔离恢复', '19': '公开站点逐文件回读'}
+          '16': '分钟采样质量', '17': '匿名盲评结果', '18': '香港冷备与隔离恢复', '19': '公开站点逐文件回读',
+          '20':'晨报 AI 全文受理','21':'午间 AI 全文受理','22':'尾盘 AI 全文受理',
+          '23':'收盘 AI 全文受理','24':'盘前 AI 全文受理','25':'AI 收盘事前记录',
+          'bars':'日线及复权','feed':'个股补数','trend':'趋势研究','model':'模型研究',
+          'decision':'决策页批次','ai':'AI 收盘数据同步','fund':'ETF 净值与全收益',
+          'flow':'资金覆盖','backup':'私库日档','quality':'数据核验','d1':'D1 连续结算',
+          'site':'网站发布批次','paper':'模拟账本行情','wealth':'财富收盘行情',
+          'resources':'服务器资源压力','regime':'相似日历史更新'}
 # 预定时分和允许完成时间（分钟）。财富各档含两次补办。
 SLOTS = {'01': (926, 7), '02': (1135, 15), '03': (1540, 40), '04': (1800, 35),
          '05': (2215, 30), '07': (1540, 40), '09': (845, 40), '10': (2045, 90),
@@ -31,6 +38,12 @@ def schedule(now, formal=False):
         plan['18'] = now.replace(hour=22, minute=45, second=0, microsecond=0).isoformat()
     if exchange_calendar.is_session(now.date()) is not True:
         return plan
+    if formal:
+        from .hk_probe import NOTICES
+        for key,slot in {**NOTICES,'25':'1500'}.items():
+            due = now.replace(hour=int(slot[:2]),minute=int(slot[2:]),second=0,microsecond=0)
+            if now >= due + timedelta(minutes={'24':40,'25':90}.get(key,2)):
+                plan[key] = due.isoformat()
     for key, (hm, grace) in SLOTS.items():
         due = now.replace(hour=hm//100, minute=hm%100, second=0, microsecond=0)
         if now >= due + timedelta(minutes=grace) and (key not in ('10', '19') or formal):
@@ -102,6 +115,46 @@ def record(path, now, checks):
     return events
 
 
+def send_changes(pre, now):
+    """微信只报状态变化；交接前错过的固定时段保留在巡检，不补发。"""
+    day = str(now.date())
+    folder = pre.DATA/'automation'/day
+    state = pre.read(folder/'incidents.json')
+    report = pre.read(folder/f'{datetime.fromisoformat(state["checked"]):%H%M}-inspect.json')
+    previous = pre.DATA/'automation/alert-state.json'
+    known = pre.read(previous) if previous.exists() else {}
+    enabled = datetime.fromtimestamp((pre.STATE/'formal_enabled').stat().st_mtime, now.tzinfo)
+    active = {k for k in state['open'] if k != 'calendar' and LABELS[k] in report['checks'] and
+              (k not in report['plan'] or stamp(report['plan'][k]) >= enabled)}
+    # 每天的固定时段单独记账；持续的数据缺口跨日只报一次。
+    notified = {key for key, stamp in known.items() if stamp == day or not key.isdigit()}
+    checks = report['checks']
+    updated = active | {k for k in notified if LABELS[k] not in checks}
+    fresh = sorted(updated - notified)
+    resolved = sorted(notified - updated)
+    if not fresh and not resolved:
+        return
+    def allowed(clock):
+        return (clock.date() == now.date() and not (pre.WX/'trial-1217/confirmed').exists()
+                and all((pre.STATE/f'{flag}_enabled').is_file() for flag in ('formal','private_jobs','notify')))
+    if not allowed(pre.now()):
+        raise ValueError('未启用本人通知')
+    details = report.get('details', {})
+    rows = []
+    if fresh:
+        rows.append(['新增待核', '、'.join(LABELS[k] for k in fresh)])
+        rows.extend([LABELS[k],details[k]] for k in fresh if details.get(k))
+    if resolved:
+        rows.append(['已恢复', '、'.join(LABELS[k] for k in resolved)])
+    rows.append(['影响与进度', f'当前还有 {len(updated)} 项待核。缺数据的分析保留待核标记，其他任务继续。实时窗口过后不倒填。'])
+    key = f'incident-{now:%Y%m%d}-{len(state["events"])}'
+    text = f'运行巡检·新增{len(fresh)}项恢复{len(resolved)}项'
+    receipt = pre.WX/f'{key}.json'
+    url = pre.link([day, day, rows], (pre.ROOT/'reader.bin').read_bytes())
+    pre.deliver_notice(receipt, key, text, url, allowed, retry_rejection=True)
+    pre.dump(previous, {k:day for k in updated})
+
+
 def notify(events):
     if not events:
         return
@@ -142,7 +195,8 @@ if __name__ == '__main__':
     parser.add_argument('--instance', default='ashare-accept-1215/full-1218', help='香港实例绝对路径或相对用户主目录的路径')
     args = parser.parse_args()
     if args.host:
-        ssh = ['ssh', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '--', args.host]
+        client = str(Path(os.environ['SystemRoot']) / 'System32/OpenSSH/ssh.exe') if os.name == 'nt' else 'ssh'
+        ssh = [client, '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '--', args.host]
     else:
         from data.cloud.accept.hk import ssh
     events = run(ssh, args.state, args.formal, args.instance)

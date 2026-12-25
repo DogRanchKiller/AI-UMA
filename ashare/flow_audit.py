@@ -57,7 +57,7 @@ def batch(folder, midday, typical):
     net = sources.flow_values(rows, kind)
     amount = pd.to_numeric(rows.amount, errors='coerce')
     rows['amount'] = amount.where(np.isfinite(amount) & amount.gt(0))
-    rows['net_main'] = net.where(net.abs().le(rows.amount))
+    rows['net_main'] = recap.checked_flow(net, rows.amount)
     rejected = int(net.count() - rows.net_main.count())
     issue = ''
     if rows.empty:
@@ -115,7 +115,8 @@ def inspect(day, typical, *, publishing=None):
         elif close.source != (s.get('flow_source') or '东财'):
             close.issue = close.issue or '摘要来源不符'
         # 旧摘要记的是非空净额数，不能把本次金额核验剔除误判成原档被改写。
-        elif s.get('flow_count', raw_count) != raw_count:
+        elif s.get('flow_count', raw_count) != raw_count and not (
+                close.source == '新浪' and s.get('flow_count') == close.count):
             close.issue = '摘要覆盖不符'
     total = ''
     if close.ok and close.source == '东财' and not close.rejected:

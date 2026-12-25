@@ -16,7 +16,7 @@ from pathlib import Path
 from . import board, daily, paths
 
 APP = ('requirements.txt', 'ashare/*.py', 'ashare/lab/*.py', 'ashare/assets/*.css', 'ashare/assets/*.js',
-       'ashare/assets/allocation.json', 'ashare/assets/company.json',
+       'ashare/assets/allocation.json', 'ashare/assets/company.json', 'ashare/assets/pick_rank.json',
        'deploy/systemd/ashare*.timer', 'deploy/systemd/ashare*.service',
        'docs/双环境运行.md', 'docs/仓位退出对照实验规格.md', 'docs/模拟账户方案-2026-12-07.md',
        'docs/模拟账户实现规格-2026-12-07.md', 'docs/模拟账户变更规格-2026-12-08.md',
@@ -143,7 +143,7 @@ def _history_files():
                     'brief/value/????-??-??/*.json', 'brief/value/????-??-??/latest.txt',
                     'research/model-lab/sources/*/index.json', 'research/model-lab/sources/csrc/????-??-??.pdf',
                     'research/long-audit/indices/sha256.txt', 'research/factor-study/dividends/gbbq.zip',
-                    'ai-runs/????-??-??/*.receipt.json', 'ai-runs/????-??-??/close-*.json', 'ai-runs/????-??-??/close-*.review'):
+                    'ai-runs/????-??-??/*.receipt.json', 'ai-runs/????-??-??/close-*.json', 'ai-runs/????-??-??/picks.json', 'ai-runs/????-??-??/close-*.review'):
         yield from paths.DATA.glob(pattern)
     for name in RESEARCH:
         for path in (paths.DATA/'research'/name).rglob('*'):
@@ -332,7 +332,7 @@ def verify():
 
 def rebuild():
     """仅对私有隔离副本，离线恢复由原档生成的派生文件。"""
-    from . import automation, minute, web_radar
+    from . import automation, daily_picks, minute, web_radar
     if not paths.private_jobs() or paths.PUSH_ENABLED:
         raise ValueError('仅允许在已启用私有研究的隔离副本重建')
     day = _verify_state()
@@ -345,6 +345,7 @@ def rebuild():
     if not daily.write_factor_page(print) or not daily.write_discover_page(print):
         raise ValueError('研究或发现页面重建失败')
     web_radar.write(paths.DATA/'minute')
+    daily_picks.write()
     _trial_pages()
     issues = automation._audit(day,False)
     print(f'{day} 隔离报告已生成，业务待核：'+('、'.join(issues) or '无'))

@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
 
-from . import bars, board, discover, exchange_calendar, flow_audit, minute_review, paths, patterns
+from . import bars, board, discover, exchange_calendar, flow_audit, minute_review, paths, patterns, scout_monitor
 from .daily import _write_text
 
 BJ = timezone(timedelta(hours=8))
@@ -191,7 +191,7 @@ def _issue(q, day, hm, last):
     return ''
 
 
-def replay(folder, plan, base, slots):
+def replay(folder, plan, base, slots, *, monitor=None):
     day = folder.name
     if plan['day'] != day or base['day'] != day:
         raise ValueError('主板轮巡计划日期不符')
@@ -209,6 +209,7 @@ def replay(folder, plan, base, slots):
     last, states, issues, missing = {}, {}, Counter(), []
     gaps, rounds = [], []
     for i, hm in enumerate(slots):
+        samples = {}
         if hm == '13:00':
             states.clear()
             for s in stocks.values():
@@ -232,6 +233,9 @@ def replay(folder, plan, base, slots):
                 s['at'] = hm
                 q = rows.get(c) if rows else None
                 problem = '缺档或档案无效' if rows is None else _issue(q, day, hm, last.get(c))
+                if monitor and c in monitor.watch:
+                    # 初筛价格对照独立于雷达形态，不要求另有连续 24 日日线。
+                    samples[c] = q, problem
                 if not problem:
                     last[c] = q
                     s['valid'] += 1
@@ -271,6 +275,8 @@ def replay(folder, plan, base, slots):
                 states[c] = checks
             if partial:
                 gaps.append([hm, '固定' if sub == 'slots' else '轮巡', dict(partial)])
+        if monitor:
+            monitor.observe(hm, samples)
     positions = {hm:i for i,hm in enumerate(slots)}
     for s in stocks.values():
         if s['valid']:
@@ -300,13 +306,19 @@ def review(folder, plan, slots, history, days):
                     prior=prior, reconstructed=True, uncovered=len(remaining))
     else:
         outcomes(folder.parent, history, days)
+        if paths.research_jobs():
+            monitor = scout_monitor.Monitor(folder.name, closed=True)
+            _save(monitor.finish(None), folder/'scout-monitor.json')
         return
     update(folder, plan, base, slots, history=history, days=days)
 
 
 def update(folder, plan, base, slots, *, history=None, days=None):
-    result = replay(folder, plan, base, slots)
+    monitor = scout_monitor.Monitor(folder.name, closed=history is not None) if paths.research_jobs() else None
+    result = replay(folder, plan, base, slots, monitor=monitor)
     _save(result, folder/'radar.json')
+    if monitor:
+        _save(monitor.finish(result['through']), folder/'scout-monitor.json')
     if history is not None:
         outcomes(folder.parent, history, days)
     from . import web_radar

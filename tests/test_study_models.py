@@ -31,11 +31,14 @@ def archive(tmp_path, monkeypatch):
         digest = paper._digest(target)
         paper._write(folder/'receipts'/f'{name}.json', dict(at=DAY+'T21:10+08:00',
                      seal=paper._digest(folder/'seal.json'), answer=digest))
+        call = dict(attempt=1, started_at=DAY+'T21:08+08:00', model='private-'+name, returned='private-'+name,
+                    version='private-v1', actual_model='private-backend-'+name, ms=123,
+                    response_id='private-id-'+name, context_id='private-session-'+name)
         paper._write(tmp_path/'ai-runs'/DAY/f'{name}.receipt.json', dict(
-            trial=False, at=DAY+'T21:09+08:00', input_sha256=paper._digest(folder/f'{role}.json'),
-            output_sha256=digest, model='private-'+name, returned='private-'+name, version='private-v1',
-            response_id='private-id-'+name, context_id='private-session-'+name, cost=2, ms=123,
-            other='private-field'))
+            call, trial=False, at=DAY+'T21:09+08:00', input_sha256=paper._digest(folder/f'{role}.json'),
+            output_sha256=digest, calls=[dict(call, cost_fen=2)], cost=2, other='private-field',
+            reviewer=name, role=role, seal_sha256=paper._digest(folder/'seal.json'),
+            quality=dict(accepted_rows=1, corrected=False, estimates=int(name!='Maple'))))
     return folder
 
 
@@ -60,6 +63,10 @@ def test_cutoff_and_scoring_from_sealed_answers(archive):
 
 @pytest.mark.parametrize('changes, issue', [
     ({'model': 'private-birch', 'returned': 'private-birch'}, '模型重复'),
+    ({'actual_model': ' PRIVATE-backend-Birch '}, '实际模型重复'),
+    ({'actual_model': ''}, '缺实际模型'),
+    ({'reviewer': 'Birch'}, '回执与原卷不符'),
+    ({'seal_sha256': 'wrong'}, '回执与原卷不符'),
     ({'response_id': 'private-id-Birch'}, '响应凭证重复'),
     ({'context_id': 'private-session-Birch'}, '上下文重复'),
     ({'output_sha256': 'wrong'}, '回执与原卷不符'),
@@ -89,6 +96,69 @@ def test_missing_reviewer_and_tampered_answer_are_not_scored(archive):
     assert any('Maple 缺卷' in gap for gap in result['gaps'])
 
 
+@pytest.fixture
+def corrected(archive):
+    folder = paths.DATA/'ai-runs'/DAY
+    for name in review.ROLES:
+        path = folder/f'{name}.receipt.json'
+        proof = paper._read(path)
+        last = {key:proof[key] for key in ('model','returned','actual_model','version','response_id','context_id')}
+        last.update(attempt=2, started_at=DAY+'T21:08+08:00', ms=23, cost_fen=1)
+        first = dict(last, attempt=1, started_at=DAY+'T21:07+08:00', ms=100,
+                     response_id='first-'+name, context_id='context-'+name)
+        proof.update(attempt=2, started_at=last['started_at'], calls=[first, last],
+                     quality=dict(accepted_rows=1, corrected=True, estimates=int(name!='Maple')))
+        paper._write(path, proof)
+    return folder
+
+
+def test_first_calls_cannot_share_identity_before_distinct_corrections(corrected):
+    assert study_models.build(DAY)['independent']
+    for path in corrected.glob('*.receipt.json'):
+        proof = paper._read(path)
+        proof['calls'][0].update(actual_model='shared', response_id='shared-response', context_id='shared-context')
+        paper._write(path, proof)
+    report = study_models.build(DAY)
+    assert not report['independent'] and report['reviewed'] == 0
+    for issue in ('实际模型重复', '响应凭证重复', '上下文重复'):
+        assert any(issue in gap for gap in report['gaps'])
+    assert 'shared' not in json.dumps(report)
+
+
+@pytest.mark.parametrize('change', ['first_missing', 'last_missing', 'last_differs', 'summary_missing',
+                                    'order', 'truncated', 'missing', 'cost', 'quality', 'cross_attempt'])
+def test_all_call_evidence_must_match_before_counting(corrected, change):
+    path = corrected/'Cedar.receipt.json'
+    proof = paper._read(path)
+    first, last = proof['calls']
+    if change == 'first_missing':
+        first.pop('version')
+    elif change == 'last_missing':
+        last.pop('context_id')
+    elif change == 'last_differs':
+        last['actual_model'] = 'other'
+    elif change == 'summary_missing':
+        proof.pop('response_id')
+    elif change == 'order':
+        first['attempt'] = 2
+    elif change == 'truncated':
+        proof['calls'] = [last]
+    elif change == 'missing':
+        proof.pop('calls')
+    elif change == 'cost':
+        first['cost_fen'] = 99
+    elif change == 'quality':
+        proof['quality']['corrected'] = False
+    else:
+        first['response_id'] = 'private-id-Birch'
+    paper._write(path, proof)
+    report = study_models.build(DAY)
+    assert not report['independent'] and report['reviewed'] == 0
+    assert '当日收卷 3/3' in report['summary']
+    assert report['batches'][0]['calls'] == (3 if change == 'cross_attempt' else 2)
+    assert study_models.build('2026-12-18')['forward']['1']['brier'] == pytest.approx(.49)
+
+
 @pytest.mark.parametrize('changes, issue', [
     ({'risk': '反例Birch'}, '答卷内容重复'),
     ({'evidence': 'r1=8'}, '引用错误'),
@@ -101,7 +171,9 @@ def test_content_review_is_separate_from_receipt_checks(archive, changes, issue)
     receipt = archive/'receipts/Cedar.json'
     proof = paths.DATA/'ai-runs'/DAY/'Cedar.receipt.json'
     paper._write(receipt, dict(paper._read(receipt), answer=paper._digest(target)))
-    paper._write(proof, dict(paper._read(proof), output_sha256=paper._digest(target)))
+    record = paper._read(proof)
+    record['quality']['estimates'] = int(paper._read(target)[0]['p_net_positive'] is not None)
+    paper._write(proof, dict(record, output_sha256=paper._digest(target)))
     report = study_models.build(DAY)
     assert report['batches'][0]['calls'] == 3
     assert report['reviewed'] == 0
@@ -125,7 +197,7 @@ def _documents(folder, docs, citations, evidence='合同签署'):
         paper._write(receipt, dict(paper._read(receipt), seal=paper._digest(folder/'seal.json'),
                                    answer=paper._digest(path)))
         proof = paths.DATA/'ai-runs'/DAY/f'{name}.receipt.json'
-        paper._write(proof, dict(paper._read(proof), input_sha256=seal['packets'][role],
+        paper._write(proof, dict(paper._read(proof), input_sha256=seal['packets'][role], seal_sha256=paper._digest(folder/'seal.json'),
                                  output_sha256=paper._digest(path)))
 
 

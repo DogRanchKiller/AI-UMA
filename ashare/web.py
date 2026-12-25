@@ -36,7 +36,7 @@ ALIGN = {'name': 'name', 'code': 'code', 'industry': 'ind', 'first_seal': 'c', '
          'reason': 'why', 'top_concept': 'ind'}   # 其余列是数字，右对齐
 
 
-PAGES = (('复盘', '最新.html'), ('盘中', '盘中.html'), ('发现', '发现.html'), ('历史', '历史.html'),
+PAGES = (('复盘', '最新.html'), ('每日精选', '每日精选.html'), ('盘中', '盘中.html'), ('发现', '发现.html'), ('历史', '历史.html'),
          ('个股分析', '个股分析.html'), ('行情问答', '行情问答.html'), ('盘中跟踪', '盘中跟踪.html'), ('消息中心', '消息中心.html'),
          ('明日', '明日.html'), ('决策', '决策.html'), ('模拟', '模拟.html'), ('体检', '体检.html'),
          ('规则', '规则.html'), ('因子', '因子研究.html'), ('自动运行', '自动运行.html'))
@@ -1041,6 +1041,8 @@ MAC_CSS = assets.text('site-mac.css')
 
 # 栏目图标（手机标签栏、宽屏侧栏）：24×24 的 SVG 只当遮罩，颜色跟着文字或强调色。PAGES 加栏目时这里也要加
 NAV_ICONS = {
+    '每日精选': "<path fill='none' stroke='black' stroke-width='2' stroke-linejoin='round' "
+              "d='M12 3l2.8 5.8 6.2.9-4.5 4.4 1.1 6.3-5.6-3-5.6 3 1.1-6.3L3 9.7l6.2-.9z'/>",
     '行情问答': "<path fill='none' stroke='black' stroke-width='2' stroke-linejoin='round' d='M3 4h18v13H10l-5 4v-4H3zM7 9h10m-10 4h6'/>",
     '盘中跟踪': "<path fill='none' stroke='black' stroke-width='2' stroke-linejoin='round' d='M2 12h5l3-8 4 16 3-8h5'/>",
     '消息中心': "<path fill='none' stroke='black' stroke-width='2' stroke-linejoin='round' d='M5 11a7 7 0 0 1 14 0v3l2 3H3l2-3zM10 20q2 2 4 0'/>",

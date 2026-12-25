@@ -16,6 +16,7 @@ from ashare import duty, exchange_calendar
 BJ = timezone(timedelta(hours=8))
 WEALTH = {'am': (9, 46), 'noon': (12, 36), 'close': (16, 26), 'final': (19, 36)}
 RETRIES = (0, 5, 12)
+LATE_RECOVERY = (22*60+5, 22*60+20, 22*60+31)
 VENV = '../venv/bin/python -B'
 TAG = '# uma-full-hk'
 COMMANDS = {
@@ -36,6 +37,11 @@ COMMANDS = {
               f'PYTHONPATH="$PWD/app" flock -n pages-readback.lock timeout -k 10s 10m {VENV} hk_pages.py '
               '--data state/data --day "$(date -I)"'),
     'backup': f'flock -n private-backup.lock timeout -k 30s 55m {VENV} hk_backup.py save',
+    'recover': f'flock -n recovery-run.lock timeout -k 15s {{limit}}m {VENV} hk_runtime.py recover >> recovery.log 2>&1',
+    'brief': f'timeout -k 10s 7m {VENV} hk_runtime.py brief >> recovery.log 2>&1',
+    'inspect': f'flock -w 30 inspect-run.lock timeout -k 10s 4m {VENV} hk_runtime.py inspect >> inspect.log 2>&1',
+    'resources': f'flock -n inspect-run.lock timeout -k 5s 110s {VENV} hk_runtime.py resources >> inspect.log 2>&1',
+    'regime': f'test -f state/resource_jobs_enabled && timeout -k 15s 85m nice -n 10 {VENV} hk_runtime.py regime >> recovery.log 2>&1',
 }
 
 
@@ -44,11 +50,19 @@ def week_slots():
     slots = {weekday: defaultdict(set) for weekday in range(1, 8)}
     for weekday, modes in slots.items():
         modes['backup'].add(22*60 + 45)
+        modes['inspect'].add(23*60 + 50)
+        # 只采系统计数器；和正式巡检错开。次日凌晨接续，不拖延任何收盘时段。
+        modes['resources'].update(range(2, 24*60, 5))
+        if weekday in (2, 3, 4, 5, 6):
+            modes['regime'].update((60+10, 180+10))
         if weekday <= 5:
+            modes['inspect'].update((9*60+35,12*60+58,16*60+50,17*60+55,19*60+55,22*60+35))
+            modes['recover'].update((16*60+55,19*60+15,*LATE_RECOVERY))
+            modes['brief'].add(16*60+21)
             modes['preopen'].add(8*60 + 45)
             modes['notify'].update((8*60+30, 11*60+35, 14*60+30, 16*60+30))
             modes['research'].update((7*60+55, 18*60+10, 21*60+50))
-            modes['pages'].add(21*60 + 45)
+            modes['pages'].update((17*60+50,21*60+45,22*60+30,23*60+25))
             for hour, minute in WEALTH.values():
                 modes['wealth'].update(hour*60 + minute + delta for delta in RETRIES)
             for times in duty.DAILY.values():
@@ -94,7 +108,11 @@ def template():
         if mode not in ('tick','guard'):
             allowed = '|'.join(f'{hour:02d}{minute:02d}' for minute in minutes)
             prefix += rf'case "$(date +\%H\%M)" in {allowed}) ;; *) exit 0 ;; esac && '
-        lines.append(f'{fields} umask 077; export TZ=Asia/Shanghai PATH=/usr/bin:/bin; {prefix}{COMMANDS[mode]} {TAG}')
+        command = COMMANDS[mode]
+        if mode == 'recover':
+            # 22:05 让出 22:15 报告，最后一次接续须在 22:45 冷备前退出。
+            command = command.format(limit=8 if hour == 22 else 52)
+        lines.append(f'{fields} umask 077; export TZ=Asia/Shanghai PATH=/usr/bin:/bin; {prefix}{command} {TAG}')
     return '\n'.join(lines)
 
 
@@ -120,7 +138,7 @@ def coverage(day):
                 continue
             if mode in ('tick','guard'):
                 jobs = duty.due(clock, guard=mode=='guard')
-            elif mode=='backup' or session is True:
+            elif mode in ('backup','inspect','resources','regime') or session is True:
                 jobs = [mode]
                 if mode=='wealth':
                     jobs = ['wealth.'+stage for stage,(h,m) in WEALTH.items() if minute-h*60-m in RETRIES]

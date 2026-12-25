@@ -65,7 +65,7 @@
     });
     const checks = Object.entries(h.checks).filter(([c])=>!h.review?.[c]).map(([c,q])=>`<p>${esc(stocks[c]?.name || c)} · 竞价 ${pct(q.auction)}，午间 ${pct(q.midday)}，${q.samples?`${q.samples} 档有效报价 ${q.low}–${q.high} 元`:'分钟报价待核'}</p>`);
     const missed = h.trades.filter(t=>!t.price).length;
-    return `<details><summary>${h.day}　${money(h.equity)} · ${h.planned?trades.length+' 笔指令':'未封存'}${missed?' · 未成交 '+missed+' 笔':''}</summary>${trades.join('')||'<p>无模拟指令。</p>'}${checks.join('')}</details>`;
+    return `<details><summary>${h.day}　${money(h.equity)} · ${h.paused?'停采，没有交易':h.planned?trades.length+' 笔指令':'未封存'}${missed?' · 未成交 '+missed+' 笔':''}</summary>${trades.join('')||'<p>无模拟指令。</p>'}${checks.join('')}</details>`;
   }
   d.simAttribution = () => `<div class="panel pad"><h2>D1 模拟成交复核 <small>独立于个人账本</small></h2>
     <p>${s.sessions?`已结算 ${s.sessions} 日，成交 ${s.fills} 笔，累计费用 ${money(s.fees)} 元。${esc(s.pnl)}。`:

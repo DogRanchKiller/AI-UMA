@@ -153,7 +153,30 @@ def _candidates(rows, lists, complete, values, source):
     return result
 
 
-def build(day: str) -> dict:
+def _industry_snapshot(day, rows):
+    """按选股日查询当时生效的证监会分类。更新日与查询日分别记录。"""
+    from . import bars
+    with bars.bs_session() as bs:
+        query = bs.query_stock_industry(date=day)
+        # BaoStock 的批量读取仍调用 pandas 2 已移除的 DataFrame.append。
+        records = []
+        while query.error_code == '0' and query.next():
+            records.append(query.get_row_data())
+        frame = pd.DataFrame(records, columns=query.fields)
+        if query.error_code != '0' or frame.empty:
+            raise ValueError('无行业截面')
+    frame = frame.loc[frame.industryClassification == '证监会行业分类'].copy()
+    frame['code'] = frame.code.str.replace('.', '', regex=False)
+    frame = frame.loc[~frame.code.duplicated(keep=False)].set_index('code').reindex(rows.index)
+    updated = pd.to_datetime(frame.updateDate, format='%Y-%m-%d', errors='coerce')
+    matching = frame.code_name.fillna('').map(board.clean_name).eq(rows.name.map(board.clean_name))
+    valid = matching & updated.le(pd.Timestamp(day)) & ~frame.industry.fillna('').isin(['', '-'])
+    if not valid.any():
+        raise ValueError('无可核行业分类')
+    return frame.loc[valid, ['industry', 'updateDate']]
+
+
+def build(day: str, *, query_industry=False) -> dict:
     """返回全量分类记录，同一代码可以出现在不同组，供展示端按个人设置过滤。"""
     gaps = []
     result = dict(day=day, coverage='未完成收盘初筛', gaps=gaps, industries=[], candidates=[])
@@ -197,7 +220,18 @@ def build(day: str) -> dict:
         gaps.append(f'全天资金缺口 {rows.net.isna().sum()} 只，午后缺口 {rows.pm.isna().sum()} 只，均未补零。')
     prior = list(islice(brief_changes._prior_days(day), 60))
     rows['current_industry'] = rows.industry.fillna('').isin(['', '-']).eq(False) if 'industry' in rows else False
-    rows['sector'] = _industries(rows, prior, gaps)
+    if query_industry and not rows.current_industry.any():
+        try:
+            snapshot = _industry_snapshot(day, rows)
+        except (OSError, ValueError, KeyError, AttributeError, IndexError, ImportError) as exc:
+            gaps.append(f'BaoStock 当日行业未核实（{type(exc).__name__}）。')
+        else:
+            result['classification'] = dict(source='BaoStock 证监会行业分类', as_of=day,
+                                            updated=snapshot.updateDate.to_dict())
+            rows['industry'] = snapshot.industry
+            rows['current_industry'] = rows.industry.notna()
+            gaps.append(f'收盘源无行业，按 {day} 查询证监会分类，匹配 {len(snapshot)} 只。')
+    rows['sector'] = _industries(rows, [] if 'classification' in result else prior, gaps)
     rows['bar_ok'] = False
     rows[['ma20', 'ma60', 'r20', 'peer', 'peers', 'top']] = np.nan
     _history(rows, prior[::-1] + [day], gaps)

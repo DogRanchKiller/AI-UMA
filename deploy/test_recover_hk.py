@@ -1,4 +1,5 @@
 import json
+import shutil
 
 import pytest
 
@@ -18,7 +19,7 @@ def write(path, value):
 @pytest.fixture
 def settled(tmp_path):
     root = tmp_path/'decision/D1'
-    order = dict(code='sh600000', action='建仓', qty=100, method='测试', reason='测试依据')
+    order = dict(code='sh600000', action='建仓', qty=100, method='测试', reason='测试依据', low=1000, high=1050)
     plan = dict(day='2026-12-16', target=DAY, sealed='2026-12-16T20:00:00+08:00',
                 version=2, rows=[order])
     fee = decision_auto.fees(100000)
@@ -44,7 +45,7 @@ def test_d1_settlement_and_pending_are_read_only(settled):
     assert recovery.check_d1(data, NEXT, retired=True)['through'] == DAY
 
 
-@pytest.mark.parametrize('issue', ['day', 'equity', 'position', 'cash', 'missing_plan', 'changed_plan', 'sealed'])
+@pytest.mark.parametrize('issue', ['day', 'equity', 'position', 'cash', 'missing_plan', 'changed_plan', 'sealed', 'range'])
 def test_bad_settlement_evidence(settled, issue):
     data, book, plan = settled
     root = data/'decision/D1'
@@ -52,6 +53,8 @@ def test_bad_settlement_evidence(settled, issue):
         (root/'plans'/f'{DAY}.json').unlink()
     elif issue == 'changed_plan':
         plan['rows'][0]['qty'] += 100
+    elif issue == 'range':
+        plan['rows'][0].update(low=1100, high=1200)
     elif issue == 'sealed':
         plan['sealed'] = DAY+'T09:30:00+08:00'
     elif issue == 'day':
@@ -81,6 +84,30 @@ def test_retired_evidence_only(tmp_path, monkeypatch, capsys):
     assert report['day'] is None
     assert all(report[k]['through'] is None for k in ('A1', 'A2', 'D1'))
     assert recovery.check_d1(home/'data', DAY)['days'] == 0
+
+
+def test_restore_paused_evidence_without_advancing_d1(settled):
+    data, _, _ = settled
+    root = data/'restore'
+    for name in ('state', 'previous'):
+        shutil.copytree(data/'decision', root/name/'data/decision')
+    home = root/'state'
+    write(root/'handover.reference.json', dict(last=DAY,paused_sessions=[NEXT]))
+    plan = home/'data/decision/D1/plans'/f'{NEXT}.json'
+    item = json.loads(plan.read_bytes())
+    item['sealed'] = DAY+'T21:00:00+08:00'
+    write(plan, item)
+    result = recovery.restored_d1(home, '2026-12-23')
+    assert result['through'] == DAY and result['pending'] == [NEXT] and result['paused_since'] == NEXT
+    with pytest.raises(ValueError):
+        recovery.check_d1(home/'data', '2026-12-23')
+    item['rows'][0]['qty'] = 200
+    write(plan, item)
+    with pytest.raises(ValueError, match='暂停日委托'):
+        recovery.restored_d1(home, '2026-12-23')
+    write(home/'data/daily'/NEXT/'summary.json', {})
+    with pytest.raises(ValueError, match='封存计划'):
+        recovery.restored_d1(home, '2026-12-23')
 
 
 @pytest.mark.parametrize('name', ['state/research_jobs_enabled', 'previous/data/backup_enabled',

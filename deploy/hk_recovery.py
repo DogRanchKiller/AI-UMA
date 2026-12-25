@@ -1,0 +1,284 @@
+"""香港收盘后按实际产物接续；不重放错过的实时窗口和模拟订单。"""
+from datetime import date, datetime, timedelta
+import json
+import subprocess
+import sys
+
+from ashare import (ai_relay, allocation, automation, backup, bars, daily, decision_feed,
+                    exchange_calendar, flow_audit, fund_repair, online, paths, run_status)
+from .hk_schedule import LATE_RECOVERY
+
+
+def wealth_status(day):
+    office = paths.HOME.parent/'office'
+    file, quotes = office/'market.json', office/'quotes.js'
+    record = automation._read(file)
+    if record.get('marketDay') != day or not record.get('summary'):
+        return False, f"财富行情截至 {record.get('marketDay','未知')}，等待 {day} 收盘。"
+    version = record.get('quoteVersion')
+    if not version or not quotes.is_file() or not quotes.read_text('utf8').endswith(f'window.quoteVersion="{version}";'):
+        return False, '财富行情与报价版本不符。'
+    folder = paths.day_dir(day)
+    feed = paths.DATA/'decision'/f'{day}.json'
+    brief = paths.DATA/'brief'/f'{day}.json'
+    sources = {'日线':paths.BARS, '名单':folder/'picks.csv', '收盘':folder/'summary.json',
+               '决策':feed, '简报':brief, '个股页':paths.REPORTS/'个股分析.html'}
+    missing = [name for name,path in sources.items() if not path.is_file()]
+    if missing:
+        return False, '财富行情缺少原件：'+'、'.join(missing)
+    stamp = min(file.stat().st_mtime_ns,quotes.stat().st_mtime_ns)
+    newer = [name for name,path in sources.items() if path.stat().st_mtime_ns > stamp]
+    if newer:
+        return False, '财富行情早于'+'、'.join(newer)+'，待同步。'
+    saved = automation._read(brief)
+    decision = automation._read(feed)
+    updated = decision_feed.batch_time(decision.get('updated'))
+    if (decision.get('day') != day or not updated or str(updated.date()) != day
+            or record.get('decisionUpdated') != decision['updated']):
+        return False, '财富行情与决策补数批次不符。'
+    if (saved.get('day') != day or not saved.get('groups') or record.get('groups') != saved['groups']
+            or set(record['summary']) != set().union(*saved['groups'].values())):
+        return False, '财富行情与简报名单不符。'
+    return True, f'财富行情截至 {day}，决策补数 {updated:%H:%M}，分时封存另核。'
+
+
+def inspect_day(day):
+    data, folder = paths.DATA, paths.day_dir(day)
+    read = automation._read
+    result = {}
+
+    def check(key, fn):
+        try:
+            ok, detail = fn()
+            result[key] = (bool(ok), detail)
+        except Exception as exc:
+            result[key] = (False, f'原件缺失或无法核验（{type(exc).__name__}）')
+
+    def fresh(file, *sources):
+        return file.stat().st_mtime_ns >= max(p.stat().st_mtime_ns for p in sources)
+
+    def prices():
+        frame = bars.load()
+        end = date.fromisoformat(day)
+        days = list(exchange_calendar.confirmed_sessions(end-timedelta(days=40), end))
+        frame = frame[frame.date >= str(days[0])]
+        missing = bars.missing_days(frame, days, frame.date.min())
+        holes = bars.isolated_gaps(frame,days)
+        unresolved = 0
+        for stamp,codes in holes.items():
+            _, halted = bars.daypack(frame,stamp,daily.log,offline=True)
+            unresolved += len(codes - halted)
+        known = set(zip(frame.code,frame.date))
+        traded = daily._trade_evidence(days)
+        absent = sum((code,d) not in known for code,dates in traded.items() for d in dates)
+        batch = frame[frame.date == day]
+        invalid = batch.adj.isna().sum() + batch.adj.le(0).sum()
+        summary = read(folder/'summary.json')
+        archived, detail = run_status.close_archive(day, automation._ready)
+        good = (archived and not summary.get('partial_snapshot') and not summary.get('missing_bar_days')
+                and not summary.get('pool_missing') and daily._has_pools(end) and not unresolved and not absent
+                and not missing and not invalid and not batch.empty and not frame.duplicated(['date','code']).any()
+                and not (data/'bar_repair.json').exists() and fresh(folder/'summary.json', paths.BARS, folder/'market.csv'))
+        return good, (f'日线 {len(batch)} 行，复权待核 {invalid} 行，覆盖不足 {len(missing)} 日，'
+                      f'缺成交 {absent} 行，单日断点待核 {unresolved} 处。' + ('' if archived else detail))
+
+    feed_path = data/'decision'/f'{day}.json'
+    feed = read(feed_path)
+    def coverage():
+        stamp = decision_feed.batch_time(feed.get('updated'))
+        wanted = set(daily._read_csv(folder/'picks.csv').code)
+        reports = {c for c,r in feed['reports'].items() if r.get('profit') is not None and
+                   r['period'] <= r['published'] <= day}
+        quotes = {c for c,r in feed['quotes'].items() if r.get('pe') or r.get('pb')}
+        news = {c for c,r in feed['news'].items() if isinstance(r.get('rows'),list)}
+        absent = [len(wanted - valid) for valid in (reports, quotes, news)]
+        return (feed['day'] == day and stamp and str(stamp.date()) == day and not any(absent)
+                and fresh(feed_path, folder/'picks.csv')), f'名单 {len(wanted)} 只，财报、估值、公告分别缺 {absent}。'
+
+    def funds():
+        funds = allocation.build(day)['funds']
+        gaps = []
+        for fund in funds:
+            rows = feed['funds'].get(fund['code'], {})
+            start = date.fromisoformat(fund['rows'][-1][0]) + timedelta(days=1)
+            for stamp in exchange_calendar.confirmed_sessions(start, date.fromisoformat(day)):
+                row = rows.get(str(stamp), [])
+                if len(row) < 3 or not all(v and v > 0 for v in row[:3]):
+                    gaps.append(f"{fund['code']} {stamp}")
+        return bool(funds) and not gaps, (f'ETF 收盘价、净值、全收益缺 {len(gaps)} 个基金交易日。'
+                                         + '、'.join(gaps[:4]))
+
+    def page(name, element):
+        file = paths.REPORTS/f'{name}.html'
+        payload = automation._embedded(file.read_text('utf8'), element)
+        ok = payload['day'] == day and bool(payload['stocks']) and fresh(file, paths.BARS, folder/'summary.json')
+        if element == 'desk-data':
+            ok = ok and payload['feed']['updated'] == feed['updated'] and fresh(file, feed_path)
+        return ok, f"{name}截至 {payload['day']}，需与最新资料同批。"
+
+    def model():
+        file = data/'research/model-lab/latest.json'
+        record = read(file)
+        return (record['day'] == day and 'split' in record['stages']['9'] and fresh(file, paths.BARS, folder/'summary.json')
+                and (paths.REPORTS/'模型研究.md').is_file()), f"模型样本截至 {record['day']}，旧结果不算当日完成。"
+
+    def ai():
+        files = sorted((data/'ai-runs'/day).glob('close-*.json'))
+        latest = read(files[-1])
+        return (latest['packet']['date'] == latest['answer']['date'] == day and latest['packet']['facts']
+                == automation._text(day,'close')), '收盘 AI 需与当前市场统计一致。'
+
+    def flow():
+        batch = flow_audit.inspect(day, len(daily.load_info()))
+        if batch.close.source == '新浪' and read(folder/'summary.json').get('flow_count') != batch.close.count:
+            return False, batch.close.detail + '，名单资金待重算'
+        return batch.close.ok, batch.close.detail + ('，主板合计已核' if batch.board_total else '，主板合计未核')
+
+    def books():
+        ledgers = [read(data/name/'ledger.json') for name in ('paper','paper-a2')]
+        ok = all(x['last_settled'] == day and not x['flags'] and not x['blocked'] and
+                 not any(p['signal_day'] < day for p in x['pending']) for x in ledgers)
+        return ok, '模拟结算截至当日' if ok else '模拟结算有待核项，交单仍须通过独立核账。'
+
+    check('bars', prices)
+    check('flow', flow)
+    check('feed', coverage)
+    check('fund', funds)
+    check('trend', lambda: page('趋势研究','research'))
+    check('model', model)
+    check('decision', lambda: page('决策','desk-data'))
+    check('wealth', lambda: wealth_status(day))
+    check('ai', ai)
+    check('paper', books)
+    check('d1', lambda: (read(data/'decision/D1/book'/f'{day}.json').get('day') == day,
+                         '历史结算未接续，正式预案暂停，行情研究继续。'))
+    if paths.enabled('backup'):
+        check('backup', lambda: backup.check_receipt(day))
+    if paths.PUSH_ENABLED:
+        check('site', lambda: online.check_receipt(day, feed))
+    return result
+
+
+def run(now):
+    import fcntl
+    from contextlib import ExitStack
+    if exchange_calendar.is_session(now.date()) is not True or now.hour < 15:
+        return
+    day = str(now.date())
+    folder = paths.DATA/'automation'/day
+    folder.mkdir(parents=True,exist_ok=True)
+    target = folder/f'{now:%H%M}-recover.json'
+    receipt = dict(day=day, start=now.isoformat(), steps={})
+    minute = now.hour*60+now.minute
+    late = minute >= 21*60+38
+    following = minute in LATE_RECOVERY[1:]
+    prior = []
+    if late:
+        if target.exists():
+            return
+        for slot in LATE_RECOVERY:
+            if slot < minute:
+                prior.append(automation._read(folder/f'{slot//60:02d}{slot%60:02d}-recover.json'))
+        if minute == LATE_RECOVERY[-1] and prior[-1].get('end') and 'wealth' not in prior[-1]['pending']:
+            return
+    previous_steps = {key for item in prior for key in item.get('steps',{})}
+    recheck = any(item.get('end') for item in prior)
+    if prior and 'report_pending' in prior[-1]:
+        receipt['report_pending'] = prior[-1]['report_pending']
+
+    def save():
+        daily._write_text(json.dumps(receipt, ensure_ascii=False), target)
+
+    def attempt(key, fn, *args, **kw):
+        if datetime.now(now.tzinfo).date() != now.date():
+            raise ValueError('跨日停止恢复')
+        # 前档超时也保留已发起的补数和发布记录。后档只接续未做的步骤，行情可单独重建。
+        if key in previous_steps and key not in ('wealth','decision','report'):
+            return
+        if key == 'report' and 'report_pending' in receipt:
+            return
+        if late:
+            receipt['steps'][key] = '执行中'
+            save()
+        try:
+            result = fn(*args, **kw)
+            receipt['steps'][key] = '未补入' if result is False else '执行完成'
+        except Exception as exc:
+            receipt['steps'][key] = type(exc).__name__
+            daily.log(f'自动恢复 {key} 未完成：{type(exc).__name__}')
+        save()
+
+    def report():
+        # 核对只读原始业务档，保留 22:15 当时的退出码和回执。
+        receipt['report_pending'] = automation._audit(day,False)
+
+    def command(*args):
+        subprocess.run([sys.executable, '-B', '-m', *args], cwd=paths.ROOT, check=True)
+
+    def comment():
+        # 无需改稿时留到最后一次性发布，避免重打包仍是旧补数的页面。
+        _, old, text = automation._note_plan(day,'close')
+        if not old or (text and text != old):
+            automation._note(day,'close')
+
+    with ExitStack() as stack:
+        for name in ('close','decision','comment','audit','report'):
+            lock = stack.enter_context((paths.HOME/f'{name}.lock').open('a'))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                receipt['busy'] = name
+                save()
+                return
+        checks = receipt['before'] = inspect_day(day)
+        save()
+        if not recheck and not checks['bars'][0] and automation._ready(day):
+            attempt('bars',daily.ensure_bars,now.date())
+        if not recheck and (not checks['bars'][0] or not checks['flow'][0]):
+            attempt('close', command, 'ashare', 'close')
+            checks = inspect_day(day)
+        ready = automation._ready(day)
+        if not recheck and ready:
+            if not checks['paper'][0] and 'close' not in receipt['steps']:
+                for account in ('A1','A2'):
+                    attempt(account,command,'ashare','paper','settle','--account',account)
+            if not checks['ai'][0]:
+                attempt('ai', ai_relay.scheduled_close, day)
+            attempt('comment', comment)
+            if late and checks['feed'][0] and not checks['fund'][0]:
+                if 'nav' not in previous_steps:
+                    attempt('nav', fund_repair.fill_nav, day)
+                    checks = inspect_day(day)
+            elif (not checks['feed'][0] or not checks['fund'][0]) and 'feed' not in previous_steps:
+                next_day = exchange_calendar.next_session(now.date())
+                if (any((paths.DATA/'scout'/day).glob('*/scan.json')) or
+                        (next_day and (paths.DATA/'decision/D1/plans'/f'{next_day}.json').is_file())):
+                    receipt['feed_skip'] = '已有预案或扫描原档，保留原批次'
+                else:
+                    attempt('feed', command, 'ashare.decision_feed')
+                    checks = inspect_day(day)
+            if not checks['trend'][0]:
+                attempt('trend', command, 'ashare.trend_research')
+            if not checks['model'][0]:
+                attempt('model', command, 'ashare.lab')
+            if (not checks['decision'][0] or 'model' in receipt['steps']
+                    or receipt['steps'].get('nav') == '执行完成'):
+                attempt('decision', command, 'ashare.decision_feed', 'offline')
+            if paths.enabled('research_pages') and receipt['steps'].keys() - {'comment','nav'}:
+                attempt('research', command, 'ashare.web_research')
+            if paths.enabled('backup') and not checks['backup'][0]:
+                attempt('backup', backup.sync, daily.log, now.date())
+            if paths.PUSH_ENABLED and (not checks['site'][0] or receipt['steps'].keys() & {'trend','model','decision','research'}):
+                attempt('publish', command, 'ashare', 'live')
+        if ready and (not checks['wealth'][0] or receipt['steps'].keys() & {'publish','decision','feed'}):
+            attempt('wealth',subprocess.run,[sys.executable,'-B',str(paths.HOME.parent/'hk_wealth.py'),'market'],check=True)
+        if following and (automation._read(folder/'2215-report.json').get('code') != 0
+                          or receipt['steps'].keys() - {'comment','wealth'}):
+            attempt('report',report)
+        receipt['after'] = inspect_day(day) if receipt['steps'] else checks
+        receipt['end'] = datetime.now(now.tzinfo).isoformat()
+        receipt['pending'] = [key for key,(ok,_) in receipt['after'].items() if not ok]
+        if receipt.get('report_pending') or ('report' in receipt['steps'] and 'report_pending' not in receipt):
+            receipt['pending'].append('report')
+        save()
+        print(day, receipt['steps'], '待核', receipt['pending'], flush=True)

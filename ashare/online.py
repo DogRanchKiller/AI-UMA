@@ -28,7 +28,7 @@ from . import assets, live, paths, run_status
 REPO = 'https://github.com/DogRanchKiller/ashare-live.git'   # 可用环境变量 ASHARE_SITE_REPO 换一个
 ITER = 600_000
 MIN_LEN = 8
-CHANNELS = ('复盘', '历史', '体检', '规则', '模拟', '因子', '发现', '个股分析')
+CHANNELS = ('复盘', '每日精选', '历史', '体检', '规则', '模拟', '因子', '发现', '个股分析')
 RESEARCH_CHANNELS = ('决策', 'AI研究', '事后复盘')
 DETAIL_GROUPS = 32
 DETAIL_START = '<script type="application/json" id="detail-changes" data-split>'
@@ -271,7 +271,7 @@ def _split_market(data, groups, add, tags):
         for code, row in rows.items():
             group = groups[int(code[2:]) % DETAIL_GROUPS]
             group.setdefault('past', {}).setdefault(day, {})[code] = row
-    # 旧存档也使用本次与分包协议配套的脚本。本地存档及兼容整包仍然自包含。
+    # 旧存档也使用本次与分包协议配套的脚本。本地存档仍然自包含。
     html = web_discover.page({**data, 'changes': {}, 'candles': {}})
     return html.partition(DETAIL_START)[0], html.partition('id="detail-candles">')[2].partition('</script>')[2]
 
@@ -293,8 +293,7 @@ def site_files(data: dict, pages: dict | None, key: bytes, salt: str, iterations
     boxes = {'data.json': box(entry)}
     if pages:
         files['brief-worker.js'] = assets.text('brief-worker.js').replace('__SHELL__', shell)
-        # 旧外壳还会读整包。分栏不带全站版号，只有内容或密钥变化才换校验码。
-        boxes['pages.json'] = box({'v': data['pages_v'], 'pages': pages}, compress=True)
+        # 分栏不带全站版号，只有内容或密钥变化才换校验码。
         tags = {}
         def add(name, content):
             part = box({'pages': {name: content}}, compress=True)
@@ -328,7 +327,12 @@ def site_files(data: dict, pages: dict | None, key: bytes, salt: str, iterations
                     raw = json.dumps(report, ensure_ascii=False, separators=(',', ':'))
                     channels['个股分析'] = start + raw.replace('<', '\\u003c') + end
             add(name, content)
-        boxes['pages-index.json'] = box({'v': data['pages_v'], 'tags': tags})
+        # 首页和栏目校验码一次取齐。完整简报仍留在 data.json，旧外壳也能直接打开。
+        home = entry.copy()
+        if entry.get('brief'):
+            home['brief'] = {k: entry['brief'].get(k) for k in ('up', 'down', 'target')}
+            home['briefTag'] = boxes['data.json']['tag']
+        boxes['pages-index.json'] = box({'v': data['pages_v'], 'tags': tags, 'home': home})
     return {**files, **{name: json.dumps(b) + '\n' for name, b in boxes.items()}}
 
 
@@ -365,7 +369,7 @@ def _verify_files(commit, hashes, *, repo=None):
 
 def _retired(files):
     """只处理当前分支托管的栏目与分片，保留盘前简报等独立产物。"""
-    managed = {f'page-{k}.json' for k in CHANNELS+RESEARCH_CHANNELS} | {'page-directory.json'}
+    managed = {f'page-{k}.json' for k in CHANNELS+RESEARCH_CHANNELS} | {'page-directory.json', 'pages.json'}
     tracked = _git('ls-tree','-z','--name-only','HEAD',check=False).stdout.split('\0')
     return [n for n in tracked if n not in files and
             (n in managed or re.fullmatch(r'page-(?:detail|market)-[0-9]+\.json',n))]
@@ -392,7 +396,7 @@ def check_receipt(day, feed):
             return False, '共享栏目已变化，需重打包'
         if proof['pages'] == current['pages'] and proof['pages_v'] != data['pages_v']:
             return False, '栏目版本不符'
-        files = {'.nojekyll','index.html','brief-worker.js','data.json','pages.json','pages-index.json',*(f'page-{k}.json' for k in channels)}
+        files = {'.nojekyll','index.html','brief-worker.js','data.json','pages-index.json',*(f'page-{k}.json' for k in channels)}
         if DETAIL_START in pages['发现']:
             files.update(f'page-detail-{i}.json' for i in range(DETAIL_GROUPS))
             days = _market_days(_market_data(pages['发现']))
@@ -424,7 +428,7 @@ def check_receipt(day, feed):
 def publish(data: dict, log, pages: dict | None = None) -> bool:
     """加密写进仓库副本，提交并推送。没设密码就不发；出错只记日志，不抛出。返回是否推送成功。
 
-    pages：栏目名 → 整页 HTML，同一把钥匙加密分栏和索引，保留旧版整包。
+    pages：栏目名 → 整页 HTML，同一把钥匙加密分栏和索引。
     """
     if not paths.PUSH_ENABLED:
         return _finished(log, 'skip', '独立目录试跑，仅生成本地页面')

@@ -83,6 +83,32 @@ def test_review_uses_requested_relay_and_records_only_public_settings(endpoint, 
     assert all(b'fixture-credential' not in p.read_bytes() for p in out.rglob('*') if p.is_file())
 
 
+def test_wealth_record_stays_on_default_with_review_assignment(endpoint, monkeypatch):
+    paper._write(relay.PROFILE, dict(relay.settings(), review_models={'Cedar':'review-only'}))
+    monkeypatch.setattr(relay, '_key', lambda config:'fixture-credential')
+    reply = endpoint.return_value.getresponse.return_value
+    reply.read.return_value = json.dumps(dict(model='test-model', modelVersion='v2',
+        usage=dict(total_tokens=18, cost_fen=7, extra='private'),
+        choices=[dict(finish_reason='stop', message=dict(content='{"summary":"ok"}'))])).encode()
+    assert relay.settings(reviewer='Cedar')['model'] == 'review-only'
+    assert relay.ask_record('收评', {}, timeout=15) == dict(answer={'summary':'ok'}, returned='test-model',
+                                                       version='v2', tokens={'total_tokens':18}, cost=None)
+    assert json.loads(endpoint.return_value.request.call_args.args[2])['model'] == 'test-model'
+    with pytest.raises(ValueError, match='模型配置变化'):
+        relay._ask('复核', {}, timeout=15, reviewer='Cedar', receipt={'model':'test-model'})
+    endpoint.assert_called_once_with('relay.example', timeout=15)
+
+
+@pytest.mark.parametrize('mapping', [{'A1':'other'}, {'Cedar':'  '}, {'Birch':{}}, ['unassigned']])
+def test_invalid_blind_assignment_never_changes_default_or_calls_service(endpoint, mapping):
+    config = relay.settings()
+    paper._write(relay.PROFILE, dict(config, review_models=mapping))
+    assert relay.settings() == config
+    with pytest.raises(ValueError, match='盲评模型分配'):
+        relay.settings(reviewer='Birch')
+    endpoint.assert_not_called()
+
+
 @pytest.mark.parametrize('status,body,expected', [
     (401,b'fixture-failure','HTTP 401'), (302,b'fixture-failure','HTTP 302'),
     (200,b'not-json','JSON'), (200,b'{"choices":[]}', 'JSON'),

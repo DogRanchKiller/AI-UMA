@@ -40,6 +40,24 @@ def folder(tmp_path, monkeypatch):
     return path
 
 
+def test_sina_coverage_excludes_excess_but_keeps_raw_values(folder):
+    previous = folder.parent / PREV
+    path = previous / 'market.csv'
+    frame = pd.read_csv(path)
+    frame['net_main'] = [1000., -1001.]
+    frame.to_csv(path, index=False)
+    (previous/'source.txt').write_text(sources.SINA_SOURCE, encoding='utf-8')
+    summary = dict(day=PREV, flow_source='新浪', flow_total=2, flow_count=1)
+    (previous/'summary.json').write_text(json.dumps(summary))
+    report = inspect_daily(DAY, 'am', PREV)
+    prior = report['previous_market']
+    assert not report['issues'] and prior['raw_equal'] and prior['usable_net'] == 1
+    assert prior['exceeds_amount'] == 1 and prior['missing_net'] == 0
+    summary['flow_count'] = 2
+    (previous/'summary.json').write_text(json.dumps(summary))
+    assert 'previous_market:invalid_snapshot' in inspect_daily(DAY, 'am', PREV)['issues']
+
+
 def test_read_only_stage_boundaries_and_continuity(folder, monkeypatch):
     allowed = {'auction.csv'}
     original = Path.open

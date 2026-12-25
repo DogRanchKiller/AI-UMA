@@ -78,6 +78,18 @@ def test_recovery(tmp_path):
     walkthrough(tmp_path)
 
 
+def test_fee_correction_reserves_only_unpaid_estimate():
+    events = sample()[:4]
+    events[2]['fee'] = 450
+    events.append(evt(5, 'fee', day='2026-12-16', deal='a', fee=300))
+    state = replay(A, events)
+    assert (state['fees'], state['reserved'], state['available']) == (550, 100000, 1701450)
+    events.append(evt(6, 'fee', day='2026-12-16', deal='b', fee=100))
+    state = replay(A, events)
+    assert (state['fees'], state['reserved'], state['available']) == (400, 100100, 1701500)
+    assert state['sellable'][C] == 0
+
+
 def test_dispute_and_correction(tmp_path):
     for e in sample()[:5]:
         confirm(tmp_path, A, e)

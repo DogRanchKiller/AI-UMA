@@ -1,6 +1,12 @@
 """按市场交易日对齐的本机样本；所有收益和涨幅均以百分数表示。"""
 from __future__ import annotations
 
+import mmap
+import os
+import shutil
+import sys
+import tempfile
+
 import numpy as np
 import pandas as pd
 
@@ -9,31 +15,23 @@ from . import history
 
 
 HORIZONS = (1, 3, 5, 20, 60)
+_BATCH_STOCKS = 128
+_MMAP_MIN_BYTES = 64 * 1024**2
 
 
-def _panel(frame, calendar, track, daily, *, breaks=None, coverage=None):
-    codes = sorted(frame.code.unique())
-    dates, stocks = pd.Index(calendar), pd.Index(codes)
-    idx = dates.get_indexer(frame.date), stocks.get_indexer(frame.code)
-
-    def wide(values, fill=np.nan):
-        grid = np.full((len(calendar), len(codes)), fill)
-        grid[idx] = values
-        return pd.DataFrame(grid)
-
-    scale = wide(frame.adj)
-    raw = wide(frame.close)
-    eligible = np.ones(scale.shape, dtype=bool)
-    known = np.zeros(scale.shape, dtype=bool)
-    flags = history.st_flags(daily.parent, frame)
+def _identity(daily, dates, stocks):
+    shape = len(dates), len(stocks)
+    eligible = np.ones(shape, dtype=bool)
+    known = np.zeros(shape, dtype=bool)
+    flags = history.st_flags(daily.parent)
     if len(flags):
         i = dates.get_indexer(flags.index.get_level_values('date'))
         j = stocks.get_indexer(flags.index.get_level_values('code'))
         hit = (i >= 0) & (j >= 0)
         known[i[hit], j[hit]] = True
         eligible[i[hit], j[hit]] = flags.to_numpy()[hit] == 0
-    verified = []
-    for i, day in enumerate(calendar):
+    snapshots = {}
+    for i, day in enumerate(dates):
         file = daily / day / 'market.csv'
         if not file.is_file():
             continue  # 无当日名称的旧截面仅作探索，不使用现名回填。
@@ -41,29 +39,133 @@ def _panel(frame, calendar, track, daily, *, breaks=None, coverage=None):
         if snap is None or not {'name', 'close'} <= set(snap):
             eligible[i] = False
             continue
-        snap = snap.set_index('code').reindex(codes)
+        snap = snap.set_index('code').reindex(stocks)
         known[i] |= snap.name.notna().to_numpy()
         eligible[i] &= snap.name.fillna('').map(board.tradable_name).to_numpy()
-        match = np.isclose(raw.iloc[i], pd.to_numeric(snap.close, errors='coerce'), rtol=0, atol=.0001)
-        scale.iloc[i, ~match] = np.nan
-        verified.append(day)
+        snapshots[i] = pd.to_numeric(snap.close, errors='coerce').to_numpy()
+    return eligible, known, snapshots
 
-    close = raw * scale
-    high, low = wide(frame.high) * scale, wide(frame.low) * scale
-    volume = wide(frame.volume)
-    continuous = close.rolling(61).count().eq(61).to_numpy(copy=True)
-    seam = np.full(len(codes), len(calendar))
+
+def _selection(batches, dates, stocks, daily, breaks, coverage):
+    # 第一遍只确定连续性和入样位置。整段交易日始终在同一批内，不截断滚动窗口。
+    eligible, known, snapshots = _identity(daily, dates, stocks)
+    continuous = np.zeros(eligible.shape, dtype=bool)
+    mismatch = np.zeros_like(continuous)
+    for cols, part, idx in batches():
+        if 'isST' in part:
+            flags = pd.to_numeric(part.isST, errors='coerce')
+            # 任一来源报 ST 即排除（同日重复记录也取最大值）。
+            for flag in (0, 1):
+                hit = flags.eq(flag).fillna(False).to_numpy() & (idx[0] >= 0)
+                pos = idx[0][hit], idx[1][hit]
+                known[:, cols][pos] = True
+                if flag:
+                    eligible[:, cols][pos] = False
+        prices = np.full(continuous[:, cols].shape, np.nan)
+        prices[idx] = part.close
+        for i, snap in snapshots.items():
+            mismatch[i, cols] = ~np.isclose(prices[i], snap[cols], rtol=0, atol=.0001)
+        prices[idx] *= part.adj.to_numpy()
+        prices[mismatch[:, cols]] = np.nan
+        continuous[:, cols] = pd.DataFrame(prices).rolling(61).count().eq(61).to_numpy()
+    seam = np.full(len(stocks), len(dates))
     for code, day in (breaks or {}).items():
         i, j = dates.get_loc(day), stocks.get_loc(code)
         seam[j] = i
         continuous[i:i + 60, j] = False
-    selected = (continuous & eligible).nonzero()
     if coverage is not None:
-        coverage.update(identity_rows=int(known[selected].sum()), excluded_rows=int((continuous & ~eligible).sum()))
+        coverage.update(identity_rows=int((known & continuous & eligible).sum()),
+                        excluded_rows=int((continuous & ~eligible).sum()))
+    continuous &= eligible
+    return continuous, eligible, known, mismatch, seam, [dates[i] for i in snapshots]
+
+
+def _result_columns(values, size, root):
+    """大样本的浮点列共用一个无名临时文件，由最后一个数组视图持有。"""
+    floats = [name for name, col in values.items() if col.dtype == np.float64]
+    length = size * len(floats) * np.dtype(np.float64).itemsize
+    mapped = {}
+    if (length >= _MMAP_MIN_BYTES and sys.platform == 'linux' and root == paths.DATA
+            and paths.enabled('formal') and hasattr(os, 'posix_fallocate')):
+        try:
+            # 使用数据盘而非可能位于内存的 /tmp。先实际留足空间，避免稀疏文件写满时 SIGBUS。
+            if shutil.disk_usage(root).free >= length + 1024**3:
+                with tempfile.TemporaryFile(dir=root) as file:
+                    os.posix_fallocate(file.fileno(), 0, length)
+                    buffer = mmap.mmap(file.fileno(), length, access=mmap.ACCESS_WRITE)
+                block = np.ndarray((len(floats), size), dtype=np.float64, buffer=buffer)
+                mapped = dict(zip(floats, block))
+        except OSError:
+            pass  # 文件系统不支持预分配或空间不足时仍用原精度内存列。
+    return {name: mapped[name] if name in mapped else np.empty(size, dtype=col.dtype)
+            for name, col in values.items()}
+
+
+def _panel(frame, calendar, track, daily, *, breaks=None, coverage=None):
+    dates, stocks = pd.Index(calendar), pd.Index(sorted(frame.code.unique()))
+    # history.load 已按股票排列，直接切片；外部传入乱序日线时只排序行号。
+    stock_ids = stocks.get_indexer(frame.code)
+    order = None if pd.Index(stock_ids).is_monotonic_increasing else stock_ids.argsort(kind='stable')
+    edges = np.arange(0, len(stocks), _BATCH_STOCKS)
+    bounds = np.searchsorted(stock_ids, edges, sorter=order).tolist() + [len(frame)]
+
+    def batches():
+        for k, start in enumerate(edges):
+            cols = slice(start, start + _BATCH_STOCKS)
+            rows = slice(bounds[k], bounds[k + 1])
+            if order is not None:
+                rows = order[rows]
+            part = frame.iloc[rows]
+            idx = dates.get_indexer(part.date), stock_ids[rows] - start
+            yield cols, part, idx
+
+    continuous, eligible, known, mismatch, seam, verified = _selection(
+        batches, dates, stocks, daily, breaks, coverage)
+    listed = np.zeros(eligible.shape, dtype=bool)
+    i, j = dates.get_indexer(track.date), stocks.get_indexer(track.code)
+    hit = (i >= 0) & (j >= 0)
+    listed[i[hit], j[hit]] = True
+    # 每日分配一段连续行号，按代码递增写入，不保留分表也不再拼接、排序。
+    counts = continuous.sum(axis=1)
+    offsets = counts.cumsum() - counts
+    size = int(counts.sum())
+    date_values = np.asarray(calendar, dtype=object)
+    code_values = stocks.to_numpy(dtype=object)
+    data = {'date': np.repeat(date_values, counts), 'code': np.empty(size, dtype=object)}
+    for cols, part, idx in batches():
+        selected = continuous[:, cols].nonzero()
+        days, columns = selected
+        count = continuous[:, cols].sum(axis=1)
+        dest = np.arange(len(days)) + np.repeat(offsets - (count.cumsum() - count), count)
+        offsets += count
+        data['code'][dest] = code_values[cols][columns]
+        values = _features(part, idx, selected, eligible[:, cols], known[:, cols], listed[:, cols],
+                           mismatch[:, cols], seam[cols], date_values)
+        if cols.start == 0:
+            data.update(_result_columns(values, size, daily.parent))
+        for name, column in values.items():
+            data[name][dest] = column
+        del values
+    # 逐列推断字符串（全空的结果日仍为 object），避免同时留两份日期列。
+    for name, column in data.items():
+        if column.dtype == object:
+            data[name] = pd.Series(column, copy=False)
+    return pd.DataFrame(data, copy=False), verified
+
+
+def _features(frame, idx, selected, eligible, known, listed, mismatch, seam, date_values):
+    def wide(values, fill=np.nan):
+        grid = np.full(eligible.shape, fill)
+        grid[idx] = values
+        return pd.DataFrame(grid)
+
+    scale = wide(frame.adj).mask(mismatch)
+    raw = wide(frame.close)
+    close = raw * scale
+    high, low = wide(frame.high) * scale, wide(frame.low) * scale
+    volume = wide(frame.volume)
     days, columns = selected
-    date_values = np.array(calendar, dtype=object)
-    data = {'date': date_values[days], 'code': np.array(codes, dtype=object)[columns],
-            'close': raw.to_numpy()[selected], 'identity_known': known[selected]}
+    data = {'close': raw.to_numpy()[selected], 'identity_known': known[selected]}
     for n in (1, 5, 20, 60):
         data[f'r{n}'] = ((close / close.shift(n) - 1) * 100).to_numpy()[selected]
         if n > 1:
@@ -77,12 +179,9 @@ def _panel(frame, calendar, track, daily, *, breaks=None, coverage=None):
     data['atr'] = (tr.rolling(14).mean() / scale).to_numpy()[selected]
     upper = patterns.upper_limit(frame.preclose)
     data['is_limit'] = wide(patterns.closed_at_limit(frame, upper), False).to_numpy()[selected]
-    listed = np.zeros(scale.shape, dtype=bool)
-    i, j = dates.get_indexer(track.date), stocks.get_indexer(track.code)
-    hit = (i >= 0) & (j >= 0)
-    listed[i[hit], j[hit]] = True
     data['listed'] = listed[selected]
 
+    calendar = date_values
     opening = wide(frame.open) * scale
     data['next_eligible'] = (days + 1 < len(calendar)) & (eligible & scale.notna().to_numpy())[
         np.minimum(days + 1, len(calendar)-1), columns]
@@ -96,7 +195,7 @@ def _panel(frame, calendar, track, daily, *, breaks=None, coverage=None):
         in_range = (target < len(calendar)) & np.isfinite(entry)
         ix = target[in_range], columns[in_range]
         valid = np.flatnonzero(in_range)[np.isfinite(filled[ix])]
-        if breaks:
+        if (seam < len(calendar)).any():
             # 接缝校验失败，不能用另一基准的价格给旧信号结算，顺延卖出也一样。
             cut = seam[columns[valid]]
             valid = valid[(days[valid] >= cut) | (actual[target[valid], columns[valid]] < cut)]
@@ -105,7 +204,7 @@ def _panel(frame, calendar, track, daily, *, breaks=None, coverage=None):
         ret[valid] = (filled[sale] / entry[valid] - 1 - patterns.COST) * 100
         end[valid] = date_values[actual[sale].astype(int)]
         data[f'y{h}'], data[f'end{h}'] = ret, end
-    return pd.DataFrame(data), verified
+    return data
 
 
 def load(data=None, *, through=None):

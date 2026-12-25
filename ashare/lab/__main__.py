@@ -4,10 +4,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 from importlib import import_module
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .. import board, daily, paper, paths, patterns
+from ..model_checkpoint import Checkpoints
 from . import blind, review, sample, stage_text
 
 
@@ -25,10 +28,10 @@ def version():
 
 def evaluate(ctx, reviews):
     ctx.update(version=version(), results={}, reviews=reviews)
+    checkpoints = Checkpoints(ctx)
     for i, name in enumerate(STAGES, 1):
-        result = import_module(f'.{name}', __package__).run(ctx)
-        json.dumps(result, allow_nan=False)
-        ctx['results'][str(i)] = result
+        compute = import_module(f'.{name}', __package__).run
+        ctx['results'][str(i)] = checkpoints.run(name, compute, ctx)
     p = ctx['panel']
     return {'day': ctx['day'], 'version': ctx['version'], 'start': p.date.min(),
             'days': int(p.date.nunique()), 'rows': len(p), 'verified': ctx['verified'],
@@ -57,6 +60,13 @@ def markdown(report):
 
 
 def refresh(*, expected_day=None, review_files=None):
+    from ..resource_guard import heavy
+
+    with heavy('model'):
+        return _refresh(expected_day, review_files)
+
+
+def _refresh(expected_day, review_files):
     ctx = sample.load()
     if expected_day and expected_day != ctx['day']:
         raise ValueError(f"日线截至 {ctx['day']}，与决策资料 {expected_day} 不一致")
@@ -74,6 +84,14 @@ def refresh(*, expected_day=None, review_files=None):
         daily._write_text(json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2), target)
         daily._write_text(markdown(report), paths.REPORTS/'模型研究-导入回顾.md')
         return f"仅导入回顾 {report['day']} · 复盘/模型研究-导入回顾.md"
+    latest = ctx['out'] / 'latest.json'
+    if latest.is_file():
+        try:
+            previous = paper._read(latest).get('day')
+        except (ValueError, AttributeError):
+            previous = None  # 损坏的报告允许完整重算修复。
+        if isinstance(previous, str) and previous > ctx['day']:
+            raise ValueError('已有更新交易日的模型研究，禁止用旧批次覆盖')
     report = evaluate(ctx, reviews)
     folder = ctx['out']/'blind'/ctx['day']
     stage = report['stages']['7']
@@ -85,9 +103,23 @@ def refresh(*, expected_day=None, review_files=None):
         stage['case_index'] = paper._read(folder/'seal.json')['cases']
     blind.reconcile(ctx, stage)
     text = markdown(report)
-    daily._write_text(json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2), ctx['out'] / 'latest.json')
+    payload = json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2)
     target = paths.REPORTS / '模型研究.md'
-    daily._write_text(text, target)
+    # latest 是正式读入口，最后原子替换；写入失败时恢复与旧版配套的正文。
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=target.parent) as tmp:
+        backup = Path(tmp) / target.name
+        if target.exists():
+            shutil.copy2(target, backup)
+        daily._write_text(text, target)
+        try:
+            daily._write_text(payload, latest)
+        except BaseException:
+            if backup.exists():
+                backup.replace(target)
+            else:
+                target.unlink()
+            raise
     return f"模型研究 {report['day']} · {report['days']} 个信号日 · 复盘/{target.name}"
 
 

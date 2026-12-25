@@ -63,7 +63,7 @@ def _bar(values):
     return op, high, low, close, int(volume), amount
 
 
-def _daypack(raw, day):
+def _daypack(raw, day, *, previous=None, halted=None):
     """g4day 的 cod 与 md1 按行号配对，股数和成交额分别为 uint64、double。"""
     stamp = date.fromisoformat(day).strftime('%y%m%d')
     result = {}
@@ -83,6 +83,15 @@ def _daypack(raw, day):
                 if not (board.is_main(code) or code.startswith(('sh5', 'sz15'))):
                     continue
                 values = struct.unpack_from('<4d12xQ8xd', quotes, i*512+12)
+                if previous is not None:
+                    if code in previous:
+                        raise ValueError('日包代码重复')
+                    previous[code] = struct.unpack_from('<d', quotes, i*512+4)[0]
+                    # 沪市无成交时收盘沿用昨收，深市日包该字段为零。
+                    if (halted is not None and values[:3] == (0,0,0) and values[4:] == (0,0)
+                            and math.isfinite(previous[code]) and previous[code] > 0
+                            and (values[3] == previous[code] or (market == 'sz' and values[3] == 0))):
+                        halted.add(code)
                 if not values[4]:
                     continue
                 if code in result:

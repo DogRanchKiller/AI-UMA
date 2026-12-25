@@ -214,6 +214,7 @@ assert.match(result(),/账本净资产 20,000\.00 .*组合已有风险 85.27/);
 input('entry',11.9); input('risk',1000); input('qty',100);
 assert.match(result(),/手填价 11.90.*单股累计 1.5% 最多 65.00 元/);
 select(b); assert.match(result(),/账本收盘 6.00.*本股已有风险 85.27/);
+assert.match(result(),/上限 0 股.*本股有待卖股份/);
 assert.match(result(),/已持 100 股.*待卖 100 · 可再卖 0/);
 assert.equal(acc.positions[0].qty,100);
 acc.marks[b]=6.2; acc.cash=19380; acc.pending={}; events['desk:ledger']();

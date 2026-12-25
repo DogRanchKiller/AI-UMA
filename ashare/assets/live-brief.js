@@ -155,6 +155,11 @@ const briefView = (() => {
 
   function render() {
     const b = S.data?.brief;
+    if (S.data?.briefTag && $('brief-sync').hidden) {
+      // 交易时段即使停在总览也要记录竞价和盘中变化。
+      const now = bj(Date.now());
+      if (viewName() === '盘中' || (now.day === b.target && now.min >= 565 && now.min <= 900)) loadBrief(S.data);
+    }
     root.hidden = !b || b.day !== S.data.day;
     if (root.hidden) { $('brief-title').textContent = '盘中'; return; }
     const now = bj(Date.now()), p = phase(now), q = S.quotes, session = bookSession(Date.now());

@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import hashlib
 import json
 import os
@@ -92,6 +92,86 @@ def hk_instance(tmp_path,monkeypatch):
     return runtime,old,config
 
 
+@pytest.mark.parametrize('forward,quality,expected', [(b'',0,1),
+    (b'{"state":"late","day":"2026-12-17","target_day":"2026-12-18","pending_days":["2026-12-18"]}',0,2),
+    (b'{"state":"waiting","day":"2026-12-17","target_day":"2026-12-18","pending_days":["2026-12-18"]}',1,1)])
+def test_research_wait_distinct_from_failure(hk_instance, monkeypatch, forward, quality, expected):
+    from ashare import paths
+    runtime, _, _ = hk_instance
+    monkeypatch.setattr(paths, 'research_jobs', lambda: True)
+    def run(cmd, **kw):
+        module = cmd[3]
+        if module == 'ashare.forward_daily':
+            kw['stdout'].write(forward)
+            return SimpleNamespace(returncode=2)
+        if module == 'ashare.market_readiness':
+            kw['stdout'].write(b'{"status":"ok","gaps":[]}')
+            return SimpleNamespace(returncode=quality)
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(runtime.subprocess, 'run', run)
+    with pytest.raises(SystemExit) as exc:
+        runtime.research(runtime.FORMAL)
+    result = json.loads((runtime.FORMAL/'data/automation/2026-12-18/0934-research.json').read_bytes())
+    assert exc.value.code == result['code'] == expected and result['steps']['report'] == 0
+    assert ('forward_waiting' in result) == bool(forward)
+
+
+def test_evening_links_failure_still_checks_quality_and_runs_research(hk_instance, monkeypatch):
+    from ashare import paths
+    runtime, _, _ = hk_instance
+    monkeypatch.setattr(runtime, 'NOW', NOW.replace(hour=18, minute=10))
+    monkeypatch.setattr(paths, 'research_jobs', lambda: True)
+    calls = []
+    def run(cmd, **kw):
+        calls.append(cmd[3:])
+        if cmd[3] == 'ashare.market_readiness':
+            kw['stdout'].write(b'{"status":"degraded","gaps":["links"]}')
+        return SimpleNamespace(returncode=int(cmd[3] == 'ashare.market_links'))
+    monkeypatch.setattr(runtime.subprocess, 'run', run)
+    with pytest.raises(SystemExit) as exc:
+        runtime.research(runtime.FORMAL)
+    assert exc.value.code == 1
+    assert calls[1] == ['ashare.market_links', '2026-12-18', '--online', '--close-check']
+    assert [args[0] for args in calls[2:]] == ['ashare.market_readiness', 'ashare.evolution', 'ashare.web_research']
+
+
+def test_late_screen_failure_keeps_forward_and_report(hk_instance, monkeypatch):
+    from ashare import paths
+    runtime, _, _ = hk_instance
+    monkeypatch.setattr(runtime, 'NOW', NOW.replace(hour=21, minute=50))
+    monkeypatch.setattr(paths, 'research_jobs', lambda: True)
+    calls = []
+    def run(cmd, **kw):
+        calls.append(cmd[3])
+        if cmd[3] == 'ashare.market_readiness':
+            kw['stdout'].write(b'{"status":"ok","gaps":[]}')
+        return SimpleNamespace(returncode=int(cmd[3] == 'ashare.evo_screen'))
+    monkeypatch.setattr(runtime.subprocess, 'run', run)
+    with pytest.raises(SystemExit) as exc:
+        runtime.research(runtime.FORMAL)
+    assert exc.value.code == 1
+    assert calls[0] == 'ashare.forward_daily'
+    assert calls[-3:] == ['ashare.evolution', 'ashare.evo_screen', 'ashare.web_research']
+
+
+def test_early_research_updates_indices_before_quality(hk_instance, monkeypatch):
+    from ashare import paths
+    runtime, _, _ = hk_instance
+    monkeypatch.setattr(runtime, 'NOW', NOW.replace(hour=7, minute=55))
+    monkeypatch.setattr(paths, 'research_jobs', lambda: True)
+    calls = []
+    def run(cmd, **kw):
+        calls.append(cmd[3:])
+        if cmd[3] == 'ashare.market_readiness':
+            kw['stdout'].write(b'{"status":"ok","gaps":[]}')
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(runtime.subprocess, 'run', run)
+    runtime.research(runtime.FORMAL)
+    assert calls[0] == ['ashare.premarket','--indices-only']
+    assert [args[0] for args in calls[1:]] == ['ashare.forward_daily', 'ashare.market_readiness',
+                                             'ashare.evolution', 'ashare.web_research']
+
+
 def test_handover_uses_verified_instance_and_next_session(hk_instance):
     runtime,old,config = hk_instance
     formal = runtime.FORMAL
@@ -141,9 +221,75 @@ def test_formal_start_checks_unpublished_sessions_before_today(hk_instance,monke
     (runtime.FORMAL/'formal_enabled').touch()
     with pytest.raises(ValueError,match='2026-12-18'):
         runtime.current_home()
+    assert runtime.current_home(operational=True) == runtime.FORMAL
     close_files(runtime.FORMAL,'2026-12-18')
     assert runtime.current_home()==runtime.FORMAL
     assert [g['day'] for g in runtime.formal_status()['close_gaps']]==['2026-12-21']
+
+
+def test_incident_notice_transitions_and_no_duplicates(tmp_path):
+    folder = tmp_path/'automation'/str(NOW.date())
+    for flag in ('formal','private_jobs','notify'):
+        (tmp_path/f'{flag}_enabled').touch()
+    (tmp_path/'reader.bin').write_bytes(b'fixture')
+    pre = SimpleNamespace(DATA=tmp_path,STATE=tmp_path,ROOT=tmp_path,WX=tmp_path,now=lambda:NOW,
+                          read=lambda p:json.loads(p.read_bytes()),dump=lambda p,o:p.write_text(json.dumps(o)),
+                          link=MagicMock(return_value='encrypted'),deliver_notice=MagicMock())
+    for ok in (False,False,True,True):
+        observer.record(folder/'incidents.json',NOW,{'calendar':False,'model':ok})
+        pre.dump(folder/'0934-inspect.json',dict(plan={},checks={'模型研究':ok},details={'model':'样本待核'}))
+        observer.send_changes(pre,NOW)
+    assert [call.args[2] for call in pre.deliver_notice.call_args_list] == ['运行巡检·新增1项恢复0项','运行巡检·新增0项恢复1项']
+    assert pre.link.call_args_list[0].args[0][2][1] == ['模型研究','样本待核']
+    # 接管前漏过的盘前档不能被系统采样带出；也不能报已有模型缺口已恢复。
+    pre.dump(folder.parent/'alert-state.json', {'model':str(NOW.date())})
+    observer.record(folder/'incidents.json',NOW,{'09':False,'model':False})
+    for ok in (False,False,True,True):
+        observer.record(folder/'incidents.json',NOW,{'resources':ok})
+        pre.dump(folder/'0934-inspect.json',dict(plan={},checks={'服务器资源压力':ok}))
+        observer.send_changes(pre,NOW)
+    assert pre.deliver_notice.call_count == 4
+    assert pre.read(folder.parent/'alert-state.json') == {'model':str(NOW.date())}
+    assert pre.link.call_args_list[2].args[0][2][0] == ['新增待核','服务器资源压力']
+
+
+def test_regime_retries_publication_without_another_rebuild(hk_instance,monkeypatch):
+    from ashare import bars, daily, paths, regime
+    runtime,_,_ = hk_instance
+    monkeypatch.setattr(paths,'DATA',runtime.FORMAL/'data')
+    monkeypatch.setattr(runtime,'NOW',NOW.replace(hour=1,minute=10))
+    monkeypatch.setattr(daily,'_live_batch',lambda:('2026-12-17',()))
+    monkeypatch.setattr(bars,'load',lambda:None)
+    monkeypatch.setattr(bars,'dates',lambda _:['2026-12-17'])
+    rebuild = MagicMock(return_value={'through':'2026-12-17'})
+    monkeypatch.setattr(regime,'stale',MagicMock(side_effect=[True,False]))
+    monkeypatch.setattr(regime,'rebuild',rebuild)
+    monkeypatch.setattr(daily,'write_doc_pages',MagicMock())
+    publish = MagicMock(side_effect=[False,True])
+    monkeypatch.setattr(daily,'refresh_live',publish)
+    with pytest.raises(RuntimeError,match='发布未完成'):
+        runtime.night_regime()
+    runtime.night_regime()
+    runtime.night_regime()
+    assert rebuild.call_count == 1 and publish.call_count == 2
+    assert json.loads((paths.DATA/'automation/2026-12-18/regime.json').read_bytes())['code'] == 0
+
+
+def test_paused_session_keeps_gap_and_checks_next_session(hk_instance,monkeypatch):
+    runtime,_,config = hk_instance
+    (runtime.FORMAL/'formal_enabled').touch()
+    config.write_text(json.dumps(dict(json.loads(config.read_bytes()),paused_sessions=['2026-12-18'])))
+    monkeypatch.setattr(runtime,'NOW',NOW.replace(day=21,hour=8))
+    assert runtime.current_home()==runtime.FORMAL
+    assert [g['day'] for g in runtime.formal_status()['close_gaps']]==['2026-12-18']
+    monkeypatch.setattr(runtime,'NOW',NOW.replace(day=22,hour=8))
+    with pytest.raises(ValueError,match='2026-12-21'):
+        runtime.current_home()
+    folder = runtime.FORMAL/'data/daily/2026-12-18'
+    folder.mkdir()
+    (folder/'market.csv').touch()
+    with pytest.raises(ValueError,match='2026-12-18'):
+        runtime.current_home()
 
 
 def test_formal_status_reports_gap_without_rewriting_history(hk_instance,monkeypatch,capsys):
@@ -284,6 +430,15 @@ def test_backup_keeps_stopped_continuation_and_source(tmp_path,monkeypatch):
         list(hk_backup.sources(work))
 
 
+def test_backup_uses_only_installed_project_jobs(hk_instance, monkeypatch):
+    runtime, _, _ = hk_instance
+    monkeypatch.setitem(sys.modules, 'hk_runtime', runtime)
+    from deploy import hk_backup
+    cron = b'1 2 * * * other\n2 3 * * * current # uma-full-hk\n'
+    monkeypatch.setattr(hk_backup.subprocess, 'check_output', lambda args: cron)
+    assert hk_backup.active_schedule() == b'2 3 * * * current # uma-full-hk\n'
+
+
 def test_failed_books_preserve_pending_archive_without_verified_receipt(hk_instance,monkeypatch,tmp_path):
     runtime,_,_ = hk_instance
     monkeypatch.setitem(sys.modules,'hk_runtime',runtime)
@@ -293,7 +448,7 @@ def test_failed_books_preserve_pending_archive_without_verified_receipt(hk_insta
     (work/'restored/state').mkdir(parents=True)
     previous = folder/'verified.json'
     previous.write_bytes(b'previous')
-    target = folder/'hongkong-1.tar.gz'
+    target = folder/'hongkong-1.json'
     target.write_bytes(b'verified')
     archive = work/target.name
     archive.write_bytes(b'pending')
@@ -302,9 +457,68 @@ def test_failed_books_preserve_pending_archive_without_verified_receipt(hk_insta
     monkeypatch.setattr(hk_backup.subprocess,'check_output',MagicMock(side_effect=failure))
     with pytest.raises(hk_backup.subprocess.CalledProcessError):
         hk_backup.verify_books(work/'restored',archive,digest,folder)
-    assert (folder/'pending.tar.gz').read_bytes()==b'pending'
-    assert (folder/'pending.tar.sha256').read_text().split()==[digest,'pending.tar.gz']
+    assert (folder/'pending.json').read_bytes()==b'pending'
+    assert (folder/'pending.sha256').read_text().split()==[digest,'pending.json']
     assert previous.read_bytes()==b'previous' and target.read_bytes()==b'verified'
+
+
+@pytest.mark.parametrize('free,ok', [(1100+1024, True), (1099+1024, False)])
+def test_backup_checks_space_before_writing(hk_instance, monkeypatch, tmp_path, free, ok):
+    runtime, _, _ = hk_instance
+    monkeypatch.setitem(sys.modules, 'hk_runtime', runtime)
+    from deploy import hk_backup
+    # 恢复要 800 MiB；a、b 同内容，c 已存过，新增只算 200 + 100。
+    rows = {n: [k*64, m << 20, 0o600, 0] for n, k, m in (('a','a',200), ('b','a',200), ('c','b',300), ('d','c',100))}
+    monkeypatch.setattr(hk_backup.store, 'find', lambda folder, key: key[0] == 'b')
+    monkeypatch.setattr(hk_backup.shutil, 'disk_usage', lambda path: MagicMock(free=free << 20))
+    if ok:
+        hk_backup.check_space(rows, tmp_path)
+    else:
+        with pytest.raises(ValueError, match='磁盘空间不足'):
+            hk_backup.check_space(rows, tmp_path)
+
+
+def test_backup_store_rotates_old_archive_and_repairs_damage(hk_instance, monkeypatch, tmp_path):
+    runtime, _, _ = hk_instance
+    monkeypatch.setitem(sys.modules, 'hk_runtime', runtime)
+    from deploy import hk_backup
+    source, root = tmp_path/'source', tmp_path/'root'
+    names = ('hk_runtime.py', 'hk_backup.py', 'app/ashare/duty.py', 'state/data/paper/account.json',
+             'state/data/paper-a2/account.json', 'state/data/wt/finance-1217/ashare/wealth_service.py',
+             'office/office.json', 'office/market.json', 'office/quotes.js', 'preopen/hk_preopen.py',
+             'preopen/state/data/bars.csv.gz', 'preopen/state/复盘/趋势研究.html', 'bin/git',
+             'state/data/review/p0-1217/pc-probe.json.gz', 'state/data/wt/finance-1217/ashare/assets/wealth-push.webmanifest')
+    for name in names:
+        (source/name).parent.mkdir(parents=True, exist_ok=True)
+        (source/name).write_text(name, encoding='utf8')
+    (source/'bin/git').chmod(0o700)
+    folder = root/'private-backup'
+    folder.mkdir(parents=True)
+    clock = MagicMock()
+    clock.today.return_value = date(2026, 12, 24)
+    slot = f'hongkong-{date(2026, 12, 24).toordinal()%3}'
+    for suffix in ('.tar.gz', '.tar.sha256'):
+        (folder/(slot+suffix)).write_bytes(b'old')
+    other = folder/'hongkong-other.tar.gz'
+    other.write_bytes(b'old')
+    for key, value in (('ROOT', root), ('date', clock), ('sources', lambda work: ((source/n, n) for n in names)),
+                       ('active_schedule', lambda: b'job\n'), ('verify_books', lambda *args: {'state': {}})):
+        monkeypatch.setattr(hk_backup, key, value)
+    monkeypatch.setattr(hk_backup.subprocess, 'run', MagicMock())
+    hk_backup.save()
+    assert not (folder/(slot+'.tar.gz')).exists() and not (folder/(slot+'.tar.sha256')).exists() and other.exists()
+    proof = json.loads((folder/'verified.json').read_bytes())
+    assert proof['name'] == slot+'.json' and proof['files'] == len(names)+2 and proof['schedule_lines'] == 1
+    # 次晚发现存过的内容坏了，用原件补存后照常完成，上一晚的清单也随之可恢复。
+    first = folder/proof['name']
+    item = hk_backup.store.find(folder, hk_backup.store.digest(source/'office/quotes.js'))
+    item.write_bytes(b'broken')
+    (source/'office/office.json').write_text('changed', encoding='utf8')
+    clock.today.return_value = date(2026, 12, 25)
+    hk_backup.save()
+    hk_backup.store.restore(first, tmp_path/'first', proof['sha256'])
+    assert (tmp_path/'first/office/office.json').read_text('utf8') == 'office/office.json'
+    assert not (folder/'checking.tmp').exists()
 
 
 def sample(plan, root, clock=NOW):
@@ -361,13 +575,14 @@ def test_runtime_unavailable_keeps_business_alerts(tmp_path):
     assert '01' in json.loads(path.read_bytes())['open']
 
 
-def test_cold_restore_proof_on_weekend(tmp_path):
+@pytest.mark.parametrize('suffix', ['.json', '.tar.gz'])
+def test_cold_restore_proof_on_weekend(tmp_path, suffix):
     now = datetime.fromisoformat('2026-12-19T23:50:00+08:00')
     plan = observer.schedule(now, True)
     assert set(plan) == {'18'}
     folder = tmp_path/'private-backup'
     folder.mkdir()
-    archive = folder/f'hongkong-{now.date().toordinal()%3}.tar.gz'
+    archive = folder/f'hongkong-{now.date().toordinal()%3}{suffix}'
     archive.write_bytes(b'archive')
     sha = hashlib.sha256(archive.read_bytes()).hexdigest()
     archive.with_suffix('.sha256').write_text(f'{sha}  {archive.name}\n')

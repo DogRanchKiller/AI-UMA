@@ -1,0 +1,189 @@
+"""仅用临时收盘档验证香港晚间接续。"""
+from datetime import datetime
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+import pandas as pd
+import pytest
+
+import ashare
+from ashare import bars, fund_repair, paths, web_stock
+from deploy import hk_recovery as recovery
+
+
+DAY = '2026-12-23'
+
+
+def clock(hm):
+    return datetime.fromisoformat(f'{DAY}T{hm}+08:00')
+
+
+@pytest.fixture
+def home(tmp_path,monkeypatch):
+    state = tmp_path/'state'
+    data = state/'data'
+    for name, path in dict(HOME=state,DATA=data,DAILY=data/'daily',BARS=data/'bars.csv.gz',
+                           REPORTS=state/'复盘',LOG=data/'run.log').items():
+        monkeypatch.setattr(paths,name,path)
+    state.mkdir()
+    monkeypatch.setattr(paths,'PUSH_ENABLED',True)
+    monkeypatch.setattr(sys,'path',sys.path.copy())
+    busy = set()
+    def flock(file,flags):
+        assert flags == 3
+        if Path(file.name).stem in busy:
+            raise BlockingIOError
+    monkeypatch.setitem(sys.modules,'fcntl',SimpleNamespace(flock=flock,LOCK_EX=1,LOCK_NB=2))
+    return busy
+
+
+@pytest.fixture
+def evening(home,monkeypatch):
+    folder = paths.DATA/'automation'/DAY
+    folder.mkdir(parents=True)
+    (folder/'2215-report.json').write_text('{"code":1}')
+    monkeypatch.setattr(recovery,'datetime',SimpleNamespace(now=lambda tz:clock('22:32')))
+    monkeypatch.setattr(fund_repair,'datetime',recovery.datetime)
+    monkeypatch.setattr(recovery.automation,'_ready',lambda day:True)
+    monkeypatch.setattr(recovery.automation,'_note_plan',lambda *args:(None,'旧稿',None))
+    calls = []
+    missing = {'fund','wealth'}
+    def inspect(day):
+        return {key:(key not in missing,'') for key in
+                ('bars','flow','paper','ai','feed','fund','trend','model','decision','site','wealth')}
+    def command(argv,**kwargs):
+        if argv[-1] == 'market':
+            assert Path(argv[-2]).name == 'hk_wealth.py'
+            missing.discard('wealth')
+            calls.append('market')
+        else:
+            calls.append(' '.join(argv[3:]))
+    def report(day,repair):
+        assert not repair
+        calls.append('report')
+        return ['D1结算']
+    monkeypatch.setattr(recovery,'inspect_day',inspect)
+    monkeypatch.setattr(recovery.automation,'_audit',report)
+    monkeypatch.setattr(recovery.subprocess,'run',command)
+    return folder,calls,missing
+
+
+def test_busy_audit_then_report_recovers_market_once(home,evening,monkeypatch):
+    folder,calls,missing = evening
+    feed = paths.DATA/'decision'/f'{DAY}.json'
+    feed.parent.mkdir()
+    feed.write_text(json.dumps(dict(day=DAY,updated=DAY+'T20:47',reports={},quotes={},news={},
+                                    funds={'sh510300':{DAY:[4,None,10,'腾讯',None]}})))
+    monkeypatch.setattr(fund_repair.feed.allocation,'build',lambda day:dict(funds=[dict(code='sh510300')]))
+    def nav(code,start,day,dates,attempt):
+        assert code == 'sh510300' and start == day == DAY and dates == {DAY}
+        calls.append('nav')
+        missing.remove('fund')
+        return {DAY:4.01},{}
+    monkeypatch.setattr(fund_repair.feed,'_nav',nav)
+    home.add('audit')
+    recovery.run(clock('22:05'))
+    home.clear()
+    home.add('report')
+    recovery.run(clock('22:20'))
+    home.clear()
+    assert not calls
+    assert json.loads((folder/'2205-recover.json').read_bytes())['busy'] == 'audit'
+    assert json.loads((folder/'2220-recover.json').read_bytes())['busy'] == 'report'
+    recovery.run(clock('22:31'))
+    recovery.run(clock('22:31'))
+    assert calls == ['nav','ashare.decision_feed offline','ashare live','market','report']
+    updated = json.loads(feed.read_bytes())
+    assert updated['updated'] == DAY+'T20:47' and updated['funds']['sh510300'][DAY][1] == 4.01
+    record = json.loads((folder/'2231-recover.json').read_bytes())
+    assert record['before']['fund'][0] is False and record['after']['fund'][0] is True
+    assert record['pending'] == ['report'] and record['report_pending'] == ['D1结算']
+    assert (folder/'2215-report.json').read_text() == '{"code":1}'
+
+
+def test_interrupted_offline_refresh_resumes_without_repeating_feed(evening):
+    folder,calls,missing = evening
+    missing.add('decision')
+    (folder/'2205-recover.json').write_text(json.dumps(dict(steps={'nav':'执行完成','decision':'执行中'})))
+    recovery.run(clock('22:20'))
+    assert calls == ['ashare.decision_feed offline','ashare live','market','report']
+
+
+def test_later_brief_only_refreshes_market(evening,monkeypatch):
+    folder,calls,missing = evening
+    def nav(day):
+        calls.append('nav')
+        return False
+    monkeypatch.setattr(fund_repair,'fill_nav',nav)
+    recovery.run(clock('22:05'))
+    missing.add('wealth')
+    recovery.run(clock('22:20'))
+    recovery.run(clock('22:31'))
+    assert calls == ['nav','market','market','report']
+    assert json.loads((folder/'2205-recover.json').read_bytes())['steps']['nav'] == '未补入'
+    assert not (folder/'2231-recover.json').exists()
+
+
+@pytest.mark.parametrize('feed_ok',[True,False])
+def test_sealed_scan_never_replaced(evening,feed_ok):
+    folder,calls,missing = evening
+    if not feed_ok:
+        missing.add('feed')
+    scan = paths.DATA/'scout'/DAY/'saved/scan.json'
+    scan.parent.mkdir(parents=True)
+    scan.write_text('{}')
+    recovery.run(clock('22:05'))
+    assert calls == ['market']
+    assert 'fund' in json.loads((folder/'2205-recover.json').read_bytes())['pending']
+    assert scan.read_text() == '{}'
+
+
+def test_final_market_uses_latest_batch_and_preserves_archive(home,monkeypatch):
+    spec = importlib.util.spec_from_file_location('ashare.brief',Path(__file__).parent/'wealth/ashare/brief.py')
+    brief = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(brief)
+    monkeypatch.setattr(ashare,'brief',brief)
+    spec = importlib.util.spec_from_file_location('hk_wealth',Path(__file__).with_name('hk_wealth.py'))
+    wealth = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wealth)
+    data = paths.DATA
+    dest = data/'acceptance/wealth/W02/hongkong'
+    office = paths.HOME.parent/'office'
+    folder = paths.day_dir(DAY)
+    for path in (folder,data/'decision',data/'brief',paths.REPORTS,office,dest/DAY):
+        path.mkdir(parents=True)
+    done = dest/DAY/'final.done'
+    done.write_text('original')
+    (folder/'summary.json').write_text(json.dumps(dict(day=DAY)))
+    (folder/'picks.csv').write_text('code\nsh600000\n')
+    feed = data/'decision'/f'{DAY}.json'
+    decision = dict(day=DAY,updated=DAY+'T20:47',news={})
+    feed.write_text(json.dumps(decision))
+    src = data/'brief'/f'{DAY}.json'
+    src.write_text(json.dumps(dict(day=DAY,groups={'short':['sh600000']})))
+    q = dict(name='样本',industry='示例',close=10,pct=1,ma20=9,volume=20,nets=[3])
+    payload = dict(day=DAY,stocks={'sh600000':q},updated='20:47',disclosureVersion=web_stock.disclosure_version(decision))
+    page = paths.REPORTS/'个股分析.html'
+    page.write_text('<script type="application/json" id="stock-data">'+json.dumps(payload)+'</script>','utf8')
+    bars.save(pd.DataFrame([[DAY,'sh600000',9,11,9,10,9,20,100,1]],columns=bars.COLS),paths.BARS)
+    market = office/'market.json'
+    quotes = office/'quotes.js'
+    wealth.market(data,office,DAY,dest,final_batch=True)
+    assert recovery.wealth_status(DAY)[0]
+    old = json.loads(market.read_bytes())
+    os.utime(quotes,(1,1))
+    assert not recovery.wealth_status(DAY)[0]
+    src.write_text(json.dumps(dict(day=DAY,groups={'trend':['sh600000']})))
+    wealth.market(data,office,DAY,dest,final_batch=True)
+    current = json.loads(market.read_bytes())
+    assert current['quoteVersion'] != old['quoteVersion'] and current['groups'] == {'trend':['sh600000']}
+    assert recovery.wealth_status(DAY)[0]
+    feed.write_text(json.dumps(dict(decision,updated=DAY+'T21:40')))
+    assert not recovery.wealth_status(DAY)[0]
+    with pytest.raises(ValueError,match='不同批'):
+        wealth.market(data,office,DAY,dest,final_batch=True)
+    assert json.loads(market.read_bytes()) == current and done.read_text() == 'original'

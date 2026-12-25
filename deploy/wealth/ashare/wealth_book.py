@@ -65,6 +65,7 @@ def replay(account, events):
     worst = Fraction(0)
     lots, curve, history = [], [], []
     orders, fills, disputes = {}, {}, {}
+    fee_balance = {}
     ids = set()
     last = None
     reconciled = None
@@ -124,8 +125,9 @@ def replay(account, events):
             if disputes or e['side'] not in ('buy', 'sell'):
                 raise ValueError('待核差异或方向无效')
             qty = _integer(e['qty'], 1)
+            fee_balance[e['id']] = _integer(e['fee'])
             orders[e['id']] = dict(code=e['code'], side=e['side'], price=_integer(e['price'], 1),
-                                   fee_left=_integer(e['fee']), remaining=qty, filled=0, status='已报')
+                                   fee_left=fee_balance[e['id']], remaining=qty, filled=0, status='已报')
         if kind in ('fill', 'cancel', 'reject'):
             o = orders[e['order']]
             if not o['remaining'] or (kind == 'reject' and o['filled']):
@@ -142,7 +144,9 @@ def replay(account, events):
                 fills[_key(e)] = dict(id=e['id'], order=e['order'], fee=fee, qty=n)
                 fees += fee
                 cash += (-value if buy else value) - fee
-                o.update(remaining=o['remaining']-n, filled=o['filled']+n, fee_left=max(0, o['fee_left']-fee))
+                # 保留超出预估的实付差额，后续修正费用时只冻结尚未支付的部分。
+                fee_balance[e['order']] -= fee
+                o.update(remaining=o['remaining']-n, filled=o['filled']+n, fee_left=max(0, fee_balance[e['order']]))
                 o['status'] = '部分成交' if o['remaining'] else '全部成交'
                 if buy:
                     lots.append(dict(code=o['code'], qty=n, cost=value+fee, day=day, available=False, id=e['id']))
@@ -160,7 +164,8 @@ def replay(account, events):
             delta = _integer(e['fee']) - fill['fee']
             fill['fee'] += delta
             order = orders[fill['order']]
-            order['fee_left'] = max(0, order['fee_left'] - delta)
+            fee_balance[fill['order']] -= delta
+            order['fee_left'] = max(0, fee_balance[fill['order']])
             cash -= delta
             fees += delta
             for lot in lots:

@@ -41,6 +41,29 @@ def test_core_loss_escalates_during_rotation_stale_alert(folder):
     assert records[1]['轮巡']['causes'] == {'过期报价': 1}
 
 
+def test_scattered_rotation_gap_waits_but_core_and_wider_gap_do_not(folder):
+    group = [f'r{i}' for i in range(20)]
+    (folder/'radar-base.json').write_text(json.dumps(dict(day=folder.name, start=0, groups=[group])))
+
+    def run(i, broken, core=()):
+        hm, now = minute.SLOTS[i], datetime.fromisoformat(f'2026-12-17T{minute.SLOTS[i+1]}:05+08:00')
+        slot(folder, 'slots', hm, {'a': dict(quote(hm), issues=list(core))})
+        slot(folder, 'radar', hm, {c: dict(quote(hm), issues=['停牌'] if c in group[:broken] else []) for c in group})
+        guard.check(now)
+    for i in range(14):
+        run(i, 1)
+    with pytest.raises(ValueError, match='轮巡缺1/20'):
+        run(14, 1)
+    with pytest.raises(ValueError, match='轮巡缺2/20'):
+        run(15, 2)
+    run(16, 0)
+    run(17, 1)
+    with pytest.raises(ValueError, match='核心'):
+        run(18, 1, ['过期报价'])
+    records = [json.loads(line) for line in (folder/'guard.jsonl').read_bytes().splitlines()]
+    assert len(records) == 19 and records[0]['轮巡']['missing'] == ['r0']
+
+
 def test_replay_validity_and_guard_record_are_independent_and_read_only(folder, monkeypatch):
     monkeypatch.setattr(minute, '_now', lambda: datetime.fromisoformat('2026-12-17T09:33:12+08:00'))
     (folder/'guard.jsonl').write_bytes(b'{broken}\n')

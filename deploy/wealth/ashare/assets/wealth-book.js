@@ -5,13 +5,13 @@ const bookButton=(key,text,primary=false)=>`<button type="button" data-book="${k
 const bookQty=(code,n)=>data.sampleFunds?.includes(code.slice(2))?(masked?'••••':`${n} 份`):shares(n);
 const bookPositions=p=>Object.entries(p).map(([c,n])=>`${esc(c.slice(2))} ${bookQty(c,n)}`).join('、')||'空仓';
 let bookPrefill;
-const ledgerUpdates=location.protocol==='http:'&&typeof BroadcastChannel==='function'?new BroadcastChannel('sample-statement'):null;
-if(ledgerUpdates) ledgerUpdates.onmessage=()=>{
-  const host=byId('book-scenario');
-  if(host) host.textContent='账本已在其他窗口更新，请重新打开账本后试算。';
-  const review=byId('book-review');
-  if(review) review.textContent='账本已更新，请重新打开后复盘。';
-};
+const ledgerUpdates=typeof BroadcastChannel==='function'?new BroadcastChannel('sample-statement'):null;
+function resumeBook(){
+  if(!document.hidden&&byId('ledger-summary')) renderBook('',null,true);
+}
+if(ledgerUpdates) ledgerUpdates.onmessage=resumeBook;
+window.addEventListener('pageshow',e=>{if(e.persisted) resumeBook()});
+document.addEventListener('visibilitychange',resumeBook);
 
 async function requestBook(payload,file=false){
   const res=await fetch(file?'/statement':'/book',{method:'POST',mode:'same-origin',redirect:'error',
@@ -26,7 +26,9 @@ function bookSummary({state:s,events}){
   if(!s.version) return block('开立样例账本',`<p>请从第一笔成交之前的现金和持仓开始。仅填写虚构数据。</p>${bookButton('open','填写期初余额',true)}`);
   const last=s.curve.at(-1);
   const orders=Object.entries(s.orders).filter(([,o])=>o.remaining).map(([id,o])=>
-    `<div class="entry">${esc(id)} · ${esc(o.code.slice(2))} ${o.side==='buy'?'买入':'卖出'}<p>${o.status} · 余单 ${bookQty(o.code,o.remaining)}</p></div>`).join('');
+    `<div class="entry" data-order="${esc(id)}">${esc(id)} · ${esc(o.code.slice(2))} ${o.side==='buy'?'买入':'卖出'}
+      <p>${o.status} · 余单 ${bookQty(o.code,o.remaining)} · 限价 ${o.price/1000} 元<br>${o.side==='buy'?'占用含剩余预估费用 '+money(o.fee_left):'已冻结 '+bookQty(o.code,o.remaining)+'，未计入现金'}</p>
+      <div class="actions">${bookButton('fill','补记成交')}${bookButton('cancel','核对撤单')}</div></div>`).join('');
   const disputes=events.filter(e=>s.disputes[e.id]).map(e=>`<p>${esc(e.deal||'期末余额')} · ${esc(e.reported?e.difference:`回报 ${money(e.cash)}，${bookPositions(e.positions)}`)}</p>`).join('');
   const history=events.map((e,i)=>{
     const row=s.history[i];
@@ -129,16 +131,29 @@ function scenarioForm({state:s,head,events,scenarios}){
   };
 }
 
-async function renderBook(message='',file){
-  byId('caption').textContent='本机独立样例 · '+(masked?'金额已隐藏':'与计划回放分开记账');
-  byId('status').textContent=message;
-  byId('content').innerHTML='<a href="#invest">返回投资</a>'+(masked?'':`<div id="book-main">正在读取…</div>`);
+async function renderBook(message='',file,resume=false){
+  if(!resume){
+    byId('caption').textContent='本机独立样例 · '+(masked?'金额已隐藏':'与计划回放分开记账');
+    byId('status').textContent=message;
+    byId('content').innerHTML='<a href="#invest">返回投资</a>'+(masked?'':`<div id="book-main">正在读取…</div>`);
+  }
   const host=byId('book-main');
   if(!host){bookPrefill=null;return}
   try{
     const result=await requestBook({op:'read'});
     if(!host.isConnected) return;
+    if(resume){
+      if(host.dataset.head===result.head) return;
+      byId('status').textContent='账本已更新，已重算余额和余单，请重新核对试算。';
+    }
+    host.dataset.head=result.head;
     host.innerHTML=`<div id="ledger-summary">${bookSummary(result)}</div>`;
+    host.onclick=e=>{
+      const id=e.target.closest('[data-order]')?.dataset.order;
+      if(!id||!e.target.dataset.book) return;
+      const o=result.state.orders[id];
+      bookForm(e.target.dataset.book,{order:id,code:o.code.slice(2),side:o.side==='buy'?'买入':'卖出'});
+    };
     if(bookPrefill&&result.state.version){
       bookForm('fill',bookPrefill);
       bookPrefill=null;
@@ -236,7 +251,7 @@ document.addEventListener('click',({target})=>{
     location.hash='book';return;
   }
   const key=target.dataset.book;
-  if(!key) return;
+  if(!key||target.closest('[data-order]')) return;
   if(key==='file') byId('statement-file').click();
   else if(key==='clear') renderBook();
   else if(key==='template'){

@@ -116,4 +116,5 @@ def test_blind_does_not_score_early_or_include_unsubmitted_packets(tmp_path,monk
     r, = dialogue.blind('2026-12-15')['rows']
     assert r['net']==-1.5 and '1/1' in r['verdict'] and '反方' in r['views'][1]
     assert '未提交内容' not in str(r)
-    assert dialogue._due('2026-12-31',1) is None
+    assert dialogue._due('2026-12-31',1) == '2027-01-04'
+    assert dialogue._due('2027-12-31',1) is None

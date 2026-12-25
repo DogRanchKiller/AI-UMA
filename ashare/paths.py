@@ -1,6 +1,7 @@
 """所有读写位置集中在这里。"""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -46,6 +47,19 @@ def research_jobs() -> bool:
 
 def day_dir(day) -> Path:
     return DAILY / str(day)
+
+
+def paused(day) -> bool:
+    """香港接管记录里登记过的停采日，且当天确实没有任何收盘原件。"""
+    if HOME == ROOT:
+        return False
+    try:
+        days = json.loads((HOME.parent/'handover.json').read_bytes()).get('paused_sessions') or []
+    except FileNotFoundError:
+        return False
+    folder = day_dir(day)
+    return str(day) in days and not any(
+        (folder/name).exists() for name in ('market.csv', 'summary.json', 'picks.csv', 'published.txt'))
 
 
 def copy_dir() -> Path | None:

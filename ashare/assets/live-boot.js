@@ -43,7 +43,7 @@ async function unseal(box, raw, progress) {
   }
   let plain = ct;
   if (progress) progress('正在展开行情');
-  if (box.z === 'gzip') {     // pages.json 加密前先压缩过（iPhone 要 iOS 16.4 起才有 DecompressionStream）
+  if (box.z === 'gzip') {     // 栏目加密前先压缩过（iPhone 要 iOS 16.4 起才有 DecompressionStream）
     if (typeof DecompressionStream !== 'function') throw new Error('gzip');
     const s = new Blob([plain]).stream().pipeThrough(new DecompressionStream('gzip'));
     plain = new Uint8Array(await new Response(s).arrayBuffer());
@@ -86,7 +86,7 @@ async function downloadBox(url, split, progress) {
   };
   async function part(start, end) {
     const headers = split ? {Range: `bytes=${start}-${end}`} : {};
-    const r = await fetch(start ? url + '&part=' + start : url, {cache: 'no-store', signal: controller.signal, headers});
+    const r = await fetch(start ? url + '&part=' + start : url, {cache: split ? 'no-store' : 'no-cache', signal: controller.signal, headers});
     if (!r.ok) throw new Error('HTTP ' + r.status);
     if (!start) sent = Date.parse(r.headers.get('Last-Modified') || '');
     if (r.status === 206) {
@@ -131,7 +131,7 @@ async function downloadBox(url, split, progress) {
 }
 
 async function fetchBox(name = 'data.json', revision = '', progress) {
-  const url = name + '?' + (revision ? 'v=' + encodeURIComponent(revision) : Date.now());
+  const url = revision ? name + '?v=' + encodeURIComponent(revision) : name;
   const split = ['page-发现.json', 'page-个股分析.json'].includes(name);
   const {box, sent} = await downloadBox(url, split, progress);
   const isB64 = s => typeof s === 'string' && s.length % 4 === 0 && /^[A-Za-z0-9+\/]+={0,2}$/.test(s);
@@ -184,12 +184,36 @@ async function cachedBox(name, box) {
   } catch { /* 存储空间不足时继续联网 */ }
 }
 
+const ENTRY = 'pages-index.json';
+let openingBox, openingAt;
+async function fetchEntry() {
+  try { return await fetchBox(ENTRY); }
+  catch (e) {
+    if (e.message !== 'HTTP 404') throw e;
+    return fetchBox();
+  }
+}
+
+async function openEntry(box, key) {
+  let data = await unseal(box, key);
+  // 旧版索引只有栏目校验码，首页仍须读完整包。
+  if (data?.tags && !data.home) {
+    box = await fetchBox();
+    data = await unseal(box, key);
+  }
+  if (data?.home && data.home.pages_v !== data.v) throw Error('format');
+  return {box, data};
+}
+
 function take(box, data, cached = false) {
+  const index = data.home ? data : null;
+  if (index) { pageIndex = index; data = index.home; }
   const codes = d => d && Array.isArray(d.lists) ? d.lists.map(r => r.code).join() : '';
   const changed = S.ready && codes(S.data) !== codes(data);
-  const pagesChanged = !S.data || S.data.pages_v !== data.pages_v;   // pages_v：pages.json 内容的摘要
+  const pagesChanged = !S.data || S.data.pages_v !== data.pages_v;   // pages_v：全部栏目内容的摘要
   Object.assign(S, {box, data, dataError: '', sent: box.sent, cached});
-  if (!cached) cachedBox('data.json', box);
+  if ($('brief-sync')) $('brief-sync').hidden = true;
+  if (!cached) cachedBox(index ? ENTRY : 'data.json', box);
   if (pagesChanged) S.pagesStale = true;
   if (changed) autoRun('quotes');   // 换名单也遵守交易时段和上一轮安排的取数间隔
   if (S.ready && viewName() !== '盘中' && (pagesChanged || !$('twilight').hidden)) route();
@@ -216,18 +240,18 @@ function gate(msg) {
   $('gate-msg').textContent = msg;
 }
 
-// 取 data.json 并解开。返回 false 表示已经回到密码框
-async function loadData() {
+// 返回 false 表示已经回到密码框
+async function loadData(incoming) {
   S.dataAt = Date.now();
   try {
-    const box = await fetchBox();
+    const box = await (incoming || fetchEntry());
     if (S.keyFor !== box.salt + '/' + box.iter) { gate('密码换过了，请输入新密码。'); return false; }
     if (S.box && ['data', 'nonce', 'tag'].every(k => box[k] === S.box[k])) {
       Object.assign(S, {dataError: '', sent: box.sent, cached: false});
       return true;
     }
-    const data = await unseal(box, S.key);
-    if (data) take(box, data);
+    const opened = await openEntry(box, S.key);
+    if (opened.data) take(opened.box, opened.data);
     else if (S.box) S.dataError = '新的 data.json 校验不过，先用之前的';
     else { gate('记住的密码解不开，请重新输入。'); return false; }
   } catch (e) {
@@ -236,10 +260,10 @@ async function loadData() {
   return true;
 }
 
-async function reloadData() {
+async function reloadData(incoming) {
   if (S.dataBusy) return;
   S.dataBusy = true;
-  const ok = await loadData();
+  const ok = await loadData(incoming);
   S.dataBusy = false;
   if (ok && S.ready) render();
   else if (ok && S.data) start();
@@ -295,10 +319,10 @@ function viewName() {
 
 function pagesWhy(e) {
   if (e && e.message === 'HTTP 404') return '网站上还没有这一页，等下一次更新';
-  if (e && e.message === 'tag') return 'pages.json 校验不过';
+  if (e && e.message === 'tag') return '栏目校验不过';
   if (e && e.message === 'old') return '栏目还是上一版的，网站正在更新，过一两分钟再试';
   if (e && e.message === 'gzip') return '这个浏览器太旧，解不开栏目（iPhone 要 iOS 16.4 以上）';
-  return dataWhy(e).replace('data.json', 'pages.json');
+  return dataWhy(e).replace('data.json', '栏目文件');
 }
 
 function sharedLoad(id, load) {
@@ -314,6 +338,33 @@ async function openPageBox(box, key, tag, progress) {
   const got = await unseal(box, key, progress);
   if (!got) throw new Error('tag');
   return got;
+}
+
+// 只接受首页指定的完整简报，避免发布过程中把两批行情拼在一起。
+async function loadBrief(data) {
+  const key = S.key, tag = data.briefTag, status = $('brief-sync'), retry = $('brief-retry');
+  status.hidden = false;
+  retry.hidden = true;
+  status.firstElementChild.textContent = '正在加载行业与风险明细…';
+  try {
+    const saved = await cachedBox('data.json');
+    let full = saved?.tag === tag && await openPageBox(saved, key, tag).catch(() => null);
+    if (!full && data === S.data) {
+      const box = await fetchBox('data.json', tag);
+      full = await openPageBox(box, key, tag);
+      if (data === S.data) cachedBox('data.json', box);
+    }
+    if (data !== S.data) return;
+    data.brief = full.brief;
+    delete data.briefTag;
+    status.hidden = true;
+    render();
+  } catch (e) {
+    if (data !== S.data) return;
+    status.firstElementChild.textContent = e.message === 'old' ? '简报正在更新，请稍后重试。' :
+      e.message === 'tag' ? '简报校验失败。' : dataWhy(e);
+    retry.hidden = false;
+  }
 }
 
 async function readPage(v, tag, key) {
@@ -348,24 +399,17 @@ async function getPages(v, expectedTag) {
           if (index.v === version && index.tags) return index;
         } catch (e) { /* 换密或损坏时取线上索引 */ }
       }
-      let box;
-      try { box = await fetchBox('pages-index.json'); }
-      catch (e) {
-        // 回到只提供旧整包的站点时仍能阅读。新版分栏缺失不触发整包下载。
-        if (e.message !== 'HTTP 404' || S.data?.shell === CFG.shell) throw e;
-        box = await fetchBox('pages.json');
-      }
+      const box = await fetchBox('pages-index.json');
       const index = await openPageBox(box, key);
       if (index.v !== version) throw new Error('old');
-      if (!index.tags && !index.pages) throw new Error('format');
-      if (index.tags && current()) cachedBox('pages-index.json', box);
+      if (!index.tags) throw new Error('format');
+      if (current()) cachedBox('pages-index.json', box);
       return index;
     });
     if (owner !== destination) throw Error('left');
     if (!current()) throw new Error('old');
     pageIndex = next;
   }
-  if (pageIndex.pages) return pageIndex.pages;
   const tag = pageIndex.tags[v];
   if (expectedTag && expectedTag !== tag) throw new Error('old');
   if (!tag) return {};
@@ -518,8 +562,15 @@ if (CFG.online) {
     $('opening-retry').hidden = true;
     reloadData();
   });
-  $('sync-retry').addEventListener('click', reloadData);
+  $('sync-retry').addEventListener('click', () => reloadData());
+  $('brief-retry').addEventListener('click', async () => {
+    const data = S.data;
+    $('brief-retry').hidden = true;
+    await reloadData();
+    if (data === S.data && data?.briefTag) loadBrief(data);
+  });
   addEventListener('online', async () => {
+    if (S.data?.briefTag && !$('brief-retry').hidden) return $('brief-retry').click();
     if (!S.key || (!S.dataError && !$('view-retry'))) return;
     await reloadData();
     if ($('view-retry') && S.ready) route();
@@ -547,19 +598,25 @@ async function boot() {
   if (window.navigator?.serviceWorker) {
     window.navigator.serviceWorker.register('brief-worker.js').catch(() => {});
   }
+  // 密文下载与输密码、读离线副本并行。失败交给实际使用它的入口显示。
+  openingAt = Date.now();
+  openingBox = fetchEntry();
+  openingBox.catch(() => { openingBox = null; });
   const k = savedKey();
   if (!k) return gate('');
   try { Object.assign(S, {key: b64(k.key), keyFor: k.salt + '/' + k.iter}); }
   catch (e) { return gate('请重新输入密码。'); }
-  const box = await cachedBox('data.json');
+  const incoming = openingBox;
+  openingBox = null;
+  const box = await cachedBox(ENTRY);
   if (box && S.keyFor === box.salt + '/' + box.iter) {
     const data = await unseal(box, S.key).catch(() => null);
-    if (data?.shell === CFG.shell) {
+    if (data?.home?.shell === CFG.shell && data.home.pages_v === data.v) {
       take(box, data, true);
       start();
     }
   }
-  await reloadData();
+  await reloadData(incoming);
 }
 
 $('gate') && $('gate').addEventListener('submit', async e => {
@@ -568,9 +625,11 @@ $('gate') && $('gate').addEventListener('submit', async e => {
   go.disabled = true;
   msg.textContent = '正在连接…';
   try {
-    const box = await fetchBox('data.json', '', text => { msg.textContent = text; });
+    const pending = openingBox && Date.now() - openingAt < dataEvery(Date.now()) ? openingBox : fetchEntry();
+    openingBox = null;
+    const entry = await pending;
     msg.textContent = '正在解锁…';
-    const raw = await derive($('pw').value, box.salt, box.iter), data = await unseal(box, raw);
+    const raw = await derive($('pw').value, entry.salt, entry.iter), {box, data} = await openEntry(entry, raw);
     if (!data) {
       msg.textContent = '密码不对。确认没输错的话，可能是网站上的数据文件坏了，过几分钟再试。';
     } else {

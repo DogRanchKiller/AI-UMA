@@ -33,8 +33,9 @@ def quote(hm, issues=()):
 
 
 def test_schedule_clock_lunch_and_simultaneous_jobs():
-    with pytest.warns(RuntimeWarning,match='2027'):
-        assert duty.due(at('09:26','2027-01-04')) == []
+    assert duty.due(at('09:26','2027-01-04')) == ['auction']
+    with pytest.warns(RuntimeWarning,match='2028'):
+        assert duty.due(at('09:26','2028-01-03')) == []
     with pytest.raises(ValueError,match='北京时间'):
         duty.due(at('09:30').astimezone(timezone.utc))
     times = [f'{i//60:02d}:{i%60:02d}' for i in range(1440)]

@@ -31,6 +31,8 @@ def test_calendar_and_forward_cutoffs(store):
     assert not build('2026-09-30', '2026-10-08 09:15')['forward']
     assert not build('2026-10-01', '2026-10-01 17:00')['forward']
     rec = build('2026-12-31', '2026-12-31 17:00')
+    assert rec['target'] == '2027-01-04' and rec['forward']
+    rec = build('2027-12-31', '2027-12-31 17:00')
     assert not rec['target'] and not rec['forward']
     assert '交易所日历未覆盖' in web_recommend.page(rec)
     old = dict(build('2026-09-30', '2026-09-30 15:10'), target='2026-10-01')

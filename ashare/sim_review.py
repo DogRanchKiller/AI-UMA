@@ -126,7 +126,7 @@ def _decision(day):
         previous = date.fromisoformat(stamp)
         file = decision_sim._root()/'plans'/f'{stamp}.json'
         plan = paper._read(file) if file.exists() else None
-        actual = decision_sim._settle(stamp, plan, state, decision_sim._market(stamp))
+        actual = decision_sim._advance(stamp, plan, state, decision_sim._market(stamp))
         # 事后补齐的竞价、分钟核对不能替换当晚留存的旁证。
         if any(actual[k] != book[k] for k in ('planned','trades','account','equity','peak','draw','realized','results','cohorts')):
             raise ValueError(f'{stamp} 账本与原行情重放不符')
@@ -137,7 +137,7 @@ def _decision(day):
     realized = '尚无卖出' if a['realized_yuan'] is None else f"已实现盈亏 {a['realized_yuan']:+.2f} 元"
     if state['account']['positions']:
         realized += f"，持仓浮盈亏 {(state['equity']-decision_auto.CAPITAL-state['realized'])/100:+.2f} 元"
-    lines = [f'## D1 · {len(books)} 个结算日', '',
+    lines = [f"## D1 · {a['sessions']} 个结算日", '',
              f"成交 {a['fills']} 笔，税费 {a['fees_yuan']:.2f} 元，{realized}。按收盘市值计权益 {_amount(a['equity_yuan'])} 元，"
              f"较本金 {(state['equity']-decision_auto.CAPITAL)/100:+.2f} 元。", '',
              '开盘按原预案区间执行，涨停不买、跌停不卖、遵守 T+1。以下按开盘各一手扣双边费用，缺价或受限剔除，不计入账户。', '',

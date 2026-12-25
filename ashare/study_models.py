@@ -5,11 +5,11 @@ from hashlib import sha256
 from itertools import combinations
 import re
 
-from . import bars, paper, paths, research_audit as audit
+from . import bars, paper, paths, research_audit as audit, review_receipts
 from .lab import blind, review
 
 
-def _model_receipt(folder, name, role):
+def _model_receipt(folder, name, role, answers):
     path = paths.DATA/'ai-runs'/folder.name/f'{name}.receipt.json'
     if not path.is_file():
         return {}, '缺模型调用回执'
@@ -19,24 +19,16 @@ def _model_receipt(folder, name, role):
         collected = paper._read(folder/'receipts'/f'{name}.json')
         if (proof['trial'] is not False or not blind._inside(at, folder.name, '21:00', '21:38')
                 or at > datetime.fromisoformat(collected['at']) or proof.get('error') or proof.get('timeout')
+                or proof.get('reviewer') != name or proof.get('role') != role
+                or proof.get('seal_sha256') != collected['seal']
                 or proof['input_sha256'] != paper._digest(folder/f'{role}.json')
                 or proof['output_sha256'] != collected['answer']):
             return {}, '调用失败、超时或回执与原卷不符'
-        # evening 旧回执只记录请求模型。相同请求可预警，三个不同别名不能证明独立。
-        model = proof['model'].strip().casefold()
-        returned = proof.get('returned', '').strip().casefold()
-        if not model or (returned and model != returned):
-            return {}, '请求与返回模型待核'
-        info = dict(model=model, response=proof.get('response_id', '').strip(),
-                    context=proof.get('context_id', '').strip())
+        info, reason = review_receipts.verify_calls(proof, answers, at)
         for key in ('cost', 'ms'):
             value = proof.get(key)
             info[key] = value if type(value) is int and value >= 0 else None
-        if not returned or not info['response'] or not proof.get('version', '').strip():
-            return info, '缺实际模型、版本或响应凭证'
-        if not info['context']:
-            return info, '缺独立上下文凭证'
-        return info, ''
+        return info, reason
     except blind.ERRORS:
         return {}, '模型调用回执损坏或不完整'
 
@@ -46,7 +38,7 @@ def _batch(folder, packets, gaps):
     forward = stamp >= blind.START
     slots, replies, calls = {}, {}, {}
     for name, role in review.ROLES.items():
-        slot = slots[name] = dict(role=role, received=0, cost=None, ms=None, issues=[])
+        slot = slots[name] = dict(role=role, received=0, call_matched=False, cost=None, ms=None, issues=[])
         try:
             answers = blind.verified(folder, name, packets[role])
         except blind.ERRORS:
@@ -58,14 +50,15 @@ def _batch(folder, packets, gaps):
         replies[name] = {r['case_id']: r for r in answers}
         slot['received'] = len(answers)
         if forward and answers:
-            info, reason = _model_receipt(folder, name, role)
+            info, reason = _model_receipt(folder, name, role, answers)
             calls[name] = info
-            slot.update(call_matched=bool(info), cost=info.get('cost'), ms=info.get('ms'))
+            slot.update(call_matched=not reason, cost=info.get('cost'), ms=info.get('ms'))
             if reason:
                 slot['issues'].append(reason)
     for a, b in combinations(calls, 2):
-        for key, label in [('model', '模型重复'), ('response', '响应凭证重复'), ('context', '上下文重复')]:
-            if calls[a].get(key) and calls[a][key] == calls[b].get(key):
+        for key, label in [('model', '请求模型重复'), ('actual_model', '实际模型重复'),
+                           ('response_id', '响应凭证重复'), ('context_id', '上下文重复')]:
+            if calls[a].get(key, set()) & calls[b].get(key, set()):
                 slots[a]['issues'].append(f'与 {b} {label}')
                 slots[b]['issues'].append(f'与 {a} {label}')
     for name, slot in slots.items():
@@ -223,7 +216,8 @@ def build(day: str) -> dict:
         missing = sorted(review.ROLES.keys() - replies.keys())
         batch = dict(day=stamp, forward=forward, tasks=n, slots=slots, missing=n*len(missing),
                      distinct=bool(forward and n and all(not s['issues'] for s in slots.values())),
-                     calls=sum(s.get('call_matched', False) for s in slots.values()))
+                     received=sum(s['received'] > 0 for s in slots.values()),
+                     calls=sum(s['call_matched'] for s in slots.values()))
         batches.append(batch)
         if not forward:
             continue
@@ -269,7 +263,6 @@ def build(day: str) -> dict:
     history = sum(b['tasks'] for b in batches if not b['forward'])
     missing = sum(b['missing'] for b in batches if b['forward'])
     calls = sum(b['calls'] for b in batches)
-    received = sum(s['received'] > 0 for s in today['slots'].values()) if today and today['forward'] else 0
     current = [c for c in cases if c['date'] == day]
     coverage = _coverage(current)
     disputed = {(c['date'], c['code'], claim) for c in cases for claim, _, stance in c['evidence']
@@ -323,7 +316,8 @@ def build(day: str) -> dict:
                          detail=f"{c['status']}。{cov['traced']} 处可追溯引用合并为 {cov['unique']} 组，"
                                 f"来自 {cov['origins']} 个来源。{labels or '暂无可追溯主张'}。{reason}。"))
     rows.append(dict(title='历史回看', detail=f"{history} 题，缺 {sum(b['missing'] for b in batches if not b['forward'])} 份逐题答复，不计前向成绩。"))
-    collection = (f'当日收卷 {received}/3' if today and today['forward'] and today['tasks'] else '当日无可核前向题')
+    collection = (f"当日收卷 {today['received']}/3，完整调用凭证 {today['calls']}/3"
+                  if today and today['forward'] and today['tasks'] else '当日无可核前向题')
     return dict(summary=f'{collection}，前向 {len(cases)} 题，缺 {missing} 份逐题答复，匿名可评分 {scored} 题。'
                         f'累计匹配调用回执 {calls} 份，{state}。{scope}。',
                 rows=rows, gaps=gaps, sources=['data/research/model-lab/blind/ 按日题包、原卷与限时回执',

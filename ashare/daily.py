@@ -381,7 +381,7 @@ def _trade_evidence(days):
     return traded
 
 
-def ensure_bars(through: date, log=log, *, deadline=None, repair_short=False) -> pd.DataFrame:
+def ensure_bars(through: date, log=log, *, deadline=None, repair_short=False, full_window=False) -> pd.DataFrame:
     """本地日线补到 through（含）为止缺的交易日。"""
     b = bars.load()
     if b.empty:
@@ -389,7 +389,8 @@ def ensure_bars(through: date, log=log, *, deadline=None, repair_short=False) ->
         log(f'本地日线为空，从 {paths.SEED} 起步（{start} 起）')
         b = bars.seed(start)
     deadline = deadline if deadline is not None else monotonic()+900
-    days = sources.trade_days(date.fromisoformat(b['date'].max()) - timedelta(days=40), through)
+    start = date.fromisoformat(b.date.min()) if full_window else date.fromisoformat(b.date.max()) - timedelta(days=40)
+    days = sources.trade_days(start, through)
     days = sorted(set(days) | {date.fromisoformat(p.parent.name) for p in paths.DAILY.glob('????-??-??/summary.json')
                               if str(through-timedelta(days=40)) <= p.parent.name <= str(through)})
     evidence = _trade_evidence(days)
@@ -409,11 +410,28 @@ def ensure_bars(through: date, log=log, *, deadline=None, repair_short=False) ->
     if restore:
         b = bars.upsert(b,pd.concat(restore,ignore_index=True),calendar=days,traded=evidence)
         bars.save(b)
+    halts = {}
+    if paths.HOME != paths.ROOT and paths.enabled('formal'):
+        targets = set(bars.missing_days(b, days, b.date.min()))
+        targets.update(bars.isolated_gaps(b,days))
+        packed = []
+        for day in sorted(targets, reverse=True):
+            if monotonic() >= deadline:
+                break
+            rows, pauses = bars.daypack(b,day,log)
+            if pauses or not rows.empty:
+                halts[str(day)] = pauses
+            if not rows.empty:
+                packed.append(rows)
+        if packed:
+            b = bars.upsert(b,pd.concat(packed,ignore_index=True),calendar=days,traded=evidence)
+            bars.save(b)
     miss = bars.missing_days(b, days, b['date'].min())
     for day in sorted(set(miss) | {date.fromisoformat(d) for d in pending if d <= str(through)}):
         if monotonic() >= deadline:
             break
         known = set(b.loc[b.date==str(day),'code']); completed = set(pending.get(str(day),[]))
+        completed.update(halts.get(str(day), ()))
         codes = sorted(set(b.code)-known-completed)
         log(f'补日线 {day}，剩 {len(codes)} 只')
         try:
@@ -450,16 +468,42 @@ def ensure_bars(through: date, log=log, *, deadline=None, repair_short=False) ->
         if parts:
             b = bars.upsert(b, pd.concat(parts, ignore_index=True), calendar=days,traded=evidence)
             bars.save(b)
+    # 没有快照的漏行也可能藏在覆盖正常的一天。按昨收断点小批核实，避免逐只请求东财。
+    if monotonic() < deadline:
+        inferred = {}
+        for code, start, end in bars.holes(b, days):
+            if start == end and code in halts.get(str(start), set()):
+                continue
+            if not any(str(start) <= d <= str(end) for d in pending):
+                inferred.setdefault((start, end), []).append(code)
+        for (start, end), codes in inferred.items():
+            if monotonic() >= deadline:
+                break
+            try:
+                rows = bars._baostock_days(codes, start, end, log, deadline=deadline)
+            except OSError as exc:
+                log(f'昨收断点补取暂停：{exc}')
+                break
+            if not rows.empty:
+                log(f'BaoStock 补昨收断点 {start} 至 {end}：{len(rows)} 行')
+                b = bars.upsert(b, rows, calendar=days, traded=evidence)
+                bars.save(b)
     if repair_short and monotonic()<deadline:
         extra=bars.short_history(b,load_info(),date.fromisoformat(b.date.min()),deadline,log)
         if len(extra):
             b=bars.upsert(b,extra,calendar=days,traded=evidence)
             bars.save(b)
+    repaired = bars.repair_chains(b, days, evidence, deadline, log, halts=halts)
+    if repaired is not b:
+        b = repaired
+        bars.save(b)
     b.attrs.update(calendar=days,traded=evidence)
     return b
 
 
 def _features(b: pd.DataFrame) -> pd.DataFrame:
+    # 成交证据只用于补日线和复权，分组计算时 pandas 会为每组深拷贝整份 attrs。
+    b.attrs.pop('traded', None)
     # 只用最近 120 个交易日，够算形态和名单的事后结果，也快
     keep = bars.dates(b)[-120:]
     return patterns.signals(patterns.features(b[b['date'].isin(keep)]))
@@ -996,7 +1040,7 @@ def _pages():
     from . import web_factors
 
     pages = {}
-    for kind, name in (('复盘', '最新'), ('历史', '历史'), ('体检', '体检'), ('规则', '规则'), ('模拟', '模拟'),
+    for kind, name in (('复盘', '最新'), ('每日精选', '每日精选'), ('历史', '历史'), ('体检', '体检'), ('规则', '规则'), ('模拟', '模拟'),
                        ('因子', '因子研究'), ('发现', '发现'), ('个股分析', '个股分析')):
         path = paths.REPORTS / f'{name}.html'
         if path.is_file():
@@ -1081,6 +1125,7 @@ def _live_payload(*, core_only=False):
     data = live_data(pages)
     if '事后复盘' in pages:
         data['recoveredDay'] = day
+        data['ranking'] = _home_ranking(pages['AI研究'], data['day'], data['lists'])
     if batch[0]:
         plain = (paths.REPORTS/f'{batch[0]}.html').read_text(encoding='utf-8')
         latest = pages.get('复盘', '')
@@ -1104,6 +1149,29 @@ def _live_payload(*, core_only=False):
     if batch != _live_batch() or data['day'] != batch[0]:
         raise Skip('打包期间复盘已更新，暂缓打包')
     return data, pages
+
+
+def _home_ranking(page, day, lists):
+    """首页沿用同一批研究页已核对的顺序，不携带历史、账户和原始回执。"""
+    try:
+        records = page.split('<script type="application/json" id="records">', 1)[1].split('</script>', 1)[0]
+        item = json.loads(records)[day]
+        scan = item['scout']
+        result = {'target': item['target'], 'scan': None, 'rows': []}
+        if scan['mode'] == 'seal':
+            plans = scan['eligibility']['plans']
+            result['scan'] = dict(mode='seal', eligibility=scan['eligibility'], invalid=scan['invalid'],
+                                  changed=scan['changed'], states={c: {'ready': scan['states'][c]['ready']} for c in plans},
+                                  candidates=[{k: r[k] for k in ('code', 'name', 'industry', 'group', 'reason', 'risk')}
+                                              for r in scan['candidates'] if r['code'] in plans])
+        watch = item.get('shortlist') or {}
+        quotes = {r['code']: (r['name'], r['close']) for r in lists}
+        if (watch.get('replay') is False and watch['count'] == len(quotes)
+                and all(quotes.get(r['code']) == (r['name'], r['close']) for r in watch['rows'])):
+            result.update(rows=watch['rows'], count=watch['count'], source=watch['source'])
+        return result
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return None
 
 
 def refresh_live() -> bool:
@@ -1413,7 +1481,8 @@ def _reprocess(days: list[date], *, deadline=None, calendar=()) -> list[date]:
 
 
 def _evening_cache(now, day, b):
-    if day != now.date() or now.hour < 18:
+    # 香港在独立的低优先级时段重建相似日，不占用收盘发布及模拟封包窗口。
+    if day != now.date() or now.hour < 18 or (paths.HOME != paths.ROOT and paths.enabled('resource_jobs')):
         return False
     try:
         if regime.stale(day, bars.dates(b)):
@@ -1459,7 +1528,10 @@ def close(force: bool = False, now: datetime | None = None) -> date:
     typical = len(load_info()) or MIN_SNAPSHOT
     complete = (_source_kind(saved_label) == '东财' and saved is not None and len(saved) >= .95*typical
                 and saved.net_main.notna().all())
-    local_only = saved is not None and _source_kind(saved_label) and (interrupted or late_theme or (not force and complete))
+    repaired = (finished and not force and paths.BARS.is_file()
+                and paths.BARS.stat().st_mtime_ns > (today/'summary.json').stat().st_mtime_ns)
+    local_only = saved is not None and _source_kind(saved_label) and (interrupted or late_theme or (not force and complete)
+                  or (repaired and not previous.get('partial_snapshot') and len(saved) >= .95*typical))
     if local_only:
         snap, src = saved, _source_kind(saved_label)
     else:
@@ -1501,8 +1573,12 @@ def close(force: bool = False, now: datetime | None = None) -> date:
                 previous = json.loads((d/'summary.json').read_text(encoding='utf-8'))
             if not _has_pools(day) or previous.get('pool_missing'):
                 reasons.append('池子没取全')
-            if interrupted or not (paths.REPORTS / f'{day}.html').is_file():
+            if interrupted or not run_status.close_archive(str(day), lambda _: True)[0]:
                 reasons.append('报告没生成')
+            if src == sources.SINA_SOURCE:
+                live = snap.loc[snap.name.fillna('').map(board.tradable_name)]
+                if previous.get('flow_count') != recap.checked_flow(live.net_main, live.amount).count():
+                    reasons.append('按成交额重核新浪净额')
             if late_theme:
                 reasons.append('当天题材刚补上')
             b = bars.load()
@@ -1510,7 +1586,9 @@ def close(force: bool = False, now: datetime | None = None) -> date:
                 reasons.append('相似日缓存已更新')
             if previous.get('frozen_error'):
                 reasons.append('冻结账没记上')
-            repairing = previous.get('missing_bar_days') or (paths.DATA/'bar_repair.json').is_file()
+            repairing = (previous.get('missing_bar_days') or (paths.DATA/'bar_repair.json').is_file()
+                         or (paths.BARS.is_file() and paths.BARS.stat().st_mtime_ns > (d/'summary.json').stat().st_mtime_ns)
+                         or b.loc[b.date == str(day), 'adj'].isna().any())
             if repairing:
                 reasons.append('补缺少的日线')
                 b = ensure_bars(day,repair_short=True)
@@ -1536,7 +1614,7 @@ def close(force: bool = False, now: datetime | None = None) -> date:
         _record_themes(day)
     deadline = monotonic()+900
     b = ensure_bars(day - timedelta(days=1),deadline=deadline,repair_short=True)
-    calendar = b.attrs['calendar']; evidence = b.attrs['traded']
+    calendar = b.attrs['calendar']; evidence = b.attrs.pop('traded')
     b = bars.upsert(b, day_bars, calendar=calendar, traded=evidence)
     bars.save(b)
     if monotonic() < deadline:

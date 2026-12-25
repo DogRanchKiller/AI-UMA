@@ -39,7 +39,7 @@ def local(tmp_path,monkeypatch):
     return tmp_path
 
 
-def test_first_seal_window_keys_version_and_missing_day(local):
+def test_first_seal_window_keys_version_and_missing_day(local,monkeypatch):
     version = factors._version()
     folder = local/'factors'/version[:16]
     folder.mkdir(parents=True)
@@ -60,6 +60,16 @@ def test_first_seal_window_keys_version_and_missing_day(local):
     daily._write_text(f'<script id="factor-data">{json.dumps(payload)}</script>',paths.REPORTS/'因子研究.html')
     assert automation._forward_check(day,at)[0]
     assert '缺当日复盘' in automation._forward_check('2026-12-15',at)[1]
+    later = datetime.fromisoformat('2026-12-15T21:40+08:00')
+    monkeypatch.setattr(paths,'HOME',local/'state')
+    (local/'handover.json').write_text(json.dumps(dict(paused_sessions=['2026-12-15'])),encoding='utf8')
+    good,detail = automation._forward_check('2026-12-15',later)
+    assert good and '已封存 1 日' in detail and '停采 1 日' in detail
+    # 登记了停采但当天有收盘原件，就不能跳过。
+    paths.day_dir('2026-12-15').mkdir(parents=True,exist_ok=True)
+    (paths.day_dir('2026-12-15')/'market.csv').touch()
+    assert '缺当日复盘' in automation._forward_check('2026-12-15',later)[1]
+    monkeypatch.setattr(paths,'HOME',paths.ROOT)
     file = folder/f'{day}.json'
     original = duel._read(file)
     for bad in [dict(original,version='old'),dict(original,at=day+'T14:59+08:00'),
@@ -109,7 +119,9 @@ def test_future_book_keeps_all_starts_and_costs():
     assert all(r['net']<0 for r in rows)
 
 
-def test_calendar_and_late_month_end_do_not_backfill(local):
+def test_calendar_and_late_month_end_do_not_backfill(local,monkeypatch):
+    from ashare import exchange_calendar
+    monkeypatch.setattr(exchange_calendar, 'HOLIDAYS', {2026: exchange_calendar.HOLIDAYS[2026]})
     assert income.month_ends('2026-12-30')==[]
     assert income.month_ends('2026-12-31')==['2026-12-31']
     income.root().mkdir()

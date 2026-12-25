@@ -126,6 +126,7 @@ def from_snapshot(snap: pd.DataFrame, day: date, *, log=None) -> pd.DataFrame:
 
     if 'trade_date' in snap:
         snap = snap[snap.trade_date.astype(str) == str(day)]
+    snap = snap.drop_duplicates('code', keep=False)
     bad = []
     for row in snap.itertuples():
         name = getattr(row, 'name', '')
@@ -134,6 +135,8 @@ def from_snapshot(snap: pd.DataFrame, day: date, *, log=None) -> pd.DataFrame:
             check_prices(row.open, row.high, row.low, row.close, row.preclose, ipo=ipo)
             if not np.isfinite(row.volume) or row.volume <= 0:
                 raise ValueError('成交量无效')
+            if not np.isfinite(row.amount) or row.amount <= 0:
+                raise ValueError('成交额无效')
         except (TypeError, ValueError):
             bad.append(row.Index)
     if bad:
@@ -157,10 +160,10 @@ def dates(df: pd.DataFrame) -> list[str]:
 
 
 def missing_days(df: pd.DataFrame, trade_days: list[date], since: str) -> list[date]:
-    """trade_days 里 since 之后、本地几乎没有行情的日子（少于常见只数的一半）。"""
-    counts = df['date'].value_counts() if len(df) else pd.Series(dtype=int)
+    """按不同代码计数，和快照使用同一 95% 覆盖门槛。"""
+    counts = df.groupby('date').code.nunique() if len(df) else pd.Series(dtype=int)
     typical = counts.median() if len(counts) else 0
-    return [d for d in trade_days if str(d) > since and counts.get(str(d), 0) < typical / 2]
+    return [d for d in trade_days if str(d) > since and counts.get(str(d), 0) < max(1, typical * .95)]
 
 
 def holes(df: pd.DataFrame, trade_days: list[date]) -> list[tuple[str, date, date]]:
@@ -196,7 +199,10 @@ def fetch_days(codes: list[str], beg: date, end: date, log=print, *, deadline=fl
             break
         token = repair_deadline.set(deadline)
         try:
-            parts.append(sources.kline(code, beg, end).assign(code=code))
+            rows = sources.kline(code, beg, end)
+            if rows.empty or not (np.isfinite(rows.amount) & rows.amount.gt(0)).all():
+                raise ValueError('空日线或成交额无效，换源核对')
+            parts.append(rows.assign(code=code))
             todo.remove(code)
             if completed is not None:
                 completed.add(code)
@@ -268,7 +274,7 @@ def short_history(b, info, start, deadline, log):
     return pd.concat(parts,ignore_index=True) if parts else pd.DataFrame(columns=COLS[:-1])
 
 
-def _baostock_days(codes, beg: date, end: date, log, *, deadline=float('inf'), completed=None) -> pd.DataFrame:
+def _baostock_days(codes, beg: date, end: date, log, *, deadline=float('inf'), completed=None, suspended=None) -> pd.DataFrame:
     from .sources import check_prices
     fields = 'code,date,open,high,low,close,preclose,volume,amount,tradestatus'
     rows = []
@@ -300,6 +306,8 @@ def _baostock_days(codes, beg: date, end: date, log, *, deadline=float('inf'), c
                         raise ValueError('成交量无效')
                     if volume == 0:
                         continue
+                    if not np.isfinite(float(raw[8])) or float(raw[8]) <= 0:
+                        raise ValueError('成交额无效')
                     prev = float(raw[6] or 'nan')
                     ipo = (np.isnan(prev) or prev == 0) and _ipo_date(bs, code) == date.fromisoformat(raw[1])
                     check_prices(*map(float, raw[2:6]), prev, ipo=ipo)
@@ -314,7 +322,10 @@ def _baostock_days(codes, beg: date, end: date, log, *, deadline=float('inf'), c
                 log(f'BaoStock {code} 取数失败：{rs.error_code}')
                 break
             rows.extend(batch)
-            done.add(code)
+            if by_day:
+                done.add(code)
+            if suspended is not None:
+                suspended.update((code, d) for d, raw in by_day.items() if raw[-1] == '0')
             if i and i % 300 == 0:
                 log(f'  BaoStock {i}/{len(codes)}')
     df = pd.DataFrame(rows, columns=['code', 'date', 'open', 'high', 'low', 'close', 'preclose', 'volume', 'amount'])
@@ -324,3 +335,103 @@ def _baostock_days(codes, beg: date, end: date, log, *, deadline=float('inf'), c
     if completed is not None:
         completed.update(done)
     return df
+
+
+def isolated_gaps(frame, days):
+    """前后交易日都有行情时，用日包区分漏行与无成交，含昨收恰好不变的漏行。"""
+    sets = {d:set(g.code) for d,g in frame[frame.date.isin(list(map(str,days)))].groupby('date')}
+    gaps = {}
+    for left, mid, right in zip(days, days[1:], days[2:]):
+        absent = (sets.get(str(left),set()) & sets.get(str(right),set())) - sets.get(str(mid),set())
+        if absent:
+            gaps[mid] = absent
+    return gaps
+
+
+def daypack(frame, day, log, *, offline=False):
+    """整包仅补缺行。逐日验证代码、日期、昨收和可对照的行情，不替换原快照。"""
+    from . import link_history as history, sources
+    import hashlib
+    import requests
+    stamp = str(day)
+    archive = paths.DATA/'raw'/'tdx-day'/f'{stamp}.zip'
+    prev, halted = {}, set()
+    try:
+        if archive.is_file():
+            raw = archive.read_bytes()
+        elif offline:
+            return pd.DataFrame(columns=COLS[:-1]), set()
+        else:
+            with requests.Session() as session:
+                session.trust_env = False
+                response = session.get(next(history._online(stamp,stamp))[1], timeout=15)
+                response.raise_for_status()
+                raw = response.content
+        rows = history._daypack(raw, stamp, previous=prev, halted=halted)
+        known = frame[frame.date == stamp].set_index('code')
+        main = {c for c in rows if board.is_main(c)}
+        if len(main) < .95 * frame.groupby('date').code.nunique().median():
+            raise ValueError('主板日包覆盖不足')
+        overlap = known.index.intersection(list(main))
+        matched = sum(all(abs(a-b)<.0001 for a,b in zip((*rows[c][:4],prev[c]),v))
+                      for c,v in zip(overlap, known.loc[overlap, PRICE+['preclose']].to_numpy()))
+        if matched < .95 * len(known):
+            raise ValueError('日包与已有量价档不符')
+        additions = []
+        for code in sorted(main - set(known.index)):
+            op,high,low,close,shares,amount = rows[code]
+            try:
+                sources.check_prices(op,high,low,close,prev[code])
+            except ValueError:
+                continue
+            additions.append([stamp,code,op,high,low,close,prev[code],shares/100,amount])
+        if not archive.exists():
+            archive.parent.mkdir(parents=True,exist_ok=True)
+            tmp = archive.with_suffix('.tmp')
+            tmp.write_bytes(raw)
+            tmp.replace(archive)
+        if not offline:
+            log(f'{stamp} 通达信 {len(main)} 只，对照 {matched}/{len(known)}，补 {len(additions)} 行，sha256={hashlib.sha256(raw).hexdigest()}')
+        return pd.DataFrame(additions, columns=COLS[:-1]), halted
+    except history.BAD as exc:
+        log(f'{stamp} 通达信日包未采用：{type(exc).__name__}')
+        return pd.DataFrame(columns=COLS[:-1]), set()
+
+
+def repair_chains(frame, days, traded, deadline, log, *, halts=None):
+    """整日补回时停牌股没有新行，单独核实断点；旧窗口外的断链仍保留。"""
+    broken = frame.loc[frame.adj.isna(), 'code'].unique()
+    if not len(broken) or not days:
+        return frame
+    sessions = set(map(str, exchange_calendar.confirmed_sessions(min(days), max(days))))
+    unavailable = sessions - set(frame.date)
+    inserts = []
+    for code, group in frame[frame.code.isin(broken)].groupby('code'):
+        if monotonic() >= deadline:
+            break
+        group = group.sort_values('date')
+        i = np.flatnonzero(group.adj.isna())[0]
+        if not i or group.date.iat[i-1] < str(min(days)) or group.date.iat[i] > str(max(days)):
+            continue
+        gap = {d for d in sessions if group.date.iat[i-1] < d < group.date.iat[i]}
+        if not gap or gap & unavailable:
+            continue
+        suspended = {(code, d) for d in gap if code in (halts or {}).get(d, set())}
+        if len(suspended) == len(gap) and not gap & traded.get(code, set()):
+            log(f'{code} 通达信核实无成交 {sorted(gap)}，续算复权')
+            inserts.append(group.iloc[i:i+1])
+            continue
+        try:
+            rows = _baostock_days([code], date.fromisoformat(min(gap)), date.fromisoformat(max(gap)),
+                                   log, deadline=deadline, suspended=suspended)
+        except OSError as exc:
+            log(f'复权断点核实暂停：{exc}')
+            break
+        pauses = {d for _, d in suspended}
+        if pauses & traded.get(code, set()) or set(rows.date) | pauses != gap:
+            continue
+        log(f'{code} 复权断点：BaoStock 成交 {len(rows)} 日，停牌 {sorted(pauses)}')
+        inserts.extend([rows, group.iloc[i:i+1]])
+    if not inserts:
+        return frame
+    return upsert(frame, pd.concat(inserts, ignore_index=True), calendar=days, traded=traded)

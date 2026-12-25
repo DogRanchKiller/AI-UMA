@@ -15,9 +15,8 @@
   const name = code => esc([D.stocks[code]?.name, code].filter(Boolean).join(' '));
 
   // 备份、手填和本地存储共用一种格式：元、股。内部金额只按分加减。
-  function normalize(rows) {
+  function normalize(rows, plans = D.read('plans', [])) {
     if (!Array.isArray(rows)) fail('需要 JSON 数组，每行一条记录。');
-    const plans = D.read('plans', []);
     const byId = new Map(Array.isArray(plans) ? plans.filter(p => p?.id).map(p => [p.id,p]) : []);
     return rows.map((r, i) => {
       const bad = msg => fail(`第 ${i + 1} 条：${msg}`);
@@ -216,6 +215,11 @@
   }
 
   D.markConflict = (book, quotes) => book.open.some(l=>!(l.mark>0) || l.mark!==cents(quotes[l.code]?.close));
+  D.trialClock = (data, now = new Date()) => {
+    const clock = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',dateStyle:'short',timeStyle:'short'}).format(now);
+    const today = clock.slice(0,10);
+    return {today, stale:data.fallback || data.day>today || !data.nextSession || clock>=data.nextSession+' 15:00'};
+  };
   function conflicts(book, quotes) {
     const rows = [];
     if (book.checks.some(c=>c.money || c.qty)) rows.push('对账有差异');
@@ -486,6 +490,14 @@
   D.ledgerConflicts = () => book?.account ? conflicts(book,D.stocks) : [];
   D.ledgerIssues = () => loadError ? ['账本无法核算'] : D.bookIssues(book,D.stocks,dated[0]);
   D.trialBook = () => book;
+  // 试算可读其他窗口的最新记录，编辑器仍保留打开时的版本，避免覆盖新流水。
+  D.latestTrial = () => {
+    const read = k => JSON.parse(localStorage.getItem('ashare.decision.v1.'+k) ?? '[]');
+    const plans = read('plans');
+    if (!Array.isArray(plans)) fail('研究记录无法核对');
+    const latest = calculate(normalize(read(key),plans));
+    return {account:latest.account,plans,conflicts:conflicts(latest,D.stocks),issues:D.bookIssues(latest,D.stocks,dated[0])};
+  };
   D.account = () => book?.account ? {...book.account, marks:{...book.account.marks}, pending:{...book.account.pending}, positions:book.account.positions.map(p => ({...p}))} : null;
   D.tradeHistory = code => book ? book.cycles.filter(c => c.code === code).flatMap(c => c.events.map(({i,after}) => {
     const r = rows[i];

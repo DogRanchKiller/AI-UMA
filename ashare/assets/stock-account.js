@@ -1,9 +1,7 @@
 // 个股页只读决策账本。投入上限与最大损失分开，草稿中的委托不视为真实成交。
 function stockAccount(data, code, read, copy, now = new Date()) {
   const {day, bookDates, stocks, prices} = data, D = window.desk;
-  const clock = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai', dateStyle:'short', timeStyle:'short'}).format(now);
-  const today = clock.slice(0,10), q = stocks[code];
-  const stale = data.fallback || !data.nextSession || clock >= data.nextSession+' 15:00';
+  const {today,stale} = D.trialClock(data,now), q = stocks[code];
   const result = {stale, entry:q.close, drop:10, batch:1, notes:[], holding:'', blocked:''};
   const plans = copy ? [] : read('plans', []);
   if (!Array.isArray(plans)) throw Error('研究计划格式待核');
@@ -11,7 +9,7 @@ function stockAccount(data, code, read, copy, now = new Date()) {
   for (const p of plans) if (p?.code === code) latest.set(p.method,p);
   const active = [...latest.values()].filter(p=>!['已失效','已结束'].includes(p.state));
   const one = active.length===1 ? active[0] : null;
-  const plan = one?.day===day && one.asof>=day && one.asof<=today && one.due>today ? one : null;
+  const plan = !stale && one?.day===day && !one.imported && one.asof>=day && one.asof<=today && one.due>today ? one : null;
   if (Number.isFinite(plan?.entry) && plan.entry>0) {
     result.entry = plan.entry;
     result.notes.push(`采用 ${plan.asof} 保存的${plan.method}计划价，触发条件另核`);
@@ -67,17 +65,21 @@ function stockAccount(data, code, read, copy, now = new Date()) {
   result.notes.push(`${copy?'临时副本':'本机账本'}净值 ${(last.equity/100).toFixed(2)} 元，原仓按跌 10% 或本股更低失效价计入风险 ${(used/100).toFixed(2)} 元`);
   result.qty=qty;
   const draft = copy ? null : read('sizing',null);
-  if (issues.length) result.blocked=issues.join('，');
+  if (stale) result.blocked='行情日期待更新，暂停个人额度试算';
+  else if (issues.length) result.blocked=issues.join('，');
   else if (plan?.exit>=result.entry || (qty && plan?.exit>=q.close)) result.blocked='计划失效价已达到或超过参考价，待核';
   else if (pending) result.blocked='本股有待卖股份';
-  else if (draft && (draft.paused || draft.by?.[code]?.blocked || draft.rows?.some(r=>r.type!=='lot'))) result.blocked='仓位草稿有暂停标记或委托，去决策页核对';
+  else if (draft && draft.day!==day) result.blocked='仓位草稿日期与行情不符，去决策页核对预留和委托';
+  else if (draft && (draft.paused || draft.by?.[code]?.blocked || !Array.isArray(draft.rows) || draft.rows.some(r=>r.type!=='lot'))) result.blocked='仓位草稿有暂停标记或委托，去决策页核对';
   if (result.blocked) return result;
   const keep = Number(draft?.keep || 0);
   if (!(keep>=0 && Number.isFinite(keep))) throw Error('保留现金待核');
   const cash = Math.max(0,last.cash-Math.round(keep*100));
   const limits = [50,150,200].map(bp=>Math.floor(last.equity*bp/10000));
   const budget = Math.min(limits[0],limits[1]-risk,limits[2]-used,Number.isFinite(plan?.risk)?Math.round(plan.risk*100)-risk:Infinity);
-  const cap = draft?.weight>0 ? Math.min(cash,Math.floor(last.equity*draft.weight/100)-value) : cash;
+  const weight = draft?.weight;
+  if (weight!=null && !(weight>=0 && weight<=100)) throw Error('单股权重待核');
+  const cap = weight==null || weight==='' ? cash : Math.min(cash,Math.floor(last.equity*weight/100)-value);
   Object.assign(result,{cash:cash/100,cap:Math.max(0,cap)/100,budget:Math.max(0,budget)/100});
   // 合并多股时原仓只占用一次，每只更低的计划失效价另补差额。金额为分。
   result.portfolio = {cash, keep:Math.round(keep*100), limit:limits[2], used:used-extraRisk, extraRisk};

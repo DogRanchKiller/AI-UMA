@@ -2,7 +2,7 @@
   'use strict';
   const $ = id => document.getElementById(id);
   const days = JSON.parse($('records').textContent), dates = Object.keys(days);
-  const latest = dates.at(-1), lastRun = dates.findLast(d => days[d].runs.length || days[d].scout.version || days[d].recovered || days[d].forward?.groups) || latest;
+  const latest = dates.at(-1), lastRun = dates.findLast(d => days[d].runs.length || days[d].scout.version || days[d].monitor?.batches.length || days[d].recovered || days[d].forward?.groups) || latest;
   const priceDay = dates.findLast(d=>Object.keys(days[d].prices).length);
   const esc = s => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
   const money = n => n == null ? '待核' : n.toLocaleString('zh-CN', {minimumFractionDigits:2, maximumFractionDigits:2}) + ' 元';
@@ -100,7 +100,7 @@
       <div><a class="stock-study" href="个股分析.html#${encodeURIComponent(code)}">最新个股试算</a>　<a class="stock-study" href="决策.html#risk/${encodeURIComponent(code)}">最新组合风险</a></div>
       ${announcements(code)}
       ${days[day].reviews.filter(r=>r.code===code).map(r=>review(r)).join('')}
-      ${company?.why ? `<details><summary>D1 经营与风险资料</summary><p class="sub">${stamp(company.sealed)} · D1 预案摘录，公告原文待核</p>
+      ${company?.why ? `<details><summary>${scan.independent?'同日补数':'D1'}经营与风险资料</summary><p class="sub">${stamp(company.sealed || company.updated)} · ${scan.independent?'同日决策补数':'D1 预案摘录'}，公告原文待核</p>
       <p>${company.why.map(esc).join('，')}</p><p>${[...company.against,...company.caution,...company.missing].map(esc).join('，')}</p></details>` : ''}
       ${state ? state.history.map(receipt).join('') : ''}
       ${prior.length ? `<details class="past"><summary>此前入选 · ${prior.length} 个交易日</summary><p class="sub">同类版本每日取最早一份，跳过原档变动的日期。</p>${paragraphs(prior.reverse())}</details>` : ''}
@@ -348,30 +348,17 @@
     if (!e) return '';
     const companies = Object.values(scan.companies).filter(c=>c.why).length;
     const supplemented = Object.values(e.stocks).filter(s=>s.supplement.length).length;
-    return `<p>去重 ${count} 只候选，当日查询公告 ${e.covered} 只，其中不完整 ${e.incomplete} 只。D1 企业资料覆盖 ${companies} 只。</p>
+    const source = scan.independent ? '同日补数' : 'D1';
+    return `<p>去重 ${count} 只候选，当日查询公告 ${e.covered} 只，其中不完整 ${e.incomplete} 只。${source}企业资料覆盖 ${companies} 只。</p>
       <p class="sub">${scan.mode==='seal'?'封存':'日终回看'}截至 ${esc(e.cutoff)}。最近公告档 ${esc(e.last||'待核')}，后续资料仅供复核。</p>${paragraphs(e.gaps)}
       <label>公告与企业资料<select id="event-scope"><option value="">全部候选</option>
       <option value="risk">风险、修订或澄清待核 · ${e.risks} 只</option><option value="later">后续新增公告 · ${e.later} 只</option>
       <option value="gap">当日公告缺档或不完整 · ${count-e.covered+e.incomplete} 只</option>
-      <option value="firm">缺 D1 企业资料 · ${count-companies} 只</option>
+      <option value="firm">缺${source}企业资料 · ${count-companies} 只</option>
       <option value="supplement">有本机补查资料 · ${supplemented} 只</option></select></label>`;
   }
 
   // 只解释原有排序的第一个差异项，避免把同一笔净额和占比当成两条独立证据。
-  function rankDifference(rows, index) {
-    const other = rows[index ? index-1 : 1];
-    if (!other) return '仅这一只进入观察名单';
-    const row = rows[index], against = `与${other.name}相比，`;
-    for (const [k,label,unit] of [['pass_n','满足条件','项'],['risk_n','风险标记','项'],['none_n','缺资料','项']]) {
-      if (row[k]!==other[k]) return `${against}${label} ${row[k]} ${unit}，对方 ${other[k]} ${unit}`;
-    }
-    for (const [k,label,fmt] of [['net_ratio','净额占成交额',n=>(n*100).toFixed(2)+'%'],['seal_fund','封单',n=>(n/10000).toFixed(2)+' 万元']]) {
-      if ((row[k]??null)===(other[k]??null)) continue;
-      const show = v=>v==null?'待核':fmt(v);
-      return `${against}${label} ${show(row[k])}，对方 ${show(other[k])}`;
-    }
-    return '各项相同，按代码排列，无实质先后';
-  }
 
   function shortlist(item) {
     const data = item.shortlist;
@@ -409,7 +396,7 @@
       const main = text ? `${r.reason.split(' · ').slice(0,3).join(' · ')} · 开板 ${text.v}` : r.reason;
       return `<details class="rank-stock"><summary><strong>${i+1}</strong><div><b>${esc(r.name)}</b> <small>${r.code.slice(2)} · ${esc(r.list_label)}</small>
         <div class="rank-reason">${esc(main)}</div>${risk.length?`<div class="warn">${esc(risk.join('、'))}</div>`:''}</div><small>${r.pass_n}/10</small></summary>
-        <div class="rank-body"><p><b>为什么排第 ${i+1}</b>　${esc(rankDifference(rows,i))}。</p>
+        <div class="rank-body"><p><b>为什么排第 ${i+1}</b>　${esc(window.desk.rankDifference(rows,i))}。</p>
         <p>收盘 ${money(r.close)} · ${net}。${failed.length?'未满足 '+esc(failed.join('、'))+'。':''}${gap.length?'待核 '+esc(gap.join('、'))+'。':''}</p>
         ${paragraphs(r.risks.filter(x=>x.hit && x.note).map(x=>x.note))}
         ${observations(r.code)}
@@ -435,6 +422,51 @@
       <p>${esc(source)}</p><p>同日量价、资金和涨停形态可能相关。企业公告和事后复盘不参与这份排序。</p></details></section>`;
   }
 
+  function marketCondition(row) {
+    const range = row.high==null ? '' : ` · 观察区间 ${row.close.toFixed(2)}–${money(row.high)} · 一手情景盈亏比 ${row.ratio.toFixed(2)}`;
+    return `<p><b>${esc(row.status)}</b>${row.method?' · '+esc(row.method):''}${range}${row.reasons.length?'。'+esc(row.reasons.join('，')):''}</p>`;
+  }
+
+  function marketSummary() {
+    if (!scan.market) return '';
+    const rows = Object.entries(scan.market), candidates = new Map(scan.candidates.map(c=>[c.code,c]));
+    const groups = ['程序候选','待核','放弃'].map(status=>{
+      const group = rows.filter(([,r])=>r.status===status);
+      if (!group.length) return '';
+      if (status==='程序候选') group.sort(([a,x],[b,y])=>y.score-x.score || y.ratio-x.ratio || a.localeCompare(b));
+      return `<details><summary>${status} · ${group.length} 只</summary>${group.map(([code,r])=>{
+        const c = candidates.get(code);
+        return `<p><b>${esc(c.name)}</b> ${esc(code.slice(2))}</p>${marketCondition(r)}`;
+      }).join('')}</details>`;
+    });
+    const links = dates.filter(d=>d>day && days[d].monitor?.batches.some(b=>b.version===scan.version));
+    return `<div id="market-scan"><div class="byline"><b>首封市场核对</b>${stamp(scan.at)}</div>
+      <p class="sub">${scan.independent?'同日决策补数':'同日 D1 资料'} · 程序筛查，不授予首选资格。区间取封存收盘价至情景上限。</p>
+      ${groups.join('')}${links.length?`<p>后续观察 ${links.map(d=>`<a href="#${d}">${short(d)}</a>`).join('　')}</p>`:''}</div>`;
+  }
+
+  function monitorView(monitor) {
+    if (!monitor) return '';
+    const rows = monitor.batches.map(batch=>{
+      const {source,stocks,changes,horizon} = batch;
+      const name = c=>c ? esc(stocks[c].name)+' '+esc(c.slice(2)) : '—';
+      const line = r=>[r.observe?`观察 ${name(r.observe)}`:'',r.backup?`候补 ${name(r.backup)}`:'',
+        r.waiting?`等待核对 ${name(r.waiting)}`:''].filter(Boolean).join(' · ') || '观察条件均已失效';
+      const details = Object.entries(stocks).map(([code,s])=>{
+        const points = s.results.map(p=>`${short(p.day)} ${p.pct==null?esc(p.issue):`${p.pct>0?'+':''}${p.pct.toFixed(2)}%`}`);
+        return `<p><b>${name(code)}</b>　${esc(s.state)}${s.price==null?'':' '+money(s.price)}${s.issue?' · '+esc(s.issue):''}<br><small>${points.join('　')}</small></p>`;
+      });
+      return `<div class="byline"><a href="#${source}">${short(source)} 首封 · 第 ${horizon} 个交易日</a><small>${batch.version.slice(0,8)}</small></div>
+        <p>${details.length?line(changes.at(-1)):'该批次没有可观察的程序候选。'}</p>
+        ${details.length?`<details><summary>候补变化与后续表现 · ${details.length} 只</summary>
+        ${changes.map(r=>`<p>${esc(r.at)}　${line(r)}${r.lost.map(x=>`<br><small>${name(x.code)}　${money(x.price)} · ${esc(x.issue)}</small>`).join('')}</p>`).join('')}
+        <p class="sub">相对选股日未复权收盘价，未扣费。${days[source].scout.market?'低于封存收盘价或超过情景上限时价格失效。':'旧档按初筛顺序，低于封存收盘价时价格失效。'}</p>${details.join('')}</details>`:''}`;
+    });
+    return `<section id="monitor" class="panel"><div class="byline"><h2>当日观察</h2>${day} ${esc(monitor.cutoff || '')}</div>
+      <p class="sub">程序观察快照，缺报价时等待。仅作跟踪，不计入正式推荐或成交。</p>${rows.join('')}
+      ${monitor.rejected?`<p class="warn">${monitor.rejected} 份跟踪记录的时间或来源待核，已隔离。</p>`:''}</section>`;
+  }
+
   function discovery(item) {
     const {coverage, industries, candidates, gaps, tracking} = scan;
     const states = Object.values(scan.states), versions = [item.scout,...item.older];
@@ -453,6 +485,7 @@
     const missing = coverage === '未完成收盘初筛';
     return `<section class="panel discovery"><div class="byline"><h2>${item.recovered && missing?'逐股研究':'主动选股'}</h2><span>${day} · ${item.recovered && missing?'事后重建':mode(scan)}</span></div>
       <div id="leaders"${item.recovered && missing?' hidden':''}></div>
+      ${marketSummary()}
       ${shortlist(item)}
       ${evidence.length?`<details class="research-audit"><summary>逐股研究进度 · ${recorded} 只</summary>
         <p>事后复盘 ${recorded} 只。${scan.mode==='seal'?`事前研究 ${states.filter(s=>s.studied).length} 只，独立复核 ${states.filter(s=>s.independent).length} 只。`:'当日缺事前封存，无法核验正式首选。'}</p>
@@ -480,7 +513,7 @@
         ${scan.evidence.risks ? `<button data-scope="risk">核对风险标题 · ${scan.evidence.risks} 只</button>` : ''}
         ${scan.evidence.later ? `<button data-scope="later">看后续公告 · ${scan.evidence.later} 只</button>` : ''}</div>` : ''}
       ${scan.version ? `<details><summary>${scan.mode==='seal'?'事前':'重演'}研究回执 ${states.filter(s=>s.studied).length} 只 · 独立复核 ${states.filter(s=>s.independent).length} 只</summary>
-      <p>${mode(scan)}于 ${stamp(scan.at)} 北京时间，D1 资料可核 ${Object.values(scan.companies).filter(c=>c.why).length} 只。没有有效回执的候选仍待研究。</p>
+      <p>${mode(scan)}于 ${stamp(scan.at)} 北京时间，${scan.independent?'同日补数':'D1'}资料可核 ${Object.values(scan.companies).filter(c=>c.why).length} 只。没有有效回执的候选仍待研究。</p>
       <p>逐股输入和返回见候选详情。${states.filter(s=>s.ready).length} 只通过事前研究资料核对。</p>
       <p class="sub">版本 ${scan.version}<br>初筛源码 ${scan.program}</p>
       <details><summary>来源文件与 SHA-256</summary>${paragraphs(Object.entries(scan.sources).map(([file,hash])=>file+' · '+hash))}</details></details>` : ''}
@@ -527,6 +560,7 @@
       const c = rows[i], e = scan.evidence?.stocks[c.code];
       return `<details data-row="${i}"><summary>${esc(c.name)} <small>${esc(c.code.slice(2))} · ${esc(items.map(r=>r.group).join('、'))}${e?.risk?' · 待复核':''}${e?.later.length?' · 有更新':''}</small></summary>
         <p><b>${esc(c.industry || '行业待核')}</b></p>
+        ${scan.market?.[c.code]?marketCondition(scan.market[c.code]):''}
         ${items.map(r=>`<p><b>${esc(r.group)}</b>　${esc(r.reason)}</p>`).join('')}
         <p><b>反证与局限</b>　${esc([...new Set(items.map(r=>r.risk))].join('。'))}</p>
         <div class="timeline"></div><button data-hide="${i}">屏蔽这只股票</button>
@@ -894,7 +928,7 @@
   }
 
   $('dates').innerHTML = dates.map(d => {
-    const item = days[d], status = item.runs.at(-1)?.status || (item.invalid ? '待核' : item.recovered ? '事后重建' : '缺档');
+    const item = days[d], status = item.runs.at(-1)?.status || (item.invalid ? '待核' : item.recovered ? '事后重建' : item.scout.market ? '已封存' : item.monitor ? '跟踪' : '缺档');
     return `<button data-day="${d}">${short(d)}<small>${status}</small></button>`;
   }).join('');
   function render() {
@@ -914,7 +948,7 @@
     const previous = prev?.target === day ? prev.runs.at(-1) : null;
     const missing = item.invalid ? `<p class="warn">${item.invalid} 份原件待核，未引用。</p>` : '';
     const articles = item.runs.map((run,i) => article(run,i ? item.runs[i-1] : previous,item.target)).join('');
-    $('report').innerHTML = forward(item.forward) + discovery(item) + missing + (articles || `<article class="panel"><h2>${day} · 无可用 AI 收盘记录</h2>
+    $('report').innerHTML = monitorView(item.monitor) + forward(item.forward) + discovery(item) + missing + (articles || `<article class="panel"><h2>${day} · 无可用 AI 收盘记录</h2>
       <p>${item.recovered?'原收盘时段未见 AI 回执。以上逐股研究按实际补录时间保存。':'无法给出当日判断、反证或次日条件。请选择有记录的日期回看。'}</p></article>`) + context(item);
     drawChoices();
     showReviews();

@@ -25,6 +25,11 @@ assert.match(a.holding,/剩余可卖 0 股/);
 plan.entry=11;plan.exit=10.1;assert.match(run().blocked,/失效价/);
 plan.due=day;assert.equal(run().entry,10);
 records.sizing={day,rows:[],keep:96500};assert.equal(run().cash,495);assert.equal(entryBudget(run()).max,0);
+records.sizing={day,rows:[],weight:0};assert.equal(run().cap,0);
+records.sizing.day='2026-12-16';assert.match(run().blocked,/草稿日期/);assert.equal(run().cash,undefined);
+records.sizing.day=day;
+const old=stockAccount(data,code,key=>records[key],null,new Date('2026-12-18T15:00:00+08:00'));
+assert.match(old.blocked,/行情日期/);assert.equal(old.budget,undefined);assert.match(old.holding,/剩余可卖 0 股/);
 records.sizing.paused=true;assert.match(run().blocked,/暂停/);
 journal.push({date:day,type:'收盘',code,price:12});assert.throws(run,/冲突/);
 '''], check=True, timeout=15)

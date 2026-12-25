@@ -63,7 +63,7 @@ def _inspect(book, now, phase):
     if market['day']:
         alerts.append(dict(area=4, priority=2, title='验证情绪修复与资金连续性',
                            detail=f"截至 {market['day']}，按环境分组复核首板、回调、突破和连续流入，保留失败样本。",
-                           source='evolution/registrations'))
+                           source='evolution/registrations', track_rules=True))
     for item in alerts:
         key = book.observe(item, day)
         if key not in report['tasks']:
@@ -124,11 +124,76 @@ def _risk_groups(industries):
                          if any(word in group for group in industries for word in words)]
 
 
+def _contrast(book, report, now):
+    """次日只查此前封存的主板池篮子，不能拿今天的规则重选昨天。"""
+    for key in report['tasks']:
+        task = book.tasks[key]
+        pair = task.get('pair')
+        if not pair or pair['close'] != report['close']:
+            continue
+        missed, counter = pair['missed']['code'], pair['counter']['code']
+        matches = {}
+        for version, v in book.versions.items():
+            signal = v['pending']
+            if (not signal or signal['day'] != pair['signal'] or signal['day'] <= v['registered']
+                    or signal.get('at', '')[:10] != signal['day'] or v['spec']['rule']['pool'] != 'market'):
+                continue
+            matches[version] = dict(missed=missed in signal['codes'], counter=counter in signal['codes'],
+                                    stage=signal['stage'], sealed=signal['at'])
+        note = (f"{pair['signal']} → {pair['close']} 榜外大涨 {missed}、相近跌例 {counter}。")
+        if matches:
+            note += '。'.join(f"{k[:8]} 分别{'选中' if m['missed'] else '未选'}、{'选中' if m['counter'] else '未选'}"
+                              for k, m in matches.items()) + '。仅核覆盖，不计入收益样本。'
+        else:
+            note += '没有对应的事前封存篮子，覆盖待核。'
+        report['scores']['榜外成对复查'] = note
+        if not any(h.get('pair') == pair for h in reversed(task['history'])):
+            task['history'].append(dict(at=now.isoformat(), pair=pair, matches=matches, note=note))
+
+
+def _progress(task, v, now, outcome, contrasts):
+    """课题只追加有变化的证据。一个本机版本的结论不能替整个研究方向结题。"""
+    version = v['version']
+    previous = next((h for h in reversed(task['history']) if h.get('version') == version and 'state' in h), None)
+    pending = v['pending']
+    state = dict(level=v['level'], reason=v['reason'], samples=governance.evidence(v),
+                 pending=pending['day'] if pending else None, reviewed=v.get('reviewed', False))
+    if previous and previous['state'] == state:
+        return
+    spec = v['spec']
+    note = f"{spec['id']} {spec['name']}（{version[:8]}）"
+    if outcome:
+        note += (f" · {outcome['signal']['label']} {outcome['start']} 至 {outcome['end']}，"
+                 f"净收益 {outcome['net']:+.2f}%，原四榜 {outcome['base']:+.2f}%，主板 {outcome['market']:+.2f}%，"
+                 f"三倍滑点 {outcome['stress']:+.2f}%，回撤 {outcome['drawdown']:.2f}%")
+    elif not previous:
+        note += (f" · 历史 {v['training_summary']['n']} 期，登记后独立 {v['independent_summary']['n']} 期，"
+                 f"前向 {v['summary']['n']} 期")
+    if pending:
+        note += f" · {pending['day']} 封存{pending['label']} {len(pending['codes'])} 只待结算"
+    note += f" · L{v['level']} {v['reason']}"
+    event = dict(at=now.isoformat(), version=version, state=state, note=note,
+                 source=f'registrations/{version}.json')
+    if outcome:
+        event.update(stage=outcome['signal']['stage'], signal=outcome['signal']['day'], result=digest(outcome))
+        if contrasts:
+            match = next((h for h in reversed(contrasts['history']) if version in h.get('matches', {})
+                          and h['pair']['signal'] == event['signal']), None)
+            if match:
+                event['cases'] = [match['pair'][role]['case'] for role in ('missed', 'counter')]
+                if contrasts is not task:
+                    contrasts['history'].append(dict(event, note='对应封存篮子结算（整篮口径） · ' + note))
+    task['history'].append(event)
+
+
 def _advance(book, report, now, actions):
     from . import evo_trials
     day, close = report['day'], report['close']
     can_lock = (close == day and now.hour >= 15 and exchange_calendar.is_session(now.date()) is True)
     engine = digest(Path(evo_trials.__file__).read_text('utf8'))
+    _contrast(book, report, now)
+    local = next((book.tasks[k] for k in report['tasks'] if book.tasks[k].get('track_rules')), None)
+    contrasts = next((t for t in book.tasks.values() if t.get('track_pairs')), None)
     for v in book.versions.values():
         if v['retired']:
             continue
@@ -139,19 +204,22 @@ def _advance(book, report, now, actions):
                 actions.append(f"{spec['id']} 旧实现转观察")
             continue
         pending = v['pending']
+        settled = None
         if pending and close and pending['day'] < close:
             outcome = evo_trials.settle(spec, pending['day'], pending['codes'], close)
             if outcome is not None:
                 if not pending['day'] <= outcome['start'] <= outcome['end'] <= close:
                     raise ValueError('前向结算区间错误')
-                v[pending['stage']].append(dict(outcome, signal=pending))
+                settled = dict(outcome, signal=pending)
+                v[pending['stage']].append(settled)
                 v['pending'] = None
                 v['review'] = None
                 actions.append(f"{spec['id']} 结算 {pending['day']} 的{pending['label']}样本")
-                if outcome['net'] is not None:
-                    book.remember(dict(kind='成功' if outcome['net'] > 0 else '失败', title=spec['name'],
-                                       detail=f"{pending['label']}批次 {pending['day']} 净收益 {outcome['net']:+.2f}%",
-                                       source=v['version']), day)
+                problem = governance._failure(outcome, 1, v['criteria'])
+                book.remember(dict(kind='失败' if problem else '成功', title=spec['name'], settlement=digest(settled),
+                                   detail=f"{pending['label']}批次 {pending['day']} 净收益 {outcome['net']:+.2f}%，"
+                                          f"原四榜 {outcome['base']:+.2f}%，主板 {outcome['market']:+.2f}%，"
+                                          + (problem or '单期过线'), source=v['version']), day)
         verdict = governance.assess(v, day)
         level, reason = verdict['level'], verdict['reason']
         v.update(training_summary=governance._summary(v['training']),
@@ -176,8 +244,20 @@ def _advance(book, report, now, actions):
         if level == 4:
             v.update(active=False, limited=False)
         v.update(level=level, reason=reason, summary=verdict['forward'], reviewed=verdict['reviewed'])
-        if v.get('topic') and (failed or (verdict['reviewed'] and not v['paused'])):
-            book.conclude(v['topic'], now, verdict['reviewed'], reason, v['version'])
+        task = book.tasks.get(v.get('topic'))
+        if not task and v['origin'] == '本机规则':
+            task = local
+        if task:
+            _progress(task, v, now, settled, contrasts)
+            if task['status'] == '待研究' and task is local:
+                task['status'] = '对照中'
+        if book.current_proposal(v):
+            if settled and task['status'] == '已验证':
+                conclusion = next(h for h in reversed(task['history']) if 'version' not in h and 'source' in h)
+                if conclusion['source'] == v['version']:
+                    task['status'] = '验证中'
+            if task['status'] == '验证中' and (failed or (verdict['reviewed'] and not v['paused'])):
+                book.conclude(v['topic'], now, verdict['reviewed'], reason, v['version'])
         if old != level:
             actions.append(f"{spec['id']} L{old} → L{level} · {reason}")
     _select(book, report, now)

@@ -1,5 +1,12 @@
+import gc
 import json
+import mmap
+import os
+import weakref
+from types import SimpleNamespace
+from unittest.mock import Mock
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -145,3 +152,81 @@ def test_missing_overlap_and_changed_preclose_cannot_bridge_gap(tmp_path):
     assert ctx['coverage']['broken_seams'] == 1
     row = ctx['panel'].set_index(['date', 'code']).loc[(dates[62], 'sh600001'), :]
     assert row.end1 == dates[64] and pd.isna(row.end3)
+
+
+def test_batches_keep_exact_values_order_and_read_archives_once(tmp_path, monkeypatch):
+    dates = trading_days(139)
+    parts = [make_bars(f'sh60000{k}', [10.13 + ((i * 7 + k) % 17) / 100 for i in range(139)],
+                       adj=1.337) for k in range(1, 6)]
+    parts[0] = parts[0].drop(63)
+    parts[1]['isST'] = 0
+    parts[1].loc[61, 'isST'] = 1
+    parts[2].loc[75:, 'adj'] *= 1.5
+    parts[4].loc[62, 'open'] = 9.0  # 跌停顺延，位于最后一个不满批次
+    frame = pd.concat(parts).sample(frac=1, random_state=3)
+    track = frame.iloc[::11][['date', 'code']]
+    folder = tmp_path / 'research' / 'd1-3m-20261211' / 'bao'
+    folder.mkdir(parents=True)
+    (folder / 'sh600002.json').write_text(json.dumps([
+        {'code': 'sh.600002', 'date': dates[62], 'isST': '1'}]), encoding='utf-8')
+    daily = tmp_path / 'daily'
+    snap = frame[frame.date == dates[70]][['code', 'date', 'close']].copy()
+    snap['name'] = '甲'
+    snap.loc[snap.code == 'sh600001', 'name'] = 'ST甲'
+    snap.loc[snap.code == 'sh600005', 'close'] = 20.
+    (daily / dates[70]).mkdir(parents=True)
+    snap.rename(columns={'date': 'trade_date'}).to_csv(daily / dates[70] / 'market.csv', index=False)
+    args = frame, dates, track, daily
+    breaks = {'sh600004': dates[64]}
+    expected_meta, meta = {}, {}
+    expected, verified = sample._panel(*args, breaks=breaks, coverage=expected_meta)
+    flags = Mock(wraps=sample.history.st_flags)
+    read = Mock(wraps=sample.sources.saved_table)
+    monkeypatch.setattr(sample.history, 'st_flags', flags)
+    monkeypatch.setattr(sample.sources, 'saved_table', read)
+    monkeypatch.setattr(sample, '_BATCH_STOCKS', 2)
+    panel, checked = sample._panel(*args, breaks=breaks, coverage=meta)
+    flags.assert_called_once()
+    read.assert_called_once()
+    pd.testing.assert_frame_equal(panel, expected, check_exact=True)
+    assert meta == expected_meta and checked == verified == [dates[70]]
+    rows = panel.set_index(['date', 'code'])
+    assert rows.index.is_monotonic_increasing
+    assert (dates[62], 'sh600002') not in rows.index
+    assert rows.loc[(dates[60], 'sh600005'), 'end1'] == dates[63]
+    assert (dates[130], 'sh600005') not in rows.index and (dates[131], 'sh600005') in rows.index
+    # hk1223e 同输入的原始 float64 值；不能用宽容差掩盖降精度或除权漂移。
+    row = rows.loc[(dates[60], 'sh600003')]
+    assert row.r60 == 1.1811023622047445 and row.ma60 == 10.209666666666667
+    assert row.atr == 0.08071428571428606 and row.y60 == 48.9704280155642
+    assert row.end60 == dates[121]
+
+
+def test_float_mapping_survives_until_last_view_and_skips_low_disk(tmp_path, monkeypatch):
+    dates = trading_days(68)
+    frame = make_bars('sh600001', [10.13 + i / 100 for i in range(68)])
+    args = frame, dates, frame.iloc[:0], tmp_path / 'daily'
+    expected, _ = sample._panel(*args)
+    monkeypatch.setattr(sample, '_MMAP_MIN_BYTES', 1)
+    monkeypatch.setattr(sample, 'sys', SimpleNamespace(platform='linux'))
+    monkeypatch.setattr(sample, 'paths', SimpleNamespace(DATA=tmp_path, enabled=lambda key: key == 'formal'))
+    if not hasattr(os, 'posix_fallocate'):
+        monkeypatch.setattr(sample, 'os', SimpleNamespace(posix_fallocate=lambda fd, start, n: os.ftruncate(fd, n)))
+    disk = SimpleNamespace(free=2 * 1024**3)
+    monkeypatch.setattr(sample, 'shutil', SimpleNamespace(disk_usage=lambda root: disk))
+    panel, _ = sample._panel(*args)
+    pd.testing.assert_frame_equal(panel, expected, check_exact=True)
+    view = panel.y3.to_numpy()
+    base = view
+    while isinstance(base, np.ndarray):
+        base = base.base
+    assert isinstance(base, mmap.mmap)
+    mapping = weakref.ref(base)
+    del base, panel
+    assert mapping() is not None and view[0] == expected.y3.iat[0]
+    del view
+    gc.collect()
+    assert mapping() is None and not list(tmp_path.iterdir())
+    disk.free = 0
+    columns = sample._result_columns({'y3': np.ones(1)}, 1, tmp_path)
+    assert columns['y3'].flags.owndata and columns['y3'].dtype == np.float64

@@ -241,7 +241,7 @@ def publish_brief(day, url):
     raise RuntimeError('短地址未上线')
 
 
-def current_home():
+def current_home(*, operational=False):
     old,last,start = handover()
     if NOW.date()<start:
         raise RuntimeError('未到接续交易日')
@@ -252,8 +252,17 @@ def current_home():
         from ashare import exchange_calendar
         # 接续目录本身可能缺整天。当日尚需运行收盘任务，不能先要求当天的输出。
         required = set(published_after(ACTIVE,last))
-        required.update(map(str,exchange_calendar.confirmed_sessions(start,NOW.date()-timedelta(days=1))))
+        # 试跑交接和启动验收仍逐日核对。接管后的业务只依赖自身原件，漏一天不能停掉下一日采集。
+        if not operational:
+            required.update(map(str,exchange_calendar.confirmed_sessions(start,NOW.date()-timedelta(days=1))))
+        # 已确认的停运日只在没有收盘原件时留空。check-formal 仍逐日报告缺档。
+        paused = set(json.loads((ROOT/'handover.json').read_bytes()).get('paused_sessions', []))
         for day in sorted(required):
+            folder = FORMAL/'data/daily'/day
+            if (day in paused and not (ACTIVE/'data/daily'/day/'published.txt').exists()
+                    and not any((folder/file).exists() for file in ('market.csv','summary.json','picks.csv','published.txt'))
+                    and not any((FORMAL/'复盘'/f'{day}.{ext}').exists() for ext in ('md','html'))):
+                continue
             verify_close(FORMAL,day)
         return FORMAL
     trial_permissions()
@@ -304,25 +313,44 @@ def research(source):
     result = dict(start=NOW.isoformat(), job='research', steps={}, code=None)
     with receipt.open('x') as f:
         json.dump(result,f)
-    jobs = [('forward', ['ashare.forward_daily','--fetch']), ('quality', ['ashare.market_readiness'])]
+    jobs = []
+    if NOW.hour < 9:
+        jobs.append(('indices', ['ashare.premarket','--indices-only']))
+    jobs.append(('forward', ['ashare.forward_daily','--fetch']))
     trial = Path.home()/'ashare-lab'/f'links-{NOW:%Y%m%d}'/'state/data/market-links/links.sqlite'
+    if NOW.hour >= 15 and not trial.is_file():
+        jobs.append(('links', ['ashare.market_links', str(NOW.date()), '--online', '--close-check']))
+    jobs.append(('quality', ['ashare.market_readiness']))
     if trial.is_file():
         jobs[-1][1].extend(['--links-db',str(trial)])
     phase = '盘前' if NOW.hour < 9 else '晚间'
     evolution = ['ashare.evolution','run','--phase',phase]
     if phase=='晚间' and paths.enabled('relay') and paths.enabled('evolution_ai'):
         evolution.append('--ai')
-    jobs.extend([('evolution',evolution),('report',['ashare.web_research'])])
+    jobs.append(('evolution',evolution))
+    if NOW.hour >= 21:
+        jobs.append(('screen', ['ashare.evo_screen']))
+    jobs.append(('report',['ashare.web_research']))
     for name, command in jobs:
         log = folder/f'{NOW:%H%M}-research-{name}.log'
         with log.open('xb') as output:
             try:
                 proc = subprocess.run([sys.executable,'-B','-m',*command],cwd=ROOT/'app',
-                                      stdout=output,stderr=subprocess.STDOUT,timeout=1500 if name=='forward' else 360)
+                                      stdout=output,stderr=subprocess.STDOUT,
+                                      timeout={'forward':1500, 'screen':900}.get(name,360))
                 code = proc.returncode
             except subprocess.TimeoutExpired:
                 code = 124
         result['steps'][name] = code
+        if name == 'forward' and code == 2:
+            # 只有本次执行输出的待发布记录才是上游延迟，不能把 CLI 参数错误当成正常等待。
+            lines = log.read_bytes().splitlines()
+            try:
+                status = json.loads(lines[-1]) if lines else {}
+                if status.get('state') in ('waiting', 'late', 'sealed') and status.get('pending_days'):
+                    result['forward_waiting'] = {key:status[key] for key in ('day','target_day','pending_days')}
+            except (ValueError, AttributeError, KeyError):
+                pass
         if name=='quality' and code==0:
             try:
                 quality = json.loads(log.read_bytes())
@@ -332,13 +360,75 @@ def research(source):
                 result['steps'][name] = 1
         result['end'] = datetime.now(NOW.tzinfo).isoformat()
         if name=='report':
-            result['code'] = int(any(result['steps'].values()))
+            failures = [k for k,v in result['steps'].items() if v and not (k=='forward' and 'forward_waiting' in result)]
+            result['code'] = 1 if failures else 2 if 'forward_waiting' in result else 0
         temp = receipt.with_suffix('.tmp')
         temp.write_text(json.dumps(result, ensure_ascii=False),encoding='utf8')
         temp.replace(receipt)
     print(result['start'],result['steps'],result.get('quality'),flush=True)
     if result['code']:
-        raise SystemExit(1)
+        raise SystemExit(result['code'])
+
+
+def night_regime():
+    from ashare import bars, daily, exchange_calendar, paths, regime, resource_guard
+    day = NOW.date() - timedelta(days=1)
+    if exchange_calendar.is_session(day) is not True:
+        return
+    folder = paths.DATA/'automation'/str(NOW.date())
+    receipt = folder/'regime.json'
+    previous = json.loads(receipt.read_bytes()) if receipt.exists() else {}
+    if previous.get('code') == 0:
+        return
+    result = dict(day=str(day), start=NOW.isoformat(), code=None, publish=previous.get('publish',False))
+    def save():
+        daily._write_text(json.dumps(result,ensure_ascii=False),receipt)
+    save()
+    try:
+        verify_close(FORMAL,day)
+        batch = daily._live_batch()
+        dates = bars.dates(bars.load())
+        if not dates or dates[-1] != str(day) or batch[0] != str(day):
+            raise ValueError('收盘与日线批次不一致')
+        if regime.stale(day, dates):
+            result['publish'] = True
+            save()
+            with resource_guard.heavy('regime'):
+                result['through'] = regime.rebuild(log=daily.log)['through']
+            if result['through'] != str(day):
+                raise ValueError('相似日数据日期不符')
+        if result['publish']:
+            if daily._live_batch() != batch:
+                raise ValueError('收盘批次已变化')
+            daily.write_doc_pages()
+            if not daily.refresh_live():
+                raise RuntimeError('规则页发布未完成')
+        result['code'] = 0
+    except Exception as exc:
+        result.update(code=1, error=type(exc).__name__)
+        raise
+    finally:
+        result['end'] = datetime.now(NOW.tzinfo).isoformat()
+        save()
+
+
+def send_scout(pre, state, notice):
+    day = date.fromisoformat(notice['day'])
+    start = datetime.fromisoformat(notice['minute'])
+    end = datetime.fromisoformat(notice['until'])
+    key = f"scout-{day:%Y%m%d}-{notice['digest'][:16]}"
+    receipt = pre.WX/f'analysis-{key}.json'
+    if receipt.exists():
+        return
+
+    def allowed(clock):
+        return (clock.date() == day and start <= clock < end
+                and all((state/f'{flag}_enabled').is_file() for flag in ('notify','formal','private_jobs','research_jobs'))
+                and not (pre.WX/'trial-1217/confirmed').exists())
+
+    if allowed(pre.now()):
+        url = pre.link(notice['report'], (pre.ROOT/'reader.bin').read_bytes())
+        pre.deliver_notice(receipt, key, f'{start:%H:%M}市场首选·点开核对时效', url, allowed)
 
 
 def run(mode, args=()):
@@ -366,14 +456,90 @@ def run(mode, args=()):
     if mode=='check-formal':
         print(json.dumps(formal_status(),ensure_ascii=False))
         return
+    if mode=='resources':
+        os.environ['ASHARE_HOME'] = str(FORMAL)
+        from ashare import resource_guard
+        from deploy import observer
+        ok, detail = resource_guard.monitor(NOW)
+        root = FORMAL/'data/automation'
+        folder = root/str(NOW.date())
+        state = folder/'incidents.json'
+        notified = root/'alert-state.json'
+        checks, details = {'resources':ok}, {'resources':detail}
+        marker = FORMAL/'resource_jobs_enabled'
+        if marker.is_file() and NOW.hour >= 2:
+            from ashare import exchange_calendar
+            day = NOW.date()-timedelta(days=1)
+            if (marker.stat().st_mtime < NOW.replace(hour=1,minute=10,second=0,microsecond=0).timestamp()
+                    and exchange_calendar.is_session(day) is True):
+                file = folder/'regime.json'
+                job = json.loads(file.read_bytes()) if file.exists() else {}
+                if job.get('code') is not None or (NOW.hour,NOW.minute) >= (4,40):
+                    checks['regime'] = job.get('code') == 0 and job.get('day') == str(day)
+                    details['regime'] = f'{day} 相似日检查或更新未通过，保留最近有效结果。'
+        opened = json.loads(state.read_bytes())['open'] if state.exists() else {}
+        known = json.loads(notified.read_bytes()) if notified.exists() else {}
+        if all(checks.values()) and not (checks.keys() & (opened.keys() | known.keys())):
+            return
+        folder.mkdir(parents=True, exist_ok=True)
+        events = observer.record(state, NOW, checks)
+        result = dict(at=NOW.isoformat(), checks={observer.LABELS[k]:v for k,v in checks.items()}, plan={},
+                      details=details, events=events, resources_only=True)
+        (folder/f'{NOW:%H%M}-inspect.json').write_text(json.dumps(result,ensure_ascii=False),encoding='utf8')
+        if (FORMAL/'notify_enabled').is_file() and (FORMAL/'formal_enabled').is_file():
+            subprocess.run(['/usr/bin/python3','-I','-B',str(ROOT/'hk_runtime.py'),'alert'],check=True,timeout=100)
+        return
+    if mode=='inspect':
+        from deploy import hk_probe, observer
+        os.environ['PATH'] = str(ROOT/'bin')+os.pathsep+os.environ['PATH']
+        plan = observer.schedule(NOW,formal=True)
+        records = hk_probe.snapshot(plan,lambda: current_home(operational=True))
+        checks = observer.assess(NOW,plan,records)
+        # 本机自检不能证明外部连通性或校时。
+        for key in ('00','clock'):
+            checks.pop(key,None)
+        folder = FORMAL/'data/automation'/str(NOW.date())
+        details = {}
+        if checks.get('runtime') and NOW.hour >= 16 and '03' in plan:
+            from deploy import hk_recovery
+            try:
+                quality = hk_recovery.inspect_day(str(NOW.date()))
+                for key, (ok, detail) in quality.items():
+                    if key in ('trend','model','feed','backup','bars','ai','flow','decision') or NOW.hour >= 21:
+                        checks[key] = ok
+                        details[key] = detail
+                checks['quality'] = True
+            except Exception as exc:
+                checks['quality'] = False
+                details['quality'] = type(exc).__name__
+        events = observer.record(folder/'incidents.json',NOW,checks)
+        result = dict(at=NOW.isoformat(),checks={observer.LABELS[k]:v for k,v in checks.items()},plan=plan,details=details,events=events)
+        (folder/f'{NOW:%H%M}-inspect.json').write_text(json.dumps(result,ensure_ascii=False),encoding='utf8')
+        print(result['at'],[name for name,ok in result['checks'].items() if not ok])
+        if (FORMAL/'notify_enabled').is_file() and (FORMAL/'formal_enabled').is_file():
+            subprocess.run(['/usr/bin/python3','-I','-B',str(ROOT/'hk_runtime.py'),'alert'],check=True,timeout=100)
+        return
+    if mode=='alert':
+        from deploy import observer
+        sys.path.insert(0,str(PRE))
+        import hk_preopen as pre
+        pre.STATE,pre.DATA = FORMAL,FORMAL/'data'
+        observer.send_changes(pre, NOW)
+        return
     if mode in ('midday','close','feed'):
         raise ValueError(f'旧入口 {mode} 已停用，请按 hk_schedule.py 的当分钟 tick 调度')
     if mode=='prepare':
         return prepare()
-    source = current_home()
+    source = current_home(operational=True)
     if not (source/'private_jobs_enabled').is_file():
         raise RuntimeError('未启用独立任务')
     os.environ['ASHARE_HOME']=str(source)
+    if mode == 'scout-notice':
+        if source != FORMAL:
+            raise RuntimeError('仅正式目录允许推送')
+        sys.path.insert(0,str(PRE))
+        import hk_preopen as pre
+        return send_scout(pre, source, json.load(sys.stdin))
     if mode=='research':
         return research(source)
     if mode=='preopen':
@@ -400,12 +566,39 @@ def run(mode, args=()):
     os.environ.update(GIT_AUTHOR_NAME='AI-UMA Hong Kong', GIT_COMMITTER_NAME='AI-UMA Hong Kong',
                       GIT_AUTHOR_EMAIL='hk@users.noreply.github.com', GIT_COMMITTER_EMAIL='hk@users.noreply.github.com')
     from ashare import duty
+    if mode=='regime':
+        if source != FORMAL or not (source/'resource_jobs_enabled').is_file():
+            raise ValueError('未开启独立相似日更新')
+        return night_regime()
+    if mode=='brief':
+        import fcntl
+        from ashare import ai_relay, automation, exchange_calendar
+        day = str(NOW.date())
+        if source == FORMAL and exchange_calendar.is_session(NOW.date()) is True and automation._ready(day):
+            with (source/'comment.lock').open('a') as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                print(day,ai_relay.scheduled_close(day),flush=True)
+        return
+    if mode=='recover':
+        from deploy import hk_recovery
+        if source != FORMAL:
+            raise RuntimeError('仅正式目录允许自动恢复')
+        return hk_recovery.run(NOW)
     if mode not in ('tick','guard'):
         raise ValueError(mode)
     jobs = duty.due(NOW,mode=='guard')
     if jobs:
         with ThreadPoolExecutor(len(jobs)) as pool:
             codes = list(pool.map(lambda job:duty.launch(job,NOW), jobs))
+        if source == FORMAL and 'capture' in jobs and not codes[jobs.index('capture')] and (source/'notify_enabled').is_file():
+            folder = source/'data/minute'/str(NOW.date())
+            eligibility = folder/'scout-eligibility.json'
+            if eligibility.is_file() and json.loads(eligibility.read_bytes())['eligibility']['plans']:
+                from ashare import scout_minute
+                notice = scout_minute.notice(NOW.replace(second=0,microsecond=0))
+                if notice:
+                    subprocess.run(['/usr/bin/python3','-I','-B',str(ROOT/'hk_runtime.py'),'scout-notice'],
+                                   input=json.dumps(notice).encode(),check=True,timeout=50)
         if any(codes):
             print(NOW.isoformat(),dict(zip(jobs,codes)),flush=True)
             raise SystemExit(1)

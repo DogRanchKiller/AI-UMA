@@ -1,15 +1,18 @@
 """盘前更新本机指数与缺档估值，再按已完成的收盘批次生成页面。"""
+import argparse
 import json
 import re
 
 from . import local_refresh, overseas, paths, supplement_close
 
 
-def main():
+def main(*, indices_only=False):
     if not paths.research_jobs():
         raise RuntimeError('未授权盘前研究任务')
     for name, status in overseas.refresh().items():
         print(name, status)
+    if indices_only:
+        return 0
     page = paths.REPORTS / '个股分析.html'
     if page.is_file():
         try:
@@ -23,4 +26,6 @@ def main():
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--indices-only', action='store_true', help='仅在早班研究前采集指数')
+    raise SystemExit(main(indices_only=parser.parse_args().indices_only))

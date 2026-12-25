@@ -146,6 +146,9 @@ def collect(db, day, *, codes=(), online=False, compare=False, files=None, cover
     if slot == 'intraday':
         link_router.expire(snapshot, day, datetime.now(link_store.BJ))
     issues = [e['endpoint'] for e in rec.events if e['outcome'] not in ('ok','observation')]
+    if resume and online:
+        # 补齐股票不代表原来的两个来源都已核齐。
+        issues.extend(i for i in old['issues'] if i.startswith('quote/') and i not in issues)
     if snapshot['missing']:
         issues.append('报价缺口')
     if snapshot['conflicts']:
@@ -158,6 +161,23 @@ def collect(db, day, *, codes=(), online=False, compare=False, files=None, cover
                   use='隔离试采' if online else '事后核验，不计入事前研究或模拟交易')
     key = link_store.publish(db, report)
     return key, report
+
+
+def close_check(db, day):
+    now = datetime.now(link_store.BJ)
+    if str(now.date()) != day or link_router.slot_at(now) != 'close':
+        raise ValueError('收盘对照仅限当日收盘后')
+    rows = db.execute("SELECT digest FROM reports WHERE day=? AND mode='live' AND slot='close' ORDER BY id DESC",
+                      (day,))
+    for row in rows:
+        key = row['digest']
+        prior = link_store.read(db, key)
+        if prior['basis'] == '指定代码' or (not prior['resume'] and len(prior['snapshot']['steps']) < 2):
+            continue
+        if not prior['snapshot']['missing']:
+            return key, prior
+        return collect(db, day, online=True, quotes_only=True, resume=key)
+    return collect(db, day, online=True, quotes_only=True, compare=True)
 
 
 def summary(key, report):
@@ -173,6 +193,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('day', nargs='?')
     parser.add_argument('--online', action='store_true', help='交易日手动试采')
+    parser.add_argument('--close-check', action='store_true', help='与 --online 合用，收盘首次全主板多源对照，后续仅补缺口')
     parser.add_argument('--codes', nargs='+', help='例如 sh600000 sz000001')
     parser.add_argument('--compare', action='store_true', help='交叉对照全部备用源')
     parser.add_argument('--coverage', action='store_true', help='另查全市场榜单覆盖')
@@ -199,9 +220,14 @@ def main(argv=None):
             if not args.day:
                 parser.error('需要指定日期')
             files = {k:getattr(args, k) for k in ('probe','auction','bars','pools','history')}
-            key, report = collect(db, args.day, codes=args.codes or (), files=files, online=args.online,
-                                  compare=args.compare, coverage=args.coverage,
-                                  quotes_only=args.quotes_only, resume=args.resume)
+            if args.close_check:
+                if not args.online or args.codes or args.resume or args.coverage or any(files.values()):
+                    parser.error('收盘对照需 --online，自动确定股票范围和续采批次')
+                key, report = close_check(db, args.day)
+            else:
+                key, report = collect(db, args.day, codes=args.codes or (), files=files, online=args.online,
+                                      compare=args.compare, coverage=args.coverage,
+                                      quotes_only=args.quotes_only, resume=args.resume)
             out = summary(key, report)
             if args.online:
                 detail = f"{args.day} {report['slot']} 报价 {out['received']}/{out['expected']}，{key[:12]}"

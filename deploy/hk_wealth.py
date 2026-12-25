@@ -63,6 +63,40 @@ def wealth_notice(day, slot):
         return title+('·上日研究待核' if slot=='0830' else '·行情待核')
 
 
+def ai_brief(pre, day, slot):
+    data = ROOT/'state/data'
+    if slot in ('0830','1630'):
+        record = pre.close_record(data,day,previous=slot=='0830')
+        answer = record['answer']
+        rows = [['上日收盘' if slot=='0830' else '收盘统计',record['packet']['facts']]]
+        stamp = record['packet']['date']
+    else:
+        earlier, later = ('1100','1130') if slot=='1135' else ('1359','1429')
+        def sample(hm):
+            batch = pre.read(data/'minute'/str(day)/'slots'/(hm+'.json'))
+            if batch['day']!=str(day) or batch['minute']!=hm[:2]+':'+hm[2:]:
+                raise ValueError('wrong_minute')
+            return {code:r['price'] for code,r in batch['rows'].items() if not r['issues']
+                    and r['quote_at'][:12]==day.strftime('%Y%m%d')+hm and r['price']>0}
+        first, last = sample(earlier), sample(later)
+        common = first.keys() & last.keys()
+        if not common:
+            raise ValueError('no_pairs')
+        up = sum(last[c]>first[c] for c in common)
+        down = sum(last[c]<first[c] for c in common)
+        facts = f'跟踪样本近30分钟共{len(common)}只两端可比，上涨{up}只，下跌{down}只，持平{len(common)-up-down}只。仅代表样本。'
+        stamp = f'{day} {later[:2]}:{later[2:]}'
+        answer = pre.ai_relay.ask('仅据样本描述变化，不外推全市场，不预测，不给交易指令。返回 summary、counter、verify 三个字段，各一句中文，写观察、局限和下次核对点。',
+                                  {'time':stamp,'facts':facts},timeout=18)
+        rows = [['样本变化',facts]]
+    for key,title in [('summary','AI 观察'),('counter','局限'),('verify','待核对')]:
+        text = answer[key]
+        if not isinstance(text,str) or not text.strip() or '://' in text:
+            raise ValueError('invalid_analysis')
+        rows.append([title,text.strip()])
+    return [str(day),stamp,rows]
+
+
 def notify(slot):
     # 系统 Python 发送微信，不加载依赖 pandas 的行情封存模块。
     sys.path.insert(0,str(ROOT))
@@ -76,7 +110,7 @@ def notify(slot):
     if exchange_calendar.is_session(day) is not True:
         print('closed_or_unverified',day)
         return
-    state = runtime.current_home()
+    state = runtime.current_home(operational=True)
     if state!=ROOT/'state':
         raise ValueError('formal_only')
     def allowed(t):
@@ -86,32 +120,63 @@ def notify(slot):
     if not allowed(clock):
         raise ValueError('wealth_notify_disabled')
     key = f'{day:%Y%m%d}-wealth-{slot}'
-    pre.deliver_notice(pre.WX/f'analysis-{key}.json','ai-'+key,wealth_notice(day,slot),'',allowed)
+    receipt = pre.WX/f'analysis-{key}.json'
+    if pre.recorded(receipt):
+        return
+    text,url = wealth_notice(day,slot),''
+    if (state/'relay_enabled').is_file():
+        os.environ['ASHARE_HOME'] = str(state)
+        try:
+            report = ai_brief(pre,day,slot)
+            pre.dump(pre.ROOT/'reports'/f'{day}-wealth-{slot}.json',report)
+            url = pre.link(report,(pre.ROOT/'reader.bin').read_bytes())
+            text = f'{day:%m/%d}{NOTICES[slot]}·AI分析点开看全文'
+        except (OSError,ValueError,KeyError,TypeError,ImportError) as exc:
+            print(day,slot,'AI 全文未完成',type(exc).__name__,flush=True)
+            text = NOTICES[slot]+'·AI全文待核'
+    pre.deliver_notice(receipt,'ai-'+key,text,url,allowed)
 
 
-def market(data, office, day, dest):
+def market(data, office, day, dest, *, final_batch=False):
     from ashare import bars, brief
     folder = data/'daily'/day
+    src = data/'brief'/f'{day}.json'
+    feed = data/'decision'/f'{day}.json'
+    stock_page = data.parent/'复盘/个股分析.html'
+    inputs = (folder/'summary.json',folder/'picks.csv',stock_page,data/'bars.csv.gz',src,feed)
+    def batch_stamp():
+        return [p.stat().st_mtime_ns if p.is_file() else None for p in inputs]
+    before = batch_stamp()
     summary = json.loads((folder/'summary.json').read_bytes())
     if summary['day'] != day or summary.get('partial_snapshot') or (folder/'rebuild_snapshot.pending').exists():
         raise ValueError('收盘行情未齐')
-    page = (data.parent/'复盘/个股分析.html').read_text('utf8')
+    page = stock_page.read_text('utf8')
     stocks, fallback, _ = brief._stocks(day,page)
     if not stocks:
         raise ValueError('等待同日个股页 '+day)
-    with (folder/'picks.csv').open(encoding='utf-8-sig',newline='') as f:
-        batch = brief.build(day,list(csv.DictReader(f)),summary,page)
-    groups = {key:[row['code'] for group in entries for row in group['rows']]
-              for key,entries in batch['groups'].items()}
-    src = data/'brief'/f'{day}.json'
     if src.is_file():
         saved = json.loads(src.read_bytes())
         if saved['day']!=day:
             raise ValueError('简报日期不符')
         groups = saved['groups']
+    else:
+        with (folder/'picks.csv').open(encoding='utf-8-sig',newline='') as f:
+            batch = brief.build(day,list(csv.DictReader(f)),summary,page)
+        groups = {key:[row['code'] for group in entries for row in group['rows']]
+                  for key,entries in batch['groups'].items()}
     codes = sorted(set().union(*groups.values()))
-    feed = data/'decision'/f'{day}.json'
-    news = json.loads(feed.read_bytes()).get('news',{}) if feed.is_file() else {}
+    decision = json.loads(feed.read_bytes()) if feed.is_file() else {}
+    if decision and decision.get('day') != day:
+        raise ValueError('决策日期不符')
+    if final_batch:
+        from ashare import decision_feed, web_stock
+        stamp = decision_feed.batch_time(decision.get('updated'))
+        if not src.is_file() or not stamp or str(stamp.date()) != day:
+            raise ValueError('等待同日简报与决策补数')
+        stock = json.loads(page.partition('<script type="application/json" id="stock-data">')[2].partition('</script>')[0])
+        if stock.get('updated') != stamp.strftime('%H:%M') or stock.get('disclosureVersion') != web_stock.disclosure_version(decision):
+            raise ValueError('个股页与决策补数不同批')
+    news = decision.get('news',{})
     rows,detail = {},{}
     for code in codes:
         q = stocks[code]
@@ -139,12 +204,18 @@ def market(data, office, day, dest):
         local.with_suffix('.tmp').write_text(json.dumps(dict(day=day,groups=groups)))
         local.with_suffix('.tmp').replace(local)
     raw = json.dumps(detail,ensure_ascii=False,allow_nan=False,separators=(',',':'))
-    version = sha256(raw.encode()).hexdigest()[:16]
-    payload = dict(marketDay=day,summary=rows,groups=groups,quoteVersion=version,industryFallback=fallback)
+    payload = dict(marketDay=day,summary=rows,groups=groups,industryFallback=fallback,
+                   decisionUpdated=decision.get('updated'))
+    # 财富服务以 quoteVersion 热更新。同日简报仅调整分组时，K 线明细可能完全一致。
+    digest = sha256(raw.encode())
+    digest.update(json.dumps(payload,allow_nan=False).encode())
+    version = payload['quoteVersion'] = digest.hexdigest()[:16]
     with tempfile.TemporaryDirectory(dir=office) as tmp:
         path = Path(tmp)
         (path/'quotes.js').write_text(f'window.trialQuotes={raw};window.quoteVersion="{version}";','utf8')
         (path/'market.json').write_text(json.dumps(payload,allow_nan=False),'utf8')
+        if before != batch_stamp() or (folder/'rebuild_snapshot.pending').exists():
+            raise ValueError('生成期间收盘资料已变化')
         for name in ('quotes.js','market.json'):
             (path/name).replace(office/name)
     return len(rows)
@@ -243,6 +314,14 @@ if __name__ == '__main__':
             raise SystemExit('wealth_notify_failed_'+type(exc).__name__) from None
     elif mode == 'replay':
         archive(ROOT/'state/data',ROOT/'replay','2026-12-17','final',now.isoformat(),mode)
+    elif mode == 'market':
+        data = Path(os.environ['ASHARE_HOME'])/'data'
+        if data != ROOT/'state/data' or not (data.parent/'formal_enabled').is_file():
+            raise ValueError('仅更新正式财富行情')
+        with (ROOT/'office/wealth.lock').open('a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            print('财富行情',market(data,ROOT/'office',str(now.date()),data/'acceptance/wealth/W02/hongkong',
+                                   final_batch=now.strftime('%H%M') >= '2138'))
     elif mode == 'live':
         if exchange_calendar.is_session(now.date()) is not True:
             sys.exit(0)

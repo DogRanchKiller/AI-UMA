@@ -35,6 +35,14 @@ def _require_research():
     _require(paths.research_jobs(), '当前实例未获研究授权')
 
 
+def _original(row):
+    """补写记录只供查阅，不能成为正式资格的依据。"""
+    _require(not any(row.get(k) for k in ('auto', 'autofill', 'backfill', 'backfilled', 'reconstructed', 'replay'))
+             and row.get('mode', 'seal') == 'seal'
+             and row.get('source') not in ('自动补写', '历史重演', 'auto', 'backfill', 'replay'),
+             '自动补写或重演记录不具备市场资格')
+
+
 def _text(row, *keys):
     return all(isinstance(row.get(k), str) and row[k].strip() for k in keys)
 
@@ -65,9 +73,12 @@ def _latest(folder, kind, now, *, replay=False):
         _require(at not in seen, f'{kind}同一时点记录冲突')
         seen.add(at)
         if latest is None or at > latest[0]:
-            latest = at, file.stem, record['payload']
+            latest = at, file.stem, record
     _require(latest, f'缺本机{kind}')
-    return latest
+    at, digest, record = latest
+    _original(record)
+    _original(record['payload'])
+    return at, digest, record['payload']
 
 
 def _strategy_dir(key):
@@ -112,6 +123,7 @@ def _receipts(data, result, code):
         runs = sorted((r for r in history if r['role'] == role), key=lambda r: _time(r['ended']))
         _require(runs, f'缺真实{name}回执')
         last = runs[-1]
+        _original(last)
         _require(last['status'] == '已返回', f'最新{name}失败或过时')
         _require(all(_time(r['ended']) < _time(last['ended']) and _time(r['started']) <= _time(last['started'])
                      for r in runs[:-1]), f'{name}回执时序冲突')
@@ -150,6 +162,8 @@ def _quote(data, code, slot, now):
     _require(snap['day'] == data['target'] and snap['minute'] == hm and snap['source'] == '腾讯' and row
              and row['issues'] == [] and not row.get('error') and row['name'] == board.clean_name(stock['name']),
              f'{hm} 行情缺失、异常或与封存冲突')
+    _original(snap)
+    _original(row)
     quoted = datetime.strptime(row['quote_at'], '%Y%m%d%H%M%S').replace(tzinfo=store.BJ)
     received = _time(row['collected_at'])
     _require(slot <= quoted <= received <= now and received < slot + timedelta(minutes=1), f'{hm} 报价时点不符')
@@ -185,9 +199,11 @@ def _marks(data, slot, now):
     snap = json.loads(file.read_bytes(), object_pairs_hook=_unique)
     _require(snap['day'] == data['target'] and snap['minute'] == slot.strftime('%H:%M')
              and snap['source'] == '腾讯', '估值时点或来源不符')
+    _original(snap)
     prices = {}
     for code, row in snap['rows'].items():
         try:
+            _original(row)
             price = row['price']
             quoted = datetime.strptime(row['quote_at'], '%Y%m%d%H%M%S').replace(tzinfo=store.BJ)
             received = _time(row['collected_at'])
@@ -212,6 +228,7 @@ def _fields(p, at):
 
 
 def _verify(data, result, code, p, at, now, *, replay=False):
+    _original(p)
     until = _time(p['until'])
     _require(at <= now < until, '市场计划已过期')
     refs = _bindings(data, result, code, p['id'], until, now, replay=replay)
@@ -222,6 +239,7 @@ def _verify(data, result, code, p, at, now, *, replay=False):
         check = p.get(k)
         _require(isinstance(check, dict) and check.get('passed') is True and _text(check, 'reviewer', 'basis'),
                  f'{title}未复核通过')
+        _original(check)
     _require(p.get('add_review') != p['risk'], '加仓须另做复核')
     slot = first = _time(p['minute'])
     _require(slot.second == slot.microsecond == 0 and slot <= at and slot.date() == at.date()
@@ -243,6 +261,7 @@ def _batch_fields(rows, at):
 
 def _eligible(data, result, through, now):
     _require(data['mode'] == 'seal', '历史重演或程序初筛不具备市场资格')
+    _original(data)
     _require(not data['changed'] and not result['invalid'], '原始资料或回执变动，待核')
     _require(through == now.date() and data['target'] == str(through), '仅在封存对应的下一交易日核验市场资格')
 
@@ -294,6 +313,7 @@ def prepare(day, version, code, key):
 def record(kind, payload):
     """手动录入，不接受自填的录入时点。只追加，不覆盖历史版本。"""
     _require_research()
+    _original(payload)
     now = store._now()
     if kind == 'strategy':
         folder = _strategy_dir(payload['id'])

@@ -3,6 +3,7 @@ from datetime import datetime
 from hashlib import sha256
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -43,7 +44,7 @@ def channel(tmp_path,monkeypatch):
         (pre.STATE/f'{flag}_enabled').touch()
     pre.now = lambda:datetime(2026,12,21,8,45,tzinfo=pre.BJ)
     monkeypatch.setitem(sys.modules,'hk_preopen',pre)
-    monkeypatch.setitem(sys.modules,'hk_runtime',SimpleNamespace(PRE=tmp_path,current_home=lambda:pre.STATE))
+    monkeypatch.setitem(sys.modules,'hk_runtime',SimpleNamespace(PRE=tmp_path,current_home=lambda **kw:pre.STATE))
     wealth = load('hk_wealth')
     wealth.ROOT = tmp_path
     return pre,wealth,post
@@ -95,6 +96,28 @@ def test_existing_plan_uses_d1_and_never_falls_back_on_missing_input(channel,mon
     pre.link = lambda report,material:pre.URL+'A'*100
     pre.main('morning')
     assert post.call_args.kwargs['json']['data']['notice']['value']=='12/21盘前·点开看全文'
+
+
+def test_formal_preopen_without_plan_reviews_previous_close(channel,monkeypatch):
+    pre,wealth,post = channel
+    (pre.STATE/'relay_enabled').touch()
+    (pre.ROOT/'reports').mkdir()
+    (pre.ROOT/'reader.bin').write_bytes(b'fixture')
+    folder = pre.DATA/'ai-runs/2026-12-18'
+    folder.mkdir(parents=True)
+    record = dict(prospective=True,packet=dict(date='2026-12-18',facts='上涨900家'),
+                  answer=dict(date='2026-12-18',summary='观察',counter='局限',verify='核对'))
+    pre.dump(folder/'close-1.json',record)
+    pre.dump(folder/'close-2.json',dict(record,prospective=False))
+    ask = MagicMock(return_value=dict(code='',summary='观察',why='依据',confirm='核对',cancel='反证',risk='局限'))
+    monkeypatch.setattr(pre.ai_relay,'ask',ask)
+    pre.link = lambda report,material:pre.URL+'A'*100
+    pre.main('morning')
+    assert ask.call_count==post.call_count==1
+    assert ask.call_args.args[1]==dict(day='2026-12-21',source='2026-12-18',market='上涨900家',screened=None,candidates=[])
+    assert wealth.ai_brief(pre,pre.now().date(),'0830')[1]=='2026-12-18'
+    with pytest.raises(ValueError,match='missing_close_analysis'):
+        wealth.ai_brief(pre,pre.now().date(),'1630')
 
 
 def test_missing_evidence_and_old_receipt(channel):
@@ -196,6 +219,31 @@ def test_wealth_slots_and_preopen_are_distinct(channel):
         '尾盘·行情待核','收盘·行情已封存，晚版研究待出']
     assert [m.get('url') for m in messages]==[None,pre.URL+'A'*100,None,None,None]
     assert len(list(pre.WX.glob('analysis-*.json')))==5
+
+
+def test_intraday_brief_uses_matched_quotes_and_sends_once(channel,monkeypatch):
+    pre,wealth,post = channel
+    monkeypatch.setattr(os,'environ',dict(os.environ))
+    (pre.STATE/'relay_enabled').touch()
+    (pre.ROOT/'reports').mkdir()
+    (pre.ROOT/'reader.bin').write_bytes(b'fixture')
+    pre.now = lambda:datetime(2026,12,21,11,35,tzinfo=pre.BJ)
+    slots = pre.DATA/'minute/2026-12-21/slots'
+    slots.mkdir(parents=True)
+    for hm,price in [('1100',10),('1130',11)]:
+        pre.dump(slots/(hm+'.json'),dict(day='2026-12-21',minute=hm[:2]+':'+hm[2:],rows={
+            'private-stock':dict(quote_at='20261221'+hm+'00',issues=[],price=price),
+            'bad':dict(issues=['过期'])}))
+    ask = MagicMock(return_value=dict(summary='样本走高',counter='覆盖有限',verify='复查回落'))
+    monkeypatch.setattr(pre.ai_relay,'ask',ask)
+    pre.link = lambda report,material: pre.URL+'A'*100
+    wealth.notify('1135')
+    wealth.notify('1135')
+    assert ask.call_count==post.call_count==1
+    packet = ask.call_args.args[1]
+    assert '上涨1只' in packet['facts'] and 'private-stock' not in str(packet)
+    assert post.call_args.kwargs['json']['url'].startswith(pre.URL)
+    assert pre.read(pre.ROOT/'reports/2026-12-21-wealth-1135.json')[2][1][1]=='样本走高'
 
 
 def test_wealth_requires_own_minute_switch_and_legacy_off(channel):

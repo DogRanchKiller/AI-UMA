@@ -104,6 +104,37 @@ def test_online_receipt_and_manual_status(tmp_path, monkeypatch, capsys):
     assert not paths.DAILY.exists()
 
 
+def test_close_check_compares_then_only_fills_gaps(tmp_path, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return CLOCK.replace(tzinfo=tz)
+
+    monkeypatch.setattr(paths, 'DATA', tmp_path)
+    monkeypatch.setattr(paths, 'DAILY', tmp_path/'daily')
+    monkeypatch.setattr(market_links, 'datetime', Clock)
+    monkeypatch.setattr(router, 'universe', lambda *args: ([A,B], '主板'))
+    calls = []
+    def first(codes):
+        calls.append(('腾讯', codes))
+        return [quote(B if codes == [B] else A)]
+    def second(codes):
+        calls.append(('新浪', codes))
+        return [quote(A, close=10.1)]
+    monkeypatch.setattr(router, 'live_feeds', lambda slot: [('腾讯', first), ('新浪', second)])
+    with store.database(tmp_path) as db:
+        original, a = market_links.close_check(db, DAY)
+        assert a['snapshot']['missing'] == [B] and a['snapshot']['conflicts'][0]['code'] == A
+        key, b = market_links.close_check(db, DAY)
+        assert b['resume'] == original and b['snapshot']['received'] == 2
+        assert 'quote/新浪' in b['issues'] and '报价缺口' not in b['issues']
+        assert b['snapshot']['conflicts'] == a['snapshot']['conflicts']
+        assert market_links.close_check(db, DAY)[0] == key
+        assert calls == [('腾讯', [A,B]), ('新浪', [A,B]), ('腾讯', [B])]
+        with pytest.raises(ValueError, match='当日收盘'):
+            market_links.close_check(db, '2026-12-15')
+
+
 def test_received_after_window_and_undated_samples(tmp_path):
     with store.database(tmp_path) as db:
         rec = store.Recorder(db, DAY)

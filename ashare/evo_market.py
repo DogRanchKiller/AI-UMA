@@ -8,6 +8,7 @@ from math import isfinite
 import pandas as pd
 
 from . import board, exchange_calendar, flow_audit, paths, scout, scout_archive, sources, study_data, study_trend
+from .evo_store import case_key
 from .lab.archives import read_json
 
 
@@ -26,7 +27,9 @@ def _stamp(value):
 
 
 def _finding(out, area, title, detail, source, priority=2):
-    out['findings'].append(dict(area=area, title=title, detail=detail, source=source, priority=priority))
+    finding = dict(area=area, title=title, detail=detail, source=source, priority=priority)
+    out['findings'].append(finding)
+    return finding
 
 
 def _summary(day):
@@ -235,22 +238,30 @@ def _selection(out, day, through, rows, following=None):
     text = (f'{day} 四榜与 {current} 收盘配对 {len(inside)}/{len(selected)} 只，次日涨至少 5% 的 '
             f'{inside.pct.ge(5).sum()} 只，下跌 {inside.pct.lt(0).sum()} 只。榜外配对 {len(outside)} 只，'
             f'涨至少 5% 的 {len(missed)} 只，下跌 {outside.pct.lt(0).sum()} 只。仅核名单覆盖，未验证可成交性。')
-    _finding(out, 3, '次日榜外大涨与反例', text, f'data/daily/{day}/picks.csv')
+    finding = _finding(out, 3, '次日榜外大涨与反例', text, f'data/daily/{day}/picks.csv')
+    finding['track_pairs'] = True
     if len(inside) < len(selected):
         out['gaps'].append(f'{day} 名单中 {len(selected)-len(inside)} 只缺次日可比收盘。')
     examples = [('遗漏', missed.head(2), '榜外大涨'), ('失败', inside[inside.pct < 0].nsmallest(1, 'pct'), '榜内下跌')]
+    pair = {}
     if not missed.empty:
         # 同为榜外，按前一日涨幅就近取下跌反例，杜绝只列事后赢家。
         losses = outside[outside.pct < 0]
         nearest = (rows.loc[losses.index, 'pct'] - rows.at[missed.index[0], 'pct']).abs().nsmallest(1)
         examples.append(('失败', losses.loc[nearest.index], '榜外相近前日涨幅反例'))
+        if not nearest.empty:
+            pair = {missed.index[0]: 'missed', nearest.index[0]: 'counter'}
+            finding['pair'] = dict(signal=day, close=current)
     for kind, frame, label in examples:
         for code, row in frame.iterrows():
             status = '有研究回执' if code in studied else '封存内未研究' if code in pending else '无法确认'
             detail = (f'{day} 涨跌幅 {rows.at[code, "pct"]:+.2f}%，当日逐股 AI 研究{status}。'
                       f'{current} 收盘 {row.pct:+.2f}%。仅据当时名单对照，原因待核。')
-            out['cases'].append(dict(kind=kind, title=f'{label} · {row["name"]} {code}', detail=detail,
-                                     source=f'data/daily/{current}/market.csv'))
+            case = dict(kind=kind, title=f'{label} · {row["name"]} {code}', detail=detail,
+                        source=f'data/daily/{current}/market.csv')
+            out['cases'].append(case)
+            if code in pair:
+                finding['pair'][pair[code]] = dict(code=code, case=case_key(case))
 
 
 def _external(out, through, days):

@@ -89,6 +89,26 @@ def _context(day):
     return data
 
 
+def _market(data):
+    """只投影首封的逐股市场依据，情景价由分转元。"""
+    rows = {}
+    for code, stock in data['scan']['universe'].items():
+        if not stock['groups']:
+            continue
+        record = data['market'][code]
+        status, reasons = record['status'], record['reasons']
+        if (status not in ('程序候选', '待核', '放弃') or record['eligible'] is not (status == '程序候选')
+                or not isinstance(reasons, list) or not all(isinstance(t, str) for t in reasons)):
+            raise ValueError('市场核对记录不符')
+        row = rows[code] = dict(status=status, reasons=reasons, close=stock['close'], method=record.get('method'))
+        if status == '程序候选':
+            entry = record['entry']
+            if not 0 < stock['close'] <= entry['high']/100 or not all(math.isfinite(entry[k]) for k in ('score', 'ratio')):
+                raise ValueError('观察条件待核')
+            row.update(high=entry['high']/100, score=entry['score'], ratio=entry['ratio'])
+    return rows
+
+
 def _scans(day, today):
     versions, rejected = [], 0
     for folder in (paths.DATA / 'scout' / day).glob('*'):
@@ -98,6 +118,10 @@ def _scans(day, today):
             data = scout_archive.load(day, folder.name)
             result = scout_archive.results(data, today)
             scan = data['scan']
+            if 'market' in data:
+                scan['independent'] = data['independent']
+                if not data['changed']:
+                    scan['market'] = _market(data)
             scan['eligibility'] = scout_eligibility.evaluate(data, result, today)
             scan.update(**result, **{k: data[k] for k in ('mode', 'version', 'at', 'program', 'changed',
                                                           'companies', 'company_issue', 'sources')})
@@ -108,19 +132,133 @@ def _scans(day, today):
             versions.append(scan)
         except scout_archive.BAD:
             rejected += 1
-    versions.sort(key=lambda s: (s['mode'] != 'seal', s['at']))
+    versions.sort(key=lambda s: (s['mode'] != 'seal', datetime.fromisoformat(s['at']), s['version']))
     if not versions:
         scan = scout.build(day)
         scan.update(mode='preview', states={}, missed={}, invalid=0, changed=[], companies={}, issues={})
         scan['eligibility'] = dict(reasons=['收盘行情待补'] if not scan['candidates'] else [], plans={})
         versions.append(scan)
-    for scan in versions:
+    for index, scan in enumerate(versions):
+        if index or rejected:
+            scan.pop('market', None)
         universe = scan.pop('universe', {})
         if universe:
             if 'tracking' not in scan:
                 scan['tracking'] = scout_track.track(day, universe, today, scan['missed'])
             scan['evidence'] = scout_evidence.build(scan, universe, today)
+            if scan.get('independent'):
+                for row in scan['evidence']['stocks'].values():
+                    row['need'] = [text.replace('当日 D1', '同日决策补数') for text in row['need']]
     return versions, rejected
+
+
+def _observation(batch, days, day, cutoff):
+    source = batch['day']
+    item = days[source]
+    scan = item['scout']
+    horizon = batch['horizon']
+    if (item['rejected'] or scan['mode'] != 'seal' or scan['changed'] or batch['version'] != scan['version']
+            or batch['at'] != scan['at'] or batch['target'] != item['target'] or horizon not in (1, 2, 3)
+            or batch['market'] is not ('market' in scan)):
+        raise ValueError('跟踪来源待核')
+    cursor = date.fromisoformat(source)
+    dates = []
+    for _ in range(horizon):
+        cursor = exchange_calendar.next_session(cursor)
+        dates.append(str(cursor))
+    if dates[-1] != day:
+        raise ValueError('跟踪交易日不符')
+    candidates = {c['code']: c for c in scan['candidates']}
+    order = list(candidates)
+    if 'market' in scan:
+        market = scan['market']
+        order = [c for c in order if market[c]['status'] == '程序候选']
+        order.sort(key=lambda c: (-market[c]['score'], -market[c]['ratio'], c))
+    if order != batch['order']:
+        raise ValueError('候补范围不符')
+    from .minute import SLOTS
+    changes = []
+    fields = ('observe', 'backup', 'waiting')
+    for change in batch['changes']:
+        queue = {key: change[key] for key in fields}
+        at = change['at']
+        if (any(c is not None and c not in order for c in queue.values()) or at > cutoff
+                or (at not in SLOTS and at != '收盘')
+                or (changes and change['at'] <= changes[-1]['at'])):
+            raise ValueError('候补变更待核')
+        lost = []
+        for code in (changes[-1]['observe'], changes[-1]['backup']) if changes else ():
+            if not code or code in queue.values():
+                continue
+            for event in batch['stocks'][code]['events']:
+                if event['at'] == at and event['state'] == '价格失效':
+                    if at != '收盘' and (_time(event['collected_at'])[:16] != day+' '+at
+                                        or event['quote_at'][:12] != (day+at).replace('-', '').replace(':', '')):
+                        raise ValueError('价格变化时点不符')
+                    lost.append(dict(code=code, price=event['price'], issue=event['issue']))
+        changes.append(dict(at=at, lost=lost, **queue))
+    if not changes or any(changes[-1][k] != batch['queue'][k] for k in fields):
+        raise ValueError('观察记录不符')
+    stocks = {}
+    for code in order:
+        row = batch['stocks'][code]
+        point = row['current']
+        base = scan['market'][code]['close'] if 'market' in scan else days[source]['prices'][code]/100
+        if (row['name'] != candidates[code]['name'] or row['close'] != base or point['at'] != cutoff
+                or point['state'] not in ('等待', '观察', '价格失效')):
+            raise ValueError('观察项待核')
+        if point['state'] == '等待':
+            price = None
+        else:
+            price = point['price']
+            ceiling = scan['market'][code]['high'] if 'market' in scan else math.inf
+            if not 0 < price < math.inf or (base <= price <= ceiling) != (point['state'] == '观察'):
+                raise ValueError('观察价格与条件不符')
+            if cutoff == '收盘':
+                if days[day]['prices'].get(code) != round(price*100):
+                    raise ValueError('观察收盘价不符')
+            elif (point['quote_at'][:12] != (day+cutoff).replace('-', '').replace(':', '')
+                  or _time(point['collected_at'])[:16] != day+' '+cutoff):
+                raise ValueError('观察报价日期不符')
+        results = []
+        for n, target in enumerate(dates, 1):
+            p = row['results'][n-1]
+            if p['day'] != target or p['horizon'] != n:
+                raise ValueError('后续表现日期不符')
+            pct = None
+            if not p['issue']:
+                if (target == day and cutoff != '收盘') or days[target]['prices'].get(code) != round(p['price']*100):
+                    raise ValueError('后续表现来源不符')
+                pct = round((p['price']/base-1)*100, 4)
+            results.append(dict(day=target, pct=pct, issue=p['issue']))
+        stocks[code] = dict(name=row['name'], price=price, state=point['state'], issue=point['issue'], results=results)
+    from .scout_monitor import Monitor
+    snapshot = dict(order=order, stocks={c: dict(last=batch['stocks'][c]['current']) for c in order}, changes=[])
+    Monitor._queue(snapshot, cutoff)
+    if any(snapshot['queue'][k] != changes[-1][k] for k in fields):
+        raise ValueError('观察条件不符')
+    return dict(source=source, version=scan['version'], horizon=horizon, changes=changes, stocks=stocks)
+
+
+def _monitor(day, days):
+    file = paths.DATA / 'minute' / day / 'scout-monitor.json'
+    if not file.is_file():
+        return None
+    from .minute import SLOTS
+    result = dict(batches=[], rejected=0)
+    try:
+        doc = json.loads(file.read_bytes())
+        if doc['day'] != day or type(doc['closed']) is not bool or (not doc['closed'] and doc['through'] not in SLOTS):
+            raise ValueError('跟踪日期或截止档不符')
+        result['cutoff'] = '收盘' if doc['closed'] else doc['through']
+        for batch in doc['batches']:
+            try:
+                result['batches'].append(_observation(batch, days, day, result['cutoff']))
+            except scout_archive.BAD:
+                result['rejected'] += 1
+    except BAD_RECORD:
+        result['rejected'] += 1
+    return result if result['rejected'] or result['batches'] else None
 
 
 def _observations(day, names, quotes, net, kind):
@@ -306,6 +444,7 @@ def build(today):
                 except BAD_RECORD:
                     item['invalid'] += 1
             days[day] = item
+            item['monitor'] = _monitor(day, days)
         current += timedelta(days=1)
     scout_track.environment_history(days)
     from .web_decision import _tracking

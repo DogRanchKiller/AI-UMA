@@ -113,18 +113,27 @@ def _fates(y, today, zt, dt, zb, snap, names, info):
     return rows[FATE_COLS].reset_index(drop=True), levels
 
 
+def checked_flow(net, amount):
+    amount = pd.to_numeric(amount, errors='coerce')
+    return net.where(np.isfinite(amount) & amount.gt(0) & net.abs().le(amount))
+
+
 def build(day: str, f: pd.DataFrame, pools: dict, snap=None, mid=None, info=None, *, previous=None, prior_zt=None,
           typical=0, close_source='东财', midday_source='东财') -> dict:
     """f：patterns.signals 之后的全量表；pools：kind → DataFrame 或 None，
     涨停池不是东财原样时另带 note（写进摘要的 source）。"""
-    if snap is not None:
-        snap = snap.assign(net_main=flow_values(snap, close_source))
     sina = close_source == SINA_SOURCE
+    if snap is not None:
+        net = flow_values(snap, close_source)
+        # 新浪净额与行情来自不同接口，价格和成交额大致匹配仍可能超出该股全天成交额。
+        snap = snap.assign(net_main=checked_flow(net, snap.amount) if sina else net)
     morning = None
     # 两套资金定义不能相减；旧版纯腾讯收盘仍可单列东财上午值。
     if mid is not None and len(mid) and sina == (midday_source == SINA_SOURCE):
         mid = mid.set_index('code')
         morning = flow_values(mid, midday_source)
+        if sina:
+            morning = checked_flow(morning, mid.amount)
         if snap is not None:
             # 留着无效行，避免主板合计将它误当成上午停牌。
             invalid = invalid_splits(snap.set_index('code'), mid)

@@ -10,7 +10,7 @@ from deploy import hk_pages
 
 @pytest.fixture
 def receipt(tmp_path):
-    names = ['index.html', 'data.json', 'pages.json', 'pages-index.json', 'brief-worker.js']
+    names = ['index.html', 'data.json', 'pages-index.json', 'brief-worker.js']
     channels = hk_pages.online.CHANNELS + hk_pages.online.RESEARCH_CHANNELS
     names += [f'page-{channel}.json' for channel in channels]
     names += [f'page-detail-{i}.json' for i in range(32)]
@@ -65,7 +65,7 @@ def test_all_files_and_failed_run_replaces_old_success(tmp_path, receipt, networ
     assert sorted(requests) == sorted(proof['files'].keys() - {'.nojekyll'})
     assert all(row['bytes'] > 0 and row['http'] == 200 and row['ok'] for row in success['files'].values())
 
-    replies.update({'pages.json': (200, b'old release'), 'index.html': (404, b''),
+    replies.update({'page-复盘.json': (200, b'old release'), 'index.html': (404, b''),
                     'page-market-0.json': TimeoutError(), 'data.json': (302, b''),
                     'brief-worker.js': (206, b'brief-worker.js'),
                     'pages-index.json': (200, b'pages-index.json', 3)})
@@ -73,7 +73,7 @@ def test_all_files_and_failed_run_replaces_old_success(tmp_path, receipt, networ
     failure = json.loads(output.read_bytes())
     assert not failure['ok'] and failure['files'].keys() == success['files'].keys()
     results = failure['files']
-    assert results['pages.json']['error'] == 'digest_mismatch'
+    assert results['page-复盘.json']['error'] == 'digest_mismatch'
     assert results['index.html']['http'] == 404 and results['index.html']['error'] == 'not_published'
     assert results['page-market-0.json']['error'] == 'timeout' and results['page-market-0.json']['http'] is None
     assert results['data.json']['http'] == 302 and not results['data.json']['ok']
@@ -93,7 +93,7 @@ def test_invalid_batch_makes_no_request(tmp_path, receipt, network, problem):
     elif problem == 'shard':
         del proof['files']['page-detail-19.json']
     elif problem == 'digest':
-        proof['files']['pages.json'] = 'bad'
+        proof['files']['page-复盘.json'] = 'bad'
     elif problem == 'pending':
         (tmp_path / 'online_repack.pending').touch()
     elif problem == 'day':
@@ -111,7 +111,7 @@ def test_batch_changed_during_read(tmp_path, receipt, network, monkeypatch):
     read = hk_pages._read_file
 
     def replace_batch(item, deadline):
-        if item[0] == 'pages.json':
+        if item[0] == 'data.json':
             path.write_text(json.dumps(dict(proof, commit='c' * 40)), encoding='utf8')
         return read(item, deadline)
 

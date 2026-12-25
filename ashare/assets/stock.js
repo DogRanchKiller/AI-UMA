@@ -206,6 +206,7 @@
         (!breached ? `从收盘跌到 −7% 线，账户约再损失 ${num((1 - stop / q.close) * size)}%。` : '') : '补充仓位可估算账户影响。'}</p>`;
   }
 
+  let lastAccount;
   function fillAccount(reset = 'both') {
     const q = stocks[selected];
     let a;
@@ -221,6 +222,9 @@
         }
       } catch { a.blocked='本机持仓标记待核'; }
     }
+    const snapshot = JSON.stringify(a);
+    if (reset==='resume' && snapshot===lastAccount) return;
+    if (reset==='both' || reset==='resume') lastAccount = snapshot;
     const inputs = [...$('entry-trial').querySelectorAll('input')];
     if (reset!=='position') {
       for (const input of inputs) input.value = a[input.name] ?? '';
@@ -231,7 +235,7 @@
     if (reset!=='entry') {
       $('cost').value = a.cost ?? '';
       $('weight').value = a.weight ?? '';
-      $('position-note').textContent = `${day} · ${a.holding || a.blocked}${copy?' · 临时副本':''}`;
+      $('position-note').textContent = `${day}${a.stale?' 仅供回看':''} · ${a.holding || a.blocked}${copy?' · 临时副本':''}`;
       position(q);
     }
     $('supplement-mark').textContent = supplementalMark(data.supplement,selected,a.qty);
@@ -431,8 +435,13 @@
     }
   }
   window.addEventListener('hashchange', openStock);
+  function resumeAccount() {
+    if ($('entry-trial') && !document.hidden) fillAccount('resume');
+  }
+  window.addEventListener('pageshow', e => { if (e.persisted) resumeAccount(); });
+  document.addEventListener('visibilitychange', resumeAccount);
   window.addEventListener('storage', e => {
-    if ($('entry-trial') && !copy && (!e.key || e.key===ADV_KEY || ['journal','plans','sizing'].some(k=>e.key===prefix+k))) fillAccount();
+    if (!copy && (!e.key || e.key===ADV_KEY || ['journal','plans','sizing'].some(k=>e.key===prefix+k))) resumeAccount();
   });
   openStock();
 })();

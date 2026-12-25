@@ -62,7 +62,7 @@ def submitted(root, **changes):
     (DAY, '18:44:59', 'NONE'), (DAY, '18:45:00', 'BOTH'), (DAY, '18:54:59', 'BOTH'),
     (DAY, '18:55:00', 'NONE'), (DAY, '19:45:00', 'NONE'), ('2026-12-13', '18:45:00', 'NONE'),
     ('2026-12-07', '18:45:00', 'NONE'), ('2026-12-11', '18:45:00', 'A1'),
-    ('2027-01-04', '18:45:00', 'NONE'),
+    ('2027-01-04', '18:45:00', 'BOTH'), ('2028-01-03', '18:45:00', 'NONE'),
 ])
 def test_window(local, monkeypatch, capsys, day, clock, expected):
     publish(day)

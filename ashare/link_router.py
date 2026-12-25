@@ -211,12 +211,10 @@ def live_feeds(slot):
                 break
         return rows
 
-    def tdx(codes):
-        if not os.getenv('ASHARE_TDX_SNAPSHOT'):
-            raise FileNotFoundError('通达信快照未配置')
-        return records(link_bars.tdx(codes))
-
-    feeds = [('tencent', tencent), ('tdx', tdx), ('sina', lambda codes: records(link_quotes.sina(codes, timed=True)))]
+    feeds = [('tencent', tencent)]
+    if os.getenv('ASHARE_TDX_SNAPSHOT'):
+        feeds.append(('tdx', lambda codes: records(link_bars.tdx(codes))))
+    feeds.append(('sina', lambda codes: records(link_quotes.sina(codes, timed=True))))
     # 东财现有快照只保留交易日，走正式日档核对，不能据此填入秒级采样。
     return feeds
 

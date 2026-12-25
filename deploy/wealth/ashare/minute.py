@@ -8,6 +8,7 @@ import json
 import math
 import re
 import sys
+import time
 from email.utils import parsedate_to_datetime
 from hashlib import sha256
 from collections import Counter, defaultdict
@@ -19,6 +20,8 @@ from .daily import _write_text
 BJ = timezone(timedelta(hours=8))
 SLOTS = tuple(f'{m // 60:02d}:{m % 60:02d}' for start in (570, 780) for m in range(start, start + 121))
 BATCH = 60
+SAMPLE_SECOND = 18
+ROTATION_SECOND = 28
 
 
 def _now():
@@ -154,6 +157,12 @@ def _plan(day, *, scheduled=None):
             plan['browser'] = tracked
             plan['browser_version'] = browser['version']
         plan['confirmed_by'] = evidence.name if evidence else 'BaoStock 交易日历'
+        if paths.research_jobs():
+            try:
+                from . import scout_minute
+                scout_minute.include(plan, names, BATCH)
+            except Exception as exc:
+                _error(scheduled, f'独立候选名单待核：{type(exc).__name__}')
         _write_text(json.dumps(plan, ensure_ascii=False), target)
     return plan
 
@@ -238,8 +247,17 @@ def capture(*, clock=None):
         try:
             folder = target.parent.parent
             i = SLOTS.index(hm)
+            added = set(plan.get('scout', {}).get('added', []))
+            first = added and not (folder/'radar-base.json').exists()
             base = radar.prepare(folder, codes, i, BATCH)
             if base and base['day'] == str(day):
+                if first and added.intersection(base['names']):
+                    # 保留原轮巡时序。直接重新分组可能挤掉尾组，使原来只需一批的档位变成两批。
+                    original = sorted(base['names'].keys() - (set(codes) - added))
+                    size = 2 * BATCH
+                    base['groups'] = [[c for c in original[j:j+size] if c not in added]
+                                      for j in range(0, len(original), size)]
+                    radar._save(base, folder/'radar-base.json')
                 if hm >= '13:00':
                     radar.noon(folder, clock)
                 extra = _collect(radar.rotation(base, i), scheduled, clock, rotating=True)
@@ -253,6 +271,12 @@ def capture(*, clock=None):
                 trend_research.intraday(day)
             except Exception as exc:
                 _error(scheduled, f'趋势盘中核对未更新：{type(exc).__name__} {exc}')
+    if paths.research_jobs():
+        try:
+            from . import scout_minute
+            scout_minute.publish(plan, scheduled)
+        except Exception as exc:
+            _error(scheduled, f'分钟市场资格未更新：{type(exc).__name__}')
     return f'{day} {hm} 已采集 {len(rows)}/{len(codes)} 只（含异常）'
 
 
@@ -271,6 +295,12 @@ def _clock_record(start, end, server_date, batch):
 
 def _collect(codes, scheduled, clock, *, rotating=False):
     rows = {}
+    # 整分时腾讯还会返回上一分钟的报价。轮巡股更新更慢，按绝对秒数错开，迟启动不再等。
+    if codes and clock is _now:
+        second = ROTATION_SECOND if rotating else SAMPLE_SECOND
+        delay = (scheduled.replace(second=second) - clock()).total_seconds()
+        if delay > 0:
+            time.sleep(delay)
     clocks = []
     hm = scheduled.strftime('%H:%M')
     for start in range(0, len(codes), BATCH):

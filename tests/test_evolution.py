@@ -155,6 +155,10 @@ def test_net_path_and_outlier():
 
 def test_losing_settlement_disables_formal_candidate(book, monkeypatch):
     v = _register(book)
+    task = book.queue()[0]
+    v['topic'] = task['id']
+    task['history'].append(dict(model=v['owner'], version=v['version'], at=NOW.isoformat(), note='事前对照'))
+    book.conclude(task['id'], NOW, True, '上一批独立审查通过', v['version'])
     pending = dict(day='2026-12-14', stage='forward', label='前向影子', codes=['sh600001'])
     v.update(registered='2026-10-01', training=_samples(-140, 60), independent=_samples(-70, 20),
              forward=_samples(-40, 20), pending=pending, active=True, limited=True, level=6)
@@ -168,6 +172,7 @@ def test_losing_settlement_disables_formal_candidate(book, monkeypatch):
     evolution._advance(book, report, NOW, actions)
     assert v['level'] == 7 and not v['active'] and not v['limited'] and not report['selected']
     assert v['review'] is None and not v['pending'] and '最新' in v['reason']
+    assert task['status'] == '验证中' and task['history'][-1]['stage'] == 'forward'
     assert 'L6 → L7' in actions[-1] and any(c['kind'] == '失败' for c in book.cases.values())
 
 
@@ -220,3 +225,60 @@ def test_week_month_and_intraday(book):
     actions = []
     periods = dict(evolution._periods(book, '2027-01-01', actions))
     assert '月检' in periods and any('上期 1 个记录日' in a for a in actions)
+
+
+def test_daily_experiments_link_missed_pair_to_sealed_basket_and_result(book, monkeypatch):
+    from ashare import evo_exit, evo_health, research_followup, trade_review
+    from test_evo_market import _close, _write
+
+    monkeypatch.setattr(evo_health, 'inspect_day', lambda day: {})
+    monkeypatch.setattr(evo_exit, 'study', lambda day: {})
+    monkeypatch.setattr(research_followup, 'snapshot', lambda now: dict(scout=None, forward=None))
+    monkeypatch.setattr(trade_review, 'summarize', lambda journal: {})
+    monkeypatch.setattr(ai_relay, 'settings', lambda: pytest.fail('默认收盘不可启动中转'))
+
+    def close(offset, changes, prices):
+        now = NOW + timedelta(days=offset)
+        day = str(now.date())
+        folder = _close(day, changes)
+        _write(folder/'source.txt', '东财')
+        _write(folder/'market.csv', 'code,name,open,close,preclose,pct,trade_date,industry,amount,net_main\n' + ''.join(
+            f'sh60000{i},{name},{op},{price},{pre},{pct},{day},银行,600000000,{60000000 if i == 2 else -1}\n'
+            for i, (name, pct, (op, price, pre)) in enumerate(zip('甲乙丙丁', changes, prices))))
+        _write(folder/'picks.csv', 'code,name,close,list\n' + ''.join(
+            f'sh60000{i},{name},{prices[i][1]},first\n' for i, name in enumerate('甲乙')))
+        evolution.refresh(evo_store.Book(), now, '收盘')
+        return evo_store.Book()
+
+    first = close(0, (10, 10, -1, -2), [(10, 11, 10), (10, 11, 10), (10, 9.9, 10), (10, 9.8, 10)])
+    key = next(k for k, t in first.tasks.items() if t.get('track_rules'))
+    assert first.tasks[key]['status'] == '对照中'
+    assert {h['version'] for h in first.tasks[key]['history']} == set(first.versions)
+    assert not any(v['pending'] for v in first.versions.values())
+    locked = close(1, (-1, -2, 1, 2), [(11, 10.89, 11), (11, 10.78, 11), (9.9, 10, 9.9), (9.8, 10, 9.8)])
+    version = next(k for k, v in locked.versions.items() if v['spec']['name'] == '资金提前布局')
+    assert locked.versions[version]['pending']['codes'] == ['sh600002']
+    seen = close(4, (-4, 2, 7, -3), [(10.89, 10.45, 10.89), (10.78, 11, 10.78), (10.5, 10.7, 10), (10, 9.7, 10)])
+    pairs = next(k for k, t in seen.tasks.items() if t.get('track_pairs'))
+    event = seen.tasks[pairs]['history'][-1]
+    assert event['matches'][version]['missed'] and not event['matches'][version]['counter']
+    assert not seen.versions[version]['training'] and not seen.versions[version]['independent']
+    examples = evo_research.packet(seen)['cases']
+    assert '丙' in examples[0]['title'] and '丁' in examples[1]['title']
+    seen.cases = {k: c for k, c in seen.cases.items() if c['kind'] in ('遗漏', '失败')}
+    seen.remember(dict(title='环境', detail='市场分化'*13, kind='环境', source='daily'), '2026-12-21')
+    assert not any(c['kind'] == '遗漏' for c in evo_research.packet(seen)['cases'])
+    done = close(5, (6, 7, -1, -2), [(10.45, 11.08, 10.45), (11, 11.77, 11), (10.7, 10.6, 10.7), (9.7, 9.5, 9.7)])
+    row = done.versions[version]
+    assert len(row['training']) == 1 and not row['independent'] and not row['forward'] and row['level'] == 1
+    outcome = row['training'][0]
+    assert 0 < outcome['net'] < outcome['base']
+    record = next(h for h in done.tasks[pairs]['history'] if h.get('version') == version)
+    assert record['result'] == evo_store.digest(outcome)
+    assert [done.cases[c]['kind'] for c in record['cases']] == ['遗漏', '失败']
+    assert any(h.get('result') == record['result'] for h in done.tasks[key]['history'])
+    assert any(c.get('settlement') == record['result'] and c['kind'] == '失败' for c in done.cases.values())
+    assert any('未跑赢基准策略' in c['detail'] for c in evo_research.packet(done)['cases'])
+    head = done.head
+    evolution.refresh(done, NOW + timedelta(days=5, minutes=10), '收盘')
+    assert evo_store.Book().head == head

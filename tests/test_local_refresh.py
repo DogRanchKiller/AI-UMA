@@ -105,6 +105,9 @@ def test_independent_morning_needs_research_authorization(tmp_path, monkeypatch)
         premarket.main()
     assert local_refresh.main() == 1
     (tmp_path/'formal_enabled').touch()
+    with monkeypatch.context() as early:
+        early.setattr(local_refresh, 'main', lambda: pytest.fail('指数更新不应触发页面生成'))
+        assert premarket.main(indices_only=True) == 0 and calls[-1] == 'indices'
     automation.run('morning', morning)
     assert calls[-1] == ('ashare.premarket',)
     assert premarket.main() == 0 and calls[-1] == 'indices'

@@ -199,25 +199,41 @@ def _announcements(codes, start, day, ids=None):
     return result
 
 
+def _series(rows, start, day, *, require_today=True):
+    values = {}
+    for d, raw in rows:
+        d = date.fromisoformat(d).isoformat()
+        if start <= d <= day:
+            v = _number(raw)
+            if d in values or not v or v <= 0:
+                raise ValueError('ETF 日期重复或数据错误')
+            values[d] = v
+    if not values or (require_today and day not in values):
+        raise ValueError('ETF 尚缺当日数据')
+    return values
+
+
+def _nav(c, start, day, dates, attempt):
+    def nav():
+        r = net.get_json('https://stock.finance.sina.com.cn/fundInfo/api/openapi.php/CaihuiFundInfoService.getNav',
+                         dict(symbol=c[2:], datefrom=start, dateto=day, page=1, num=60), retries=1)
+        return _series(((x['fbrq'][:10], x['jjjz']) for x in r['result']['data']['data']), start, day, require_today=False)
+
+    def ths_nav():
+        r = net.get_json('https://fund.10jqka.com.cn/data/client/myfund/' + c[2:], retries=1)
+        return _series(((x['enddate'], x['net']) for x in r['data'] if x['code'] == c[2:]), start, day, require_today=False)
+
+    unit = attempt(c + ' 新浪净值', nav) or {}
+    alternate = (attempt(c + ' 同花顺净值', ths_nav) or {}) if dates - unit.keys() else {}
+    return unit, alternate
+
+
 def _fund(fund, start, day, attempt, openings=None):
     c = fund['code']
     index = fund['benchmark'].split()[0]
 
-    def series(rows):
-        values = {}
-        for d, raw in rows:
-            d = date.fromisoformat(d).isoformat()
-            if start <= d <= day:
-                v = _number(raw)
-                if d in values or not v or v <= 0:
-                    raise ValueError('ETF 日期重复或数据错误')
-                values[d] = v
-        if day not in values:
-            raise ValueError('ETF 尚缺当日数据')
-        return values
-
     def prices(rows):
-        close = series((d, price) for d, _, price in rows)
+        close = _series(((d, price) for d, _, price in rows), start, day)
         if openings is not None:
             raw = next(o for d, o, _ in rows if d == day)
             try:
@@ -238,30 +254,20 @@ def _fund(fund, start, day, attempt, openings=None):
                             dict(symbol=c, scale=240, ma='no', datalen=60), retries=1)
         return prices([(x['day'], x.get('open'), x['close']) for x in rows])
 
-    def nav():
-        r = net.get_json('https://stock.finance.sina.com.cn/fundInfo/api/openapi.php/CaihuiFundInfoService.getNav',
-                         dict(symbol=c[2:], datefrom=start, dateto=day, page=1, num=60), retries=1)
-        return series((x['fbrq'][:10], x['jjjz']) for x in r['result']['data']['data'])
-
-    def ths_nav():
-        r = net.get_json('https://fund.10jqka.com.cn/data/client/myfund/' + c[2:], retries=1)
-        return series((x['enddate'], x['net']) for x in r['data'] if x['code'] == c[2:])
-
     def tri():
         r = net.get_json('https://www.csindex.com.cn/csindex-home/perf/index-perf',
                          dict(indexCode=index, startDate=start.replace('-', ''), endDate=day.replace('-', '')), retries=1)
-        return series((x['tradeDate'], x['close']) for x in r['data'] if x['indexCode'] == index)
+        return _series(((x['tradeDate'], x['close']) for x in r['data'] if x['indexCode'] == index), start, day, require_today=False)
 
     close = attempt(c + ' 腾讯', qq)
     source = '腾讯' if close else '新浪'
     close = close or attempt(c + ' 新浪', sina)
     if not close:
         return {}
-    unit = attempt(c + ' 新浪净值', nav)
-    nav_source = '新浪' if unit else '同花顺'
-    unit = unit or attempt(c + ' 同花顺净值', ths_nav) or {}
+    unit, alternate = _nav(c, start, day, close.keys(), attempt)
     level = attempt(c + ' 全收益', tri) or {}
-    return {d: [p, unit.get(d), level.get(d), source, nav_source if d in unit else None] for d, p in close.items()}
+    return {d: [p, unit.get(d, alternate.get(d)), level.get(d), source,
+                '新浪' if d in unit else '同花顺' if d in alternate else None] for d, p in close.items()}
 
 
 def extend_funds(funds, snapshots):
@@ -286,6 +292,36 @@ def batch_time(stamp):
         return at.astimezone(BJ) if at.tzinfo else at.replace(tzinfo=BJ)
     except (ValueError, OverflowError):
         return None
+
+
+def d1_continuity(day):
+    """只读检查截至指定收盘日的首个断点，不结算、不向后跳日。"""
+    from . import decision_sim, exchange_calendar, sim_review
+
+    now = datetime.now(BJ)
+    when = date.fromisoformat(day)
+    if str(when) != day or when > now.date() or not exchange_calendar.is_session(when):
+        raise ValueError('须指定已知交易日')
+    check = dict(day=day, last_book=None, pending=None, plan=None, issue='', missing=[])
+    try:
+        state, history, issue = decision_sim._ledger(day, False, now)
+        if history:
+            check['last_book'] = history[-1]['day']
+            if not sim_review.balanced(state, check['last_book']):
+                check['missing'].append(f"{check['last_book']} 账本余额或估值待核")
+        if match := re.fullmatch(r'(\d{4}-\d\d-\d\d) 待结算，暂停新预案', issue):
+            pending = check['pending'] = match[1]
+            path = decision_sim._root()/'plans'/f'{pending}.json'
+            if path.is_file():
+                plan = decision_sim._read(path)
+                decision_sim._seal_target(plan, datetime.fromisoformat(plan['sealed']), pending)
+                check['plan'] = pending
+            if not paths.paused(pending) and (check['plan'] or state['account']['positions']) and not decision_sim._market(pending):
+                check['missing'].append(f'{pending} 缺有效正式收盘档 daily/{pending}/market.csv，须核对原件')
+        check['issue'] = '，'.join(filter(None, [issue, *check['missing']]))
+    except sim_review.ERRORS:
+        check['issue'] = 'D1 账本或预案日期、版本、内容待核'
+    return check
 
 
 def refresh(data, log):
@@ -340,6 +376,9 @@ def refresh(data, log):
                     values[4] = '存档'
                 values[1:3] = [v if v is not None else prior[k] for k, v in enumerate(values[1:3], 1)]
             stored[d] = values
+        for i, label in ((0, '收盘'), (1, '净值'), (2, '全收益')):
+            if day not in stored or stored[day][i] is None:
+                failures.append(f"{fund['code']} {label}待公布或未取到")
 
     missing = []
     consecutive = 0
@@ -364,6 +403,10 @@ def refresh(data, log):
     target = folder / f'{day}.json'
     # 以采集结束时间为准，跨午夜或预案已封存的批次不能再流入事前研究。
     late = str(now.date()) != day or decision_sim.sealed_extra(day, ()) is not None
+    if not late and paths.HOME != paths.ROOT and paths.research_jobs():
+        from . import scout_archive
+        saved = scout_archive.first_seal(day)
+        late = bool(saved and saved.get('independent'))
     if late:
         target = folder / 'supplements' / day / f'{now:%Y%m%dT%H%M%S%f}.json'
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -386,17 +429,35 @@ def refresh(data, log):
     return cache
 
 
-def _seal_scan(day, log):
+def _seal_scan(day, log, data=None):
     from . import scout_archive
     if paths.HOME == paths.ROOT or not paths.research_jobs():
         return
-    for file in (paths.DATA/'scout'/day).glob('*/scan.json'):
-        saved = scout_archive.load(day, file.parent.name)
-        if saved['mode'] == 'seal' and not saved['changed']:
-            log(f'{day} 已有可核的事前扫描')
-            return
-    version = scout_archive.freeze(day, 'seal')
-    log(f'{day} 事前扫描已封存 {version}')
+    # 香港 18:00 重核日线和四榜，16:35 的初版会被它更新。留到晚间补数后再绑定原件。
+    if (paths.HOME/'scout-approvals/market.json').is_file() and datetime.now(BJ).hour < 19:
+        log(f'{day} 等晚间收盘复核和补数后封存独立扫描')
+        return
+    version = scout_archive.freeze(day, 'seal', discovery=data, once=True)
+    log(f'{day} 事前扫描版本 {version}')
+    if data is not None:
+        saved = scout_archive.first_seal(day)
+        if saved and saved.get('independent'):
+            from . import scout_pipeline
+            folder = paths.DATA/'scout'/day/version
+            grant = paths.HOME/'scout-approvals'/version/'grants.json'
+            if not grant.exists() and (grant.parent.parent/'market.json').is_file():
+                scout_pipeline.authorize(saved, grant, log)
+            if grant.is_file() or not any(folder.glob('review-*.json')):
+                try:
+                    grants = json.loads(grant.read_bytes(), object_pairs_hook=scout_pipeline.gate._unique) if grant.is_file() else None
+                    if not grants and any(folder.glob('review-*.json')):
+                        return version
+                    report = scout_pipeline.review(day, grants=grants)
+                    ready = sum(r['status'] == '事前复核通过' for r in report['stocks'].values())
+                    log(f'{day} 独立扫描事前复核通过 {ready} 只')
+                except scout_archive.BAD as exc:
+                    log(f'{day} 事前复核待核：{type(exc).__name__}')
+    return version
 
 
 def main():
@@ -404,23 +465,39 @@ def main():
 
     if not paths.private_jobs():
         raise RuntimeError('此目录未启用决策补数')
+    if sys.argv[1:2] == ['continuity'] and len(sys.argv) == 3:
+        print(json.dumps(d1_continuity(sys.argv[2]), ensure_ascii=False))
+        return
     try:
         if sys.argv[1:] == ['weekly']:
-            method_study.main()
+            from .resource_guard import heavy
+            with heavy('methods'):
+                method_study.main()
             daily.log('决策周检：历史方法对照已重算')
         elif sys.argv[1:] not in ([], ['offline'], ['settle']):
-            raise ValueError('用法：python -m ashare.decision_feed [weekly|offline|settle]')
+            raise ValueError('用法：python -m ashare.decision_feed [weekly|offline|settle|continuity YYYY-MM-DD]')
         data = discover.build(daily.load_info())
+        day = data['desk']['day']
+        independent = in_window = False
         if sys.argv[1:] == []:
-            if data['desk']['day'] != data['dates'][-1]:
+            if day != data['dates'][-1]:
                 raise ValueError('本次行情已回退，不补旧截面')
-            if str(datetime.now(BJ).date()) != data['desk']['day']:
+            if str(datetime.now(BJ).date()) != day:
                 raise ValueError('尚无今天的收盘截面，跳过旧日补数')
-            if refresh(data, daily.log) is None:
-                if str(datetime.now(BJ).date()) == data['desk']['day']:
-                    _seal_scan(data['desk']['day'], daily.log)
+            batch = refresh(data, daily.log)
+            now = datetime.now(BJ)
+            in_window = str(now.date()) == day and '15:00' <= now.strftime('%H:%M') < '21:38'
+            if batch is None:
+                if in_window:
+                    _seal_scan(day, daily.log, data)
                 return
-        study = web_decision.build(data, update=sys.argv[1:] in ([], ['settle']))
+            if in_window and paths.HOME != paths.ROOT and paths.research_jobs():
+                check = d1_continuity(day)
+                if check['pending'] and check['pending'] < day and check['missing']:
+                    daily.log(f"D1 上次结算 {check['last_book'] or '未见'}，{check['issue']}，独立扫描今日市场")
+                    _seal_scan(day, daily.log, data)
+                    independent = True
+        study = web_decision.build(data, update=not independent and sys.argv[1:] in ([], ['settle']))
         sim = study['simulation']
         plan = sim['plan']
         daily.log(f"D1 {plan['day']} → {plan['target']} {sim['issue'] or plan.get('sealed', '预览')}，"
@@ -435,8 +512,8 @@ def main():
         daily.log(f'决策更新失败：{type(exc).__name__} {str(exc)[:120]}')
         raise
 
-    if not sys.argv[1:] and plan.get('sealed'):
-        _seal_scan(plan['day'], daily.log)
+    if not sys.argv[1:] and in_window and not independent and (plan.get('sealed') or sim['issue']):
+        _seal_scan(day, daily.log, data)
 
     # 本机日常补数已完成，研究只读存档；失败不能把已完成的 D1 结算报成失败。
     if study['stocks']:

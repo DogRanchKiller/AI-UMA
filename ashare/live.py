@@ -165,7 +165,9 @@ def page(data: dict | None = None, online: bool = False, *, research=False) -> s
     toc = (('brief', '行业观察'), *toc)
     body = BODY.replace('{links}', links)
     sync = ('<div id="sync" hidden><span id="sync-state" role="status"></span>'
-            '<button id="sync-retry" type="button" class="btn" hidden>重试</button></div>' if online else '')
+            '<button id="sync-retry" type="button" class="btn" hidden>重试</button></div>'
+            '<p id="brief-sync" role="status" hidden><span></span> '
+            '<button id="brief-retry" type="button" class="btn" hidden>重试</button></p>' if online else '')
     if not online:
         body = body.replace('<section id="comments"', WATCH + '<section id="comments"')
         if research:
@@ -203,7 +205,8 @@ SCRIPT_VIEW = (assets.text('live-view.js') + assets.text('daily-change.js')
 
 SCRIPT_BOOT = assets.text('live-boot.js')
 
-SCRIPT = SCRIPT_FETCH + SCRIPT_JUDGE + SCRIPT_VIEW + assets.text('twilight.js') + SCRIPT_BOOT
+SCRIPT = (SCRIPT_FETCH + SCRIPT_JUDGE + SCRIPT_VIEW + assets.text('scout-account.js')
+          + assets.text('twilight.js') + SCRIPT_BOOT)
 LOCAL_SCRIPT = (SCRIPT_FETCH + SCRIPT_JUDGE + SCRIPT_VIEW
                 + assets.text('watch-change.js') + assets.text('plan-review.js') + assets.text('live-watch.js') + SCRIPT_BOOT)
 

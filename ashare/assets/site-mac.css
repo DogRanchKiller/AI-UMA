@@ -12,6 +12,7 @@
 .views a[data-v="消息中心"]{--tile:#0066cc}
 .views a[data-v="盘中跟踪"]{--tile:#5e5ce6}
 .views a[data-v="自动运行"]{--tile:#018578}
+.views a[data-v="每日精选"]{--tile:#d9480f}
 @media (min-width:641px) and (hover:hover) and (pointer:fine){
 html{scrollbar-width:thin;scrollbar-color:rgba(255,255,255,.26) transparent}
 .tbl,.hchart,.site,.side-toc{scrollbar-width:thin}

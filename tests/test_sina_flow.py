@@ -119,7 +119,7 @@ def test_snapshot_sina_fallback(env, monkeypatch, reply):
                                                  (sources.SINA_SOURCE, sources.SINA_SOURCE)])
 def test_sina_midday_and_close(env, monkeypatch, noon_src, close_src):
     directory = paths.day_dir(TODAY)
-    snap = _snap()
+    snap = _snap().assign(amount=6e7)
     _pool_has(monkeypatch, TODAY, snap)
     monkeypatch.setattr(daily, '_catch_up', lambda *a, **kw: None)
     noon = snap.assign(net_main=1e7)
@@ -147,6 +147,20 @@ def test_sina_midday_and_close(env, monkeypatch, noon_src, close_src):
         assert '新浪' in next(n['detail'] for n in viz.pipeline({}, history[-1], False)['nodes'] if n['id'] == 'qq')
     else:
         assert s['net_main'] == .42
+
+
+def test_sina_excess_retains_raw_quote_and_pick_without_net(env, monkeypatch):
+    from ashare import flow_audit
+    snap = _snap(net=(5e7, -4e7, 3e7))
+    _pool_has(monkeypatch, TODAY, snap)
+    monkeypatch.setattr(daily, '_catch_up', lambda *a, **kw: None)
+    monkeypatch.setattr(daily, 'take_snapshot', lambda *_: (snap, sources.SINA_SOURCE))
+    daily.close(now=_at(TODAY, 15, 40))
+    folder = paths.day_dir(TODAY)
+    assert daily._read_csv(folder/'market.csv').iloc[0].net_main == 5e7
+    assert pd.isna(daily._read_csv(folder/'picks.csv').set_index('code').loc[snap.code.iloc[0], 'net_main'])
+    batch = flow_audit.inspect(str(TODAY), 3).close
+    assert not batch.issue and batch.rejected == 2 and batch.count == _summary(TODAY)['flow_count'] == 1
 
 
 def test_close_ranks_saved_sina_and_keeps_eastmoney(env, monkeypatch):

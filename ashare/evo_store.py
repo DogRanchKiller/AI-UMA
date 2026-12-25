@@ -19,6 +19,10 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False, separators=(',', ':')).encode()).hexdigest()
 
 
+def case_key(case):
+    return digest(case)[:16]
+
+
 def root():
     return paths.DATA / 'evolution'
 
@@ -123,7 +127,15 @@ class Book:
     def remember(self, case, day):
         if case['kind'] not in LIBRARIES:
             raise ValueError('经验类别无效')
-        self.cases.setdefault(digest(case)[:16], dict(case, day=day))
+        self.cases.setdefault(case_key(case), dict(case, day=day))
+
+    def current_proposal(self, version):
+        key = version.get('topic')
+        if not key:
+            return False
+        # 同一课题重开后，旧版可以追加证据，不能替新提案结题。
+        latest = next((h for h in reversed(self.tasks[key]['history']) if 'model' in h), None)
+        return latest is not None and latest['version'] == version['version']
 
     def conclude(self, key, now, passed, note, source):
         task = self.tasks[key]

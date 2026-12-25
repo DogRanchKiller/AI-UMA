@@ -100,10 +100,10 @@ def load(data, *, through=None):
     return frame, calendar, stats, breaks
 
 
-def st_flags(data, frame):
-    """只取逐日身份。研究回补只覆盖部分股票，未知不能推断为历史非 ST。"""
+def st_flags(data, frame=None):
+    """只取逐日身份。未传日线时只读研究回补，供分批入样时与逐行标记合并。"""
     flags = []
-    if 'isST' in frame:
+    if frame is not None and 'isST' in frame:
         flags.append(frame.loc[frame.isST.notna(), ['date', 'code', 'isST']])
     root = data / 'research' / 'd1-3m-20261211' / 'bao'
     rows = []

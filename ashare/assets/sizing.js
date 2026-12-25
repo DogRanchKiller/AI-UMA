@@ -290,7 +290,7 @@
 
   const blank = () => ({day:d.day, rows:[], by:{}});
   const local = d.read('sizing', null);
-  const draft = Array.isArray(local?.rows) && local.by ? local : blank();
+  let draft = Array.isArray(local?.rows) && local.by ? local : blank(), latest;
   let s = draft, code = d.code, mode = '', notice = '', saved = true;
   let ledger = null, manual = false, previous = null, plans = new Map(), batch = {}, effective;
   const setting = c => s.by[c] ||= {};
@@ -312,17 +312,17 @@
     }
   }
   function activePlans() {
-    const saved = d.read('plans', []), result = new Map();
+    const saved = latest?.plans ?? d.read('plans', []), result = new Map();
     if (!Array.isArray(saved)) return result;
     const now = new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai'}).format(new Date());
-    const latest = new Map();
+    const versions = new Map();
     for (const r of saved) {
-      if (r?.code && (!r.asof || r.asof <= now)) latest.set(r.code + r.method, r);
+      if (r?.code && (!r.asof || r.asof <= now)) versions.set(r.code + r.method, r);
     }
-    for (const p of latest.values()) {
+    for (const p of versions.values()) {
       if (['已结束','已失效'].includes(p.state)) continue;
       if (!result.has(p.code)) result.set(p.code, []);
-      const reason = p.day !== d.day ? '非同日行情' : p.due && p.due <= now ? '到期待核' :
+      const reason = p.imported ? '补录计划待核' : p.day !== d.day ? '非同日行情' : p.due && p.due <= now ? '到期待核' :
         ![p.entry,p.exit,p.risk].some(Number.isFinite) ? '缺试算参数' : '';
       result.get(p.code).push({...p, reasonForReview:reason});
     }
@@ -415,11 +415,11 @@
   }
 
   function form() {
-    if (!mode && !manual && d.account) {
+    if (!mode && !manual && d.account && !latest) {
       const acc = d.account();
       if (acc) loadAccount(acc);
     }
-    const conflicts = ledger && d.ledgerConflicts?.();
+    const conflicts = !manual && !previous && (latest?.conflicts ?? (ledger && d.ledgerConflicts?.()));
     if (conflicts?.length) {
       root.innerHTML = `<h2>仓位与账户风险</h2><div id="sz-result" role="status"><p class="sz-alert">${esc(conflicts.join('。'))}。净资产与风险预算待核，暂停账本试算。</p>
         <div class="actions"><a href="#journal">核对我的账本</a>${button('restore','还原我的草稿',true)}</div></div>`;
@@ -658,8 +658,11 @@
   function refresh() {
     const status = root.querySelector('#sz-status'), result = root.querySelector('#sz-result'), total = root.querySelector('#sz-total');
     const detail = root.querySelector('#sz-detail');
-    const issues = ledger ? d.ledgerIssues?.() || [] : [];
+    const issues = ledger ? [...(latest?.issues ?? d.ledgerIssues?.() ?? [])] : [];
+    if (ledger && 'nextSession' in d && d.trialClock?.(d).stale) issues.push('行情日期待更新，仅供回看');
+    if (ledger && draft.day!==d.day) issues.push('仓位草稿日期与行情不符，请还原草稿核对预留和委托');
     if (ledger && draft.rows.some(r=>r.type!=='lot')) issues.push('独立草稿有委托，先核实剩余占用');
+    if (ledger && s.pending?.[code]) issues.push('本股有待卖股份，请核实余单后再试算新增额度');
     const blocked = issues.length ? `<p class="sz-alert">暂停新增额度 · ${esc(issues.join('、'))}</p>` : '';
     status.textContent = notice || (ledger ? '按本机账本试算，未核实其他委托、预留与暂停状态。修改仅在副本有效，结果不代表交易指令。' :
       mode ? `${mode} · 只在本次页面试算，不写入草稿或成交记录。` : d.ledgerError ? '账本未能核算，仅作假设。' :
@@ -706,13 +709,14 @@
     const added = ['lot','buy','sell'].includes(action);
     if (['start','add','dip','top'].includes(action)) sample(action);
     else if (action === 'restore') {
-      if (previous) restore();
-      else { manual = true; loadAccount(null); }
+      if (previous) { restore(); resumeRisk(); return; }
+      else { manual = true; latest = null; loadAccount(null); }
     }
     else if (action === 'account') {
+      manual = false;
+      if (d.latestTrial) { resumeRisk(); return; }
       const acc = d.account?.();
       if (!acc) { notice = '尚无可读取的成交账户，请先在成交页录入并核对。'; refresh(); return; }
-      manual = false;
       loadAccount(acc);
     } else {
       const t = setting(code);
@@ -740,6 +744,7 @@
     }
   });
   document.addEventListener('desk:ledger', () => {
+    latest = null;
     if (previous) restore();
     if (!manual) loadAccount(d.account?.());
     notice = manual ? '账本已变更，当前仍为独立草稿。' : ledger ? '账本已更新。已重取现金、峰值和持仓，原副本的临时委托已清除。' : '未取得账本，当前仅展示草稿假设。';
@@ -752,8 +757,34 @@
     form();
   });
   document.addEventListener('desk:view', e => {
-    if (e.detail === 'risk') form();
+    if (e.detail === 'risk') resumeRisk();
     else if (previous) { restore(); notice = ''; }
+  });
+  function resumeRisk() {
+    if (document.hidden) return;
+    if (!manual && !previous && d.latestTrial) {
+      try {
+        const next = d.latestTrial();
+        const savedDraft = JSON.parse(localStorage.getItem('ashare.decision.v1.sizing') ?? 'null') ?? blank();
+        if (!Array.isArray(savedDraft.rows) || !savedDraft.by) throw Error('仓位草稿格式待核');
+        const changedDraft = JSON.stringify(savedDraft)!==JSON.stringify(draft);
+        if (changedDraft || JSON.stringify(next.account)!==JSON.stringify(ledger)) {
+          if (changedDraft) { draft = savedDraft; ledger = null; }
+          loadAccount(next.account);
+          notice = ledger ? '已重取账本现金、持仓和待卖，副本内的临时委托已清除。' : '';
+        }
+        if (!ledger) notice = '未取得账本，当前仅展示草稿假设。';
+        latest = next;
+      } catch {
+        latest = {conflicts:['未能核对最新账本、计划或草稿']};
+      }
+    }
+    form();
+  }
+  window.addEventListener?.('pageshow', e=>{ if (e.persisted && d.view==='risk') resumeRisk(); });
+  document.addEventListener('visibilitychange',()=>{ if (d.view==='risk') resumeRisk(); });
+  window.addEventListener?.('storage',e=>{
+    if (d.view==='risk' && (!e.key || ['journal','plans','sizing'].some(k=>e.key==='ashare.decision.v1.'+k))) resumeRisk();
   });
   form();
 })();

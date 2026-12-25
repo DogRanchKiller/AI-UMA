@@ -99,6 +99,39 @@ def test_hit_only_knows_yesterday_and_both_sides_must_have_settled():
     assert before == r.Picker(states,a).choose(60, True, (True,))[1]
 
 
+def test_quarter_resume_matches_full_and_invalidates_revisions(monkeypatch,tmp_path):
+    from datetime import date
+    n = 73
+    dates = trading_days(n,date(2020,12,31))
+    states = pd.DataFrame(np.ones((n,len(r.STATES))), columns=r.STATES, index=dates)
+    cols = r.columns()
+    a = {k: np.full((n,len(cols)), np.nan, np.float32) for k in ('own','hold')}
+    a['end'] = np.zeros(a['own'].shape,np.int32)
+    a['count'] = np.ones(a['own'].shape,np.int32)
+    j = cols.index(('hit_first', '', 'hit', 'weak', -.07))
+    base = cols.index(('all', '', 'hit', 'weak', -.07))
+    a['own'][:,[j,base]] = [.02,.01]
+    p = r.Picker(states,a)
+    expected = r.walk(p)
+    assert len(expected) and dates[-1][5:7] == '04'
+    early = r.Picker(states[:-3],{k:v[:-3] for k,v in a.items()})
+    r.walk(early,cache=tmp_path)
+    calls = []
+    choose = p.choose
+    monkeypatch.setattr(p,'choose',lambda d: calls.append(d) or choose(d))
+    np.testing.assert_array_equal(r.walk(p,cache=tmp_path),expected)
+    assert calls == [i for i,day in enumerate(dates) if day[5:7]=='04']
+    calls.clear()
+    np.testing.assert_array_equal(r.walk(p,cache=tmp_path),expected)
+    assert calls == []
+    # 当天打板用前一日盘面匹配，首个可用信号下标为 1。
+    a['own'][1,j] = -.5
+    actual = r.walk(p,cache=tmp_path)
+    assert calls == list(range(1,n))
+    np.testing.assert_array_equal(actual,r.walk(p))
+    assert not np.array_equal(actual,expected)
+
+
 def test_rebuild_gate_trade_days(monkeypatch,tmp_path):
     monkeypatch.setattr(paths, 'DATA', tmp_path)
     dates = trading_days(8)

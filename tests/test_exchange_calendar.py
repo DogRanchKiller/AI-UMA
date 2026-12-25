@@ -16,6 +16,18 @@ def test_2026_weekday_closures_match_exchange_notices():
     assert sum(calendar.is_session(d) is True for d in days) == 242
 
 
+def test_2027_closures_and_reopenings():
+    assert calendar.next_session(date(2026, 12, 31)) == date(2027, 1, 4)
+    assert calendar.coverage_warning(date(2026, 12, 24)) == ''
+    assert calendar.next_session(date(2027, 2, 4)) == date(2027, 2, 15)
+    sessions = set(calendar.confirmed_sessions(date(2027, 1, 1), date(2027, 12, 31)))
+    assert len(sessions) == 243
+    for day in ('01-31','02-14','05-08','09-26','10-09'):
+        assert date.fromisoformat('2027-'+day) not in sessions
+    for end, reopen in [('04-02','04-06'),('04-30','05-06'),('06-08','06-10'),('09-14','09-16'),('09-30','10-08')]:
+        assert calendar.next_session(date.fromisoformat('2027-'+end)) == date.fromisoformat('2027-'+reopen)
+
+
 def test_known_new_year_skips_holiday_and_makeup_sunday():
     assert calendar.coverage_warning(date(2025, 12, 31)) == ''
     assert calendar.next_session(date(2025, 12, 31)) == date(2026, 1, 5)

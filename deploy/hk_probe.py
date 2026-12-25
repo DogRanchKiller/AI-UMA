@@ -10,6 +10,7 @@ import sys
 BJ = timezone(timedelta(hours=8))
 JOBS = {'01': 'auction', '02': 'midday', '03': 'close', '04': 'close', '05': 'report', '06': 'capture'}
 STAGES = {'11': 'am', '12': 'noon', '13': 'close', '14': 'final'}
+NOTICES = {'20':'0830','21':'1135','22':'1430','23':'1630','24':'0845'}
 
 
 def stamp(text):
@@ -21,6 +22,29 @@ def stamp(text):
 
 def success(key, due, data, wealth, wx):
     day = str(due.date())
+    if key in NOTICES:
+        slot = NOTICES[key]
+        name = 'preopen' if slot=='0845' else 'wealth-'+slot
+        receipt = json.loads((wx/f'analysis-{due:%Y%m%d}-{name}.json').read_bytes())
+        start,end = stamp(receipt['time']),stamp(receipt['finish'])
+        report = 'morning' if slot=='0845' else name
+        date_text,source,rows = json.loads((wx.parent/'ashare-preopen/reports'/f'{day}-{report}.json').read_bytes())
+        expected = '主要依据' if slot=='0845' else 'AI 观察'
+        window = 40 if slot=='0845' else 1
+        if (date_text==day and source and any(label==expected and text for label,text in rows)
+                and due <= start <= end < due+timedelta(minutes=window)
+                and receipt['status']=='accepted' and receipt['http']==200 and receipt['has_msgid'] is True
+                and type(receipt['errcode']) is int and receipt['errcode']==0 and receipt['length']>0):
+            return end
+        return None
+    if key=='25':
+        for path in (data/'ai-runs'/day).glob('close-*.json'):
+            record = json.loads(path.read_bytes())
+            answer = record['answer']
+            if (record['prospective'] is True and record['packet']['date']==answer['date']==day
+                    and all(answer[k] for k in ('summary','counter','verify','invalidate'))):
+                return stamp(record['at'])
+        return None
     if key == '19':
         proof = json.loads((data/'online_receipt.json').read_bytes())
         result = json.loads((data/'pages_readback.json').read_bytes())
@@ -44,8 +68,10 @@ def success(key, due, data, wealth, wx):
     if key == '18':
         folder = data.parent.parent/'private-backup'
         proof = json.loads((folder/'verified.json').read_bytes())
-        archive = folder/f'hongkong-{due.date().toordinal()%3}.tar.gz'
-        if (proof['day'] == day and proof['name'] == archive.name and proof['files'] > 0
+        archive = folder/proof['name']
+        slot = f'hongkong-{due.date().toordinal()%3}'
+        # 12-24 起改存清单，此前的整包回执仍认。
+        if (proof['day'] == day and proof['name'] in (slot+'.json', slot+'.tar.gz') and proof['files'] > 0
                 and proof['bytes'] == archive.stat().st_size and proof['mtime'] == archive.stat().st_mtime_ns
                 and archive.with_suffix('.sha256').read_text().split() == [proof['sha256'], archive.name]):
             return stamp(proof['verified'])

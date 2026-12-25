@@ -11,6 +11,22 @@ DAY = '2026-12-11'
 CODE = 'sh600356'
 
 
+def test_late_nav_preserves_history_and_supplements_only_missing_dates(monkeypatch):
+    prior = '2026-12-10'
+    def source(url, *a, **kw):
+        if 'ifzq' in url:
+            return {'data':{'sh510300':{'day':[[prior,4,4.1],[DAY,4.1,4.2]]}}}
+        if 'sina' in url:
+            return {'result':{'data':{'data':[dict(fbrq=prior,jjjz=4.09)]}}}
+        if '10jqka' in url:
+            return {'data':[dict(code='510300',enddate=DAY,net=4.19)]}
+        return {'data':[dict(tradeDate='20261210',indexCode='H00300',close=6000)]}
+    monkeypatch.setattr(feed.net,'get_json',source)
+    result = feed._fund(dict(code='sh510300',benchmark='H00300'),prior,DAY,lambda label,fn:fn())
+    assert result[prior] == [4.1,4.09,6000,'腾讯','新浪']
+    assert result[DAY] == [4.2,4.19,None,'腾讯','同花顺']
+
+
 class Clock(datetime):
     stamp = DAY+'T20:50'
 

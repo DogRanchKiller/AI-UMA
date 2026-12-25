@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 import pandas as pd
 
-from . import board, sources
+from . import board, recap, sources
 
 
 _TREE = Path(__file__).resolve().parents[1]
@@ -79,8 +79,13 @@ def _snapshot(slot, files, identity, revision):
         if 'flow_source' in summary and summary['flow_source'] != flow:
             raise ValueError('收盘资金来源与摘要冲突')
         eligible = frame.loc[frame.name.fillna('').map(board.tradable_name)]
+        # 与 recap.build 的收盘摘要同口径。保留原始列，供逐字段核对和超额异常统计。
+        net = sources.flow_values(eligible, kind)
+        if kind == sources.SINA_SOURCE:
+            net = recap.checked_flow(net, eligible.amount)
+        covered = net.count()
         if (summary.get('flow_total', len(eligible)) != len(eligible) or
-                summary.get('flow_count', eligible.net_main.count()) != eligible.net_main.count()):
+                summary.get('flow_count', covered) != covered):
             raise ValueError('收盘覆盖与摘要不符')
         shares = pd.to_numeric(frame.volume) * 100
         if (shares.lt(0) | (shares - shares.round()).abs().gt(1e-6) | shares.eq(float('inf'))).any():

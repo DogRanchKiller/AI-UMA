@@ -51,12 +51,30 @@ def _pack():
     with ZipFile(data, 'w') as z:
         for market, num in [('sh', b'600000'), ('sz', b'159919')]:
             record = bytearray(512)
+            struct.pack_into('<d', record, 4, 9.98)
             struct.pack_into('<dddd', record, 12, 10., 11., 9., 10.5)
             struct.pack_into('<Q', record, 56, 999)
             struct.pack_into('<d', record, 72, 10320.25)
             z.writestr(market+'261218.cod', num.ljust(150, b'\0'))
             z.writestr(market+'261218.md1', record)
     return data.getvalue()
+
+
+def test_repair_only_adds_missing_main_board_trades(data):
+    from ashare import bars
+    import pandas as pd
+
+    _file(data/'raw/tdx-day'/f'{DAY}.zip', _pack())
+    frame = pd.DataFrame([['2026-12-17','sh600000',10,10,9,9.98,10,10,9900,1]],columns=bars.COLS)
+    rows, pauses = bars.daypack(frame, DAY, print)
+    assert rows.values.tolist() == [[DAY,'sh600000',10.,11.,9.,10.5,9.98,9.99,10320.25]]
+    assert not pauses
+    complete = bars.upsert(frame,rows)
+    assert bars.daypack(complete,DAY,print)[0].empty
+    complete.loc[complete.date == DAY,'close'] = 10.4
+    log = []
+    assert bars.daypack(complete,DAY,log.append)[0].empty
+    assert '未采用' in log[-1]
 
 
 def test_pair_daypack_bao_exchange_and_market(data):

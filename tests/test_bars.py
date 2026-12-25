@@ -7,6 +7,37 @@ from ashare import bars, patterns, rules
 from helpers import make_bars, trading_days
 
 
+def test_partial_day_counts_unique_symbols():
+    days = trading_days(4)
+    frame = pd.concat([make_bars(f'sh{600000+i}', [10.] * 4, days=days) for i in range(20)])
+    thin = frame[frame.date == days[2]].iloc[:18]
+    frame = pd.concat([frame[frame.date != days[2]], thin, thin.iloc[:2]])
+    assert bars.missing_days(frame, list(map(date.fromisoformat,days)),days[0]) == [date.fromisoformat(days[2])]
+
+
+def test_suspension_requires_evidence_and_never_creates_a_trade(monkeypatch):
+    days = ['2026-12-21','2026-12-22','2026-12-23']
+    code = 'sh603360'
+    stock = make_bars(code,[13.13,11.82],days=days[::2]).assign(adj=[6.70439,float('nan')])
+    frame = pd.concat([stock, make_bars('sh600000',[10.]*3,days=days)],ignore_index=True)
+    verified = set()
+    def lookup(*args, suspended, **kw):
+        suspended.update(verified)
+        return frame.iloc[:0]
+    monkeypatch.setattr(bars,'_baostock_days',lookup)
+    def repair(traded):
+        return bars.repair_chains(frame,list(map(date.fromisoformat,days)),traded,float('inf'),print)
+    assert repair({}).adj.isna().any()
+    verified.add((code,days[1]))
+    assert repair({code:{days[1]}}).adj.isna().any()
+    result = repair({}).query('code == @code')
+    assert list(result.date) == days[::2] and list(result.adj) == [6.70439,6.70439]
+    monkeypatch.setattr(bars,'_baostock_days',lambda *a, **kw:pytest.fail('日包已核实停牌'))
+    fixed = bars.repair_chains(frame,list(map(date.fromisoformat,days)),{},float('inf'),print,
+                               halts={days[1]:{code}})
+    assert fixed.query('code == @code')[['date','adj']].values.tolist() == [[days[0],6.70439],[days[2],6.70439]]
+
+
 def test_upsert_replaces_same_day_and_chains_adj_on_ex_dividend():
     b = make_bars('sz000001', [10.0, 10.2, 10.4])
     b['adj'] = 2.0

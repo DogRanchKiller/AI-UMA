@@ -56,11 +56,21 @@ def check_d1(data, day, *, retired=False):
         if (not exchange_calendar.is_session(session) or prior and exchange_calendar.next_session(prior) != session
                 or not sim_review.balanced(book, stamp)):
             raise ValueError(f'D1 {stamp} 结算日或持仓权益不符')
-        plan = (root/'plans'/f'{stamp}.json').is_file()
-        if book['planned'] is not plan or not plan and book['trades']:
+        plan = root/'plans'/f'{stamp}.json'
+        if book['planned'] is not plan.is_file() or not book['planned'] and book['trades']:
             raise ValueError(f'D1 {stamp} 缺匹配的原计划')
+        if book['trades']:
+            orders = {r['code']: r for r in json.loads(plan.read_bytes())['rows'] if r['qty']}
         for trade in book['trades']:
             price = trade.get('price')
+            order = orders[trade['code']]
+            if order['action'] in ('建仓', '加仓'):
+                low, high = order.get('low'), order.get('high')
+                if not low or not high or not 0 < low <= high:
+                    raise ValueError(f'D1 {stamp} 预案区间无效')
+                inside = trade['opening'] is not None and low <= trade['opening'] <= high
+                if (price is not None and not inside) or (trade.get('reason') == '开盘超出预案区间' and inside):
+                    raise ValueError(f'D1 {stamp} 成交与预案区间不符')
             if price is None:
                 if not trade.get('reason') or trade['fee'] != 0:
                     raise ValueError(f'D1 {stamp} 未成交凭据不符')
@@ -91,6 +101,44 @@ def check_disabled(root):
         raise ValueError(f'恢复目录含授权开关 {flag.relative_to(root)}')
 
 
+def restored_d1(home, day):
+    """交接时已暂停的首份预案单列待结。账本及两端的封存各自核对。"""
+    from ashare import exchange_calendar
+
+    data = home/'data'
+    ref = home.parent/'handover.reference.json'
+    if home.name != 'state' or not ref.is_file():
+        return check_d1(data, day, retired=home.name == 'previous')
+    record = json.loads(ref.read_bytes())
+    baseline = record['last']
+    root = data/'decision/D1'
+    paused = record.get('paused_sessions', [])
+    if not paused or day <= baseline or (root/'book'/f'{day}.json').exists():
+        return check_d1(data, day)
+    first = str(exchange_calendar.next_session(date.fromisoformat(baseline)))
+    folder = data/'daily'/first
+    if (first not in paused or any((folder/name).exists() for name in ('published.txt','summary.json','market.csv','picks.csv'))
+            or any((home/'复盘'/f'{first}.{ext}').exists() for ext in ('md','html'))):
+        return check_d1(data, day)
+    previous = home.parent/'previous/data'
+    current = check_d1(data, day, retired=True)
+    old = check_d1(previous, baseline)
+    if current != old or current['through'] != baseline or current['pending'] != [first]:
+        raise ValueError('D1 待结与退场基线不符')
+    for name in ('book', 'plans'):
+        for path in (previous/'decision/D1'/name).glob('????-??-??.json'):
+            if path.stem <= baseline and path.read_bytes() != (root/name/path.name).read_bytes():
+                raise ValueError('D1 已结算原件与退场基线不符')
+    # 两端分别封存，时间和零委托候选可能不同。保留各自原件，实际委托必须一致。
+    def orders(base):
+        plan = json.loads((base/'decision/D1/plans'/f'{first}.json').read_bytes())
+        return plan['version'], [r for r in plan['rows'] if r['qty']]
+
+    if orders(data) != orders(previous):
+        raise ValueError('D1 暂停日委托与退场基线不符')
+    return dict(current, paused_since=first)
+
+
 def check_home():
     from ashare import cloud, paths
 
@@ -118,7 +166,10 @@ def check_home():
             if day and through > day:
                 raise ValueError(f'{key} 结算晚于退场目录收盘日')
         result[key] = check_book(root, key, through)
-    result['D1'] = check_d1(paths.DATA, day, retired=retired)
+    result['D1'] = restored_d1(paths.HOME, day)
+    if paths.HOME.name == 'state' and (paths.DATA/'research/evo-r21').is_dir():
+        from ashare import forward_daily
+        result['r21_files'] = len(forward_daily.manifest())
     print(json.dumps(result))
 
 
@@ -137,10 +188,11 @@ def rebuild():
 
 
 def recover(archive, digest, target, finance_python):
-    from ashare import cloud
+    from ashare import backup_store, cloud
 
     target = target.resolve()
-    cloud.restore(archive, target, digest)
+    # 新备份是清单加同目录的 objects，旧备份是整包。
+    (backup_store if archive.suffix == '.json' else cloud).restore(archive, target, digest)
     check_disabled(target)
     result = {'archive': digest, 'homes': {}}
     if not (target/'state').is_dir():

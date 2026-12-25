@@ -4,9 +4,10 @@ import http.client
 import json
 import re
 from datetime import datetime
+from time import monotonic_ns
 from uuid import uuid4
 
-from . import ai_relay, automation, deadlines, exchange_calendar, paper, paths
+from . import ai_relay, automation, deadlines, exchange_calendar, paper, paths, review_receipts
 from .lab import blind, review
 
 
@@ -19,9 +20,13 @@ def _window(job, day):
     return (datetime.fromisoformat(day+'T'+end).replace(tzinfo=now.tzinfo) - now).total_seconds()
 
 
-def _infer(job, day, config, instruction, packet):
+def _infer(job, day, config, instruction, packet, *, receipt=None):
     if config is None:
-        answer = ai_relay.ask(instruction, packet, timeout=min(240, _window(job, day)))
+        timeout = min(240, _window(job, day))
+        if receipt is None:
+            answer = ai_relay.ask(instruction, packet, timeout=timeout)
+        else:
+            answer = ai_relay._ask(instruction, packet, timeout=timeout, reviewer=job, receipt=receipt)
         _window(job, day)
         return answer
     # 显式配置的本机服务不携带中转凭据。
@@ -36,6 +41,8 @@ def _infer(job, day, config, instruction, packet):
         if reply.status != 200:
             raise ValueError(f'本机模型服务 HTTP {reply.status}')
         result = json.load(reply)
+        if receipt is not None:
+            review_receipts.record_response(receipt, result)
     finally:
         conn.close()
     _window(job, day)
@@ -204,7 +211,7 @@ def _blind_inference(job, day, config, model_info, packet, source, digest, seal_
         config_path = paths.HOME/'inference.json'
         if (config_path.is_file() != (config is not None) or
                 (config is not None and paper._read(config_path) != config) or
-                (config is None and (not paths.enabled('relay') or ai_relay.settings() != model_info))):
+                (config is None and (not paths.enabled('relay') or ai_relay.settings(reviewer=job) != model_info))):
             raise ValueError('模型配置或中转授权变化')
         if paper._digest(source) != digest:
             raise ValueError('推理期间封包变化')
@@ -220,6 +227,7 @@ def _blind_inference(job, day, config, model_info, packet, source, digest, seal_
     if correction.exists():
         raise ValueError('本题包已定向重问，请核对失败记录')
     run_id = uuid4().hex
+    calls = []
     for attempt in (1, 2):
         started = paper._now().isoformat()
         record = dict(run_id=run_id, attempt=attempt, started_at=started, reviewer=job, role=review.ROLES[job],
@@ -229,13 +237,23 @@ def _blind_inference(job, day, config, model_info, packet, source, digest, seal_
             check_context()
             if attempt == 2:
                 paper._write(correction, record, exclusive=True)
-            raw = _infer(job, day, config, instruction, packet)
+            call = dict(model=model_info['model'], attempt=attempt, started_at=started)
+            started_ns = monotonic_ns()
+            try:
+                raw = _infer(job, day, config, instruction, packet, receipt=call)
+            finally:
+                call['ms'] = (monotonic_ns() - started_ns) // 1_000_000
+                calls.append(call)
+                record['call'] = call
             # 保留解析后的失败输出。字符串也能保留模型返回的非有限数值供核对。
             record['response_json'] = json.dumps(raw, ensure_ascii=False)
             check_context()
             answer = _review_answer(packet, day, job, raw)
             _window(job, day)
-            return answer
+            evidence = review_receipts.accepted(calls, answer)
+            evidence.update(reviewer=job, role=review.ROLES[job], seal_sha256=seal_digest, run_id=run_id,
+                            backend='local' if config is not None else 'relay')
+            return answer, evidence
         except (ValueError, OSError, KeyError, IndexError, TypeError, http.client.HTTPException) as exc:
             record.update(at=paper._now().isoformat(), error=str(exc), error_type=type(exc).__name__)
             paper._write(attempts/f'{attempt}-{run_id}.json', record, exclusive=True)
@@ -303,9 +321,10 @@ def run(job):
         config = None
         if not paths.enabled('relay'):
             raise ValueError('独立目录未启用外部模型')
-        model_info = ai_relay.settings()
+        model_info = ai_relay.settings(reviewer=job) if job in review.ROLES else ai_relay.settings()
     if job in review.ROLES:
-        answer = _blind_inference(job, day, config, model_info, packet, source, digest, seal_digest, out, preview)
+        answer, evidence = _blind_inference(job, day, config, model_info, packet, source, digest, seal_digest, out, preview)
+        model_info.update(evidence)
     else:
         digest = paper._digest(source)
         answer = _draft(job,day,config,folder,state)

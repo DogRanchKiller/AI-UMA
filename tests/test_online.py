@@ -266,9 +266,12 @@ def test_pages_seal_round_trip_and_stable_ciphertext(site, remotes):
     assert online.publish(data, print, pages)
     head = _git_at(public, 'rev-parse', 'main')
     key = base64.b64decode(_key()['key'])
-    pages_box = json.loads(_git_at(public, 'show', 'main:pages.json'))
-    assert pages_box['z'] == 'gzip'
-    assert _open(pages_box, key) == {'v': data['pages_v'], 'pages': pages}
+    assert 'pages.json' not in _git_at(public, 'ls-tree', '-z', '--name-only', 'main').split('\0')
+    index = _open(json.loads(_git_at(public, 'show', 'main:pages-index.json')), key)
+    assert index['v'] == data['pages_v'] and set(index['tags']) == set(pages)
+    for name, page in pages.items():
+        part = json.loads(_git_at(public, 'show', f'main:page-{name}.json'))
+        assert part['z'] == 'gzip' and part['tag'] == index['tags'][name] and _open(part, key) == {'pages': {name: page}}
     data_box = json.loads(_git_at(public, 'show', 'main:data.json'))
     shell = live.shell(_git_at(public, 'show', 'main:index.html'))
     assert 'z' not in data_box and _open(data_box, key) == {**data, 'shell': shell}
@@ -285,6 +288,29 @@ def test_large_brief_round_trip_and_worker_version():
     assert box['z'] == 'gzip' and len(files['data.json']) < 4096
     assert _open(box, key) == {**data, 'shell': shell}
     assert shell and shell in files['brief-worker.js']
+
+
+def test_home_index_matches_full_brief_and_changes_without_page_update():
+    key = bytes(32)
+    data = dict(pages_v='same', ranking={'rows': ['甲']}, lists=[{'pct': 1}],
+                brief=dict(target='2026-12-24', up=511, down=2506, risks={'甲': [1, 2]}))
+
+    def pack():
+        files = online.site_files(data, {'复盘': '复盘'}, key, 'AAAA', 1)
+        index = _open(json.loads(files['pages-index.json']), key)
+        full = json.loads(files['data.json'])
+        home = index['home']
+        assert home['briefTag'] == full['tag']
+        assert home['brief'] == {'target': '2026-12-24', 'up': 511, 'down': 2506}
+        assert home['ranking'] == data['ranking'] and home['lists'] == data['lists']
+        assert _open(full, key)['brief'] == data['brief']
+        assert home['pages_v'] == index['v'] and home['shell'] == live.shell(files['index.html'])
+        return index
+
+    old = pack()
+    data['brief']['risks'].clear()
+    new = pack()
+    assert old['tags'] == new['tags'] and old['home']['briefTag'] != new['home']['briefTag']
 
 
 def test_lazy_pages_share_authenticated_details_and_keep_offline_copy():
@@ -314,7 +340,7 @@ def test_lazy_pages_share_authenticated_details_and_keep_offline_copy():
     assert part['candles'] == {'sh600001': bars['sh600001']}
     assert part['changes']['day']['sh600001'] == values
     assert part['stocks'] == {'sh600001': {'events': ['notice']}}
-    assert _open(json.loads(files['pages.json']), key)['pages'] == pages
+    assert 'pages.json' not in files
 
 
 def test_market_archive_preserves_turns_and_stock_history():
@@ -394,12 +420,13 @@ def test_close_publishes_fresh_research_in_encrypted_pages(site, remotes, monkey
     index = _git_at(remotes[0], 'show', 'main:index.html')
     assert 'href="#v=因子"' in index and '本晚研究标记' not in index and 'id="factor-data"' not in index
     key = base64.b64decode(_key()['key'])
-    packed = _open(json.loads(_git_at(remotes[0], 'show', 'main:pages.json')), key)
+    packed = _open(json.loads(_git_at(remotes[0], 'show', 'main:pages-index.json')), key)
+    show = lambda name: _open(json.loads(_git_at(remotes[0], 'show', f'main:page-{name}.json')), key)['pages'][name]
     data = _open(json.loads(_git_at(remotes[0], 'show', 'main:data.json')), key)
-    assert packed['v'] == data['pages_v'] and '明日' not in packed['pages']
-    page = packed['pages']['因子']
+    assert packed['v'] == data['pages_v'] and '明日' not in packed['tags']
+    page = show('因子')
     assert '本晚研究标记' in page and 'data-v="因子" aria-current=page' in page
-    assert 'data-v="历史">返回历史' in page and 'id="duel"' not in packed['pages']['历史']
+    assert 'data-v="历史">返回历史' in page and 'id="duel"' not in show('历史')
 
 
 @needs_git
@@ -440,7 +467,7 @@ def test_failed_push_and_receipt_write_repack_latest(site, remotes, monkeypatch)
     assert pending.is_file() and receipt.read_bytes() == original
     daily._write_text('C',page)
     assert online.retry_pending(print)
-    packed = json.loads(_git_at(remotes[0],'show','main:pages.json'))
+    packed = json.loads(_git_at(remotes[0],'show','main:page-规则.json'))
     assert _open(packed,base64.b64decode(_key()['key']))['pages']['规则'] == 'C'
     assert not pending.exists()
     previous = receipt.read_bytes()
@@ -468,7 +495,7 @@ def test_receipt_tracks_current_batch_and_history_without_status_loop(site,remot
     daily._write_text('code,name,list,close,boards\n',folder/'picks.csv')
     daily._write_text('复盘',paths.REPORTS/f'{day}.html')
     monkeypatch.setattr(daily,'history_rows',lambda:[])
-    for name in ('最新','规则','体检','模拟','因子研究','发现'):
+    for name in ('最新','每日精选','规则','体检','模拟','因子研究','发现'):
         daily._write_text('复盘',paths.REPORTS/f'{name}.html')
     def generate():
         data = dict(day=day,updated='21:45',disclosureVersion=web_stock.disclosure_version(feed),stocks={'sh600000':{}})
@@ -517,7 +544,7 @@ def test_close_skip_repacks_after_add_failure(site, remotes, monkeypatch):
         raise daily.Skip('已经整理过')
     monkeypatch.setattr(daily, 'close', skip)
     assert cli.main(['close']) == 0 and not pending.exists()
-    box = json.loads(_git_at(remotes[0], 'show', 'main:pages.json'))
+    box = json.loads(_git_at(remotes[0], 'show', 'main:page-规则.json'))
     assert _open(box, base64.b64decode(_key()['key']))['pages']['规则'] == '新规则'
 
 

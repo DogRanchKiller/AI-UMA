@@ -1,7 +1,7 @@
 // 研究页只读账本。金额内部按分计算，已成交部分只由账本入账。
 (() => {
   'use strict';
-  const D = window.desk;
+  const D = window.desk ||= {};
   const cents = v => /^\d+(\.\d{1,2})?$/.test(String(v)) && +v <= 1e10 ? Math.round(v * 100) : null;
   const stock = s => /^\d{6}$/.test(s) ? (s.startsWith('6') ? 'sh' : 'sz') + s : s;
   const mainBoard = /^(sh60[0135]|sz00[0-3])\d{3}$/;
@@ -255,28 +255,53 @@
     return {value,today,pending,buys,lot,scenarios};
   };
 
-  D.scoutChoices = (scan, account, input, hidden, now) => {
+  D.rankDifference = (rows, index) => {
+    const other = rows[index ? index-1 : 1];
+    if (!other) return '仅这一只进入观察名单';
+    const row = rows[index], against = `与${other.name}相比，`;
+    for (const [k,label] of [['pass_n','满足条件'],['risk_n','风险标记'],['none_n','缺资料']]) {
+      if (row[k]!==other[k]) return `${against}${label} ${row[k]} 项，对方 ${other[k]} 项`;
+    }
+    for (const [k,label,fmt] of [['net_ratio','净额占成交额',n=>(n*100).toFixed(2)+'%'],['seal_fund','封单',n=>(n/10000).toFixed(2)+' 万元']]) {
+      if ((row[k]??null)===(other[k]??null)) continue;
+      const show = v=>v==null?'待核':fmt(v);
+      return `${against}${label} ${show(row[k])}，对方 ${show(other[k])}`;
+    }
+    return '各项相同，按代码排列，无实质先后';
+  };
+
+  D.scoutMarket = (scan, now) => {
     const {plans,reasons,refresh,checked} = scan.eligibility;
-    const marketReasons = [...reasons], personalReasons = [...account.reasons];
+    const marketReasons = [...reasons];
     if (scan.mode!=='seal' && !marketReasons.length) marketReasons.push(scan.mode==='replay'?'历史重演只供回看':'缺事前封存');
     if (Object.keys(plans).length && !(Date.parse(checked)<=now && now<Date.parse(refresh))) marketReasons.push('分钟行情过时或时间不符，请重新生成研究页');
     if (scan.invalid || scan.changed.length) marketReasons.push('原件或回执待核');
+    const rows = [];
+    for (const [code,p] of Object.entries(plans)) {
+      const candidate = scan.candidates.find(c=>c.code===code);
+      if (!candidate) continue;
+      const market = [...p.reasons], end = Date.parse(p.until);
+      if (!scan.states[code]?.ready) market.push('缺有效个股研究或独立复核');
+      if (!(end>now)) market.push('计划已过时或期限待核');
+      rows.push({...p,code,name:candidate.name,industry:candidate.industry,market,end});
+    }
+    rows.sort((a,b)=>a.rank-b.rank);
+    const pool = marketReasons.length ? [] : rows.filter(r=>!r.market.length);
+    return {marketReasons,rows,pool};
+  };
+
+  D.scoutChoices = (scan, account, input, hidden, now) => {
+    const {marketReasons,rows,pool} = D.scoutMarket(scan,now), personalReasons = [...account.reasons];
     if (!input.available) personalReasons.push('操作时间待核');
     if (input.available==='busy') personalReasons.push('暂无法操作');
     if (input.hiddenUnknown) personalReasons.push('屏蔽记录待核');
     const delay = Number(input.delay);
     const delayKnown = Number.isSafeInteger(delay) && delay>=0 && input.delay!=='';
     if (!delayKnown) personalReasons.push('操作延迟待核');
-    const rows = [];
-    for (const [code,p] of Object.entries(plans)) {
-      const candidate = scan.candidates.find(c=>c.code===code);
-      if (!candidate) continue;
-      const blocked = hidden.has(code) || hidden.has('行业/'+candidate.industry);
-      const market = [...p.reasons], personal = [];
-      if (!scan.states[code]?.ready) market.push('缺有效个股研究或独立复核');
-      const end = Date.parse(p.until), left = end-now;
+    for (const p of rows) {
+      const {code,end} = p, personal = [];
+      const blocked = hidden.has(code) || hidden.has('行业/'+p.industry);
       const startBefore = delayKnown ? end-delay*60000 : null;
-      if (!(left>0)) market.push('计划已过时或期限待核');
       if (blocked) personal.push('本人已屏蔽');
       if (account.occupied.has(code)) personal.push('已有委托或预留，先核实剩余安排');
       if (account.held.has(code) && !p.add) personal.push('加仓尚未单独复核');
@@ -292,10 +317,8 @@
         extra.push(Math.max(0,used[i]-cap));
         if (used[i]>cap) personal.push(['单笔','单股累计','组合'][i]+'超预算');
       });
-      rows.push({...p,code,name:candidate.name,market,personal,cash,loss,extra,blocked,end,startBefore});
+      Object.assign(p,{personal,cash,loss,extra,blocked,startBefore});
     }
-    rows.sort((a,b)=>a.rank-b.rank);
-    const pool = marketReasons.length ? [] : rows.filter(r=>!r.market.length);
     const suitable = personalReasons.length ? [] : pool.filter(r=>!r.personal.length);
     return {market:pool[0],personal:suitable[0],rows,marketReasons,personalReasons};
   };

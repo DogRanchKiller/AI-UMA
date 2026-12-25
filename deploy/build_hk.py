@@ -66,6 +66,8 @@ def build(dest):
     # 财富程序使用自己的简报与页面协议。主站专有的页面和测试随 app 交付。
     main_only = {'ashare/assets/brief-worker.js', 'ashare/assets/site-twilight.css',
                  'ashare/assets/twilight.css', 'ashare/assets/twilight.js', 'ashare/assets/brief-changes.js',
+                 'ashare/daily_picks.py', 'ashare/pick_rank.py', 'ashare/web_picks.py', 'ashare/assets/pick_rank.json',
+                 'tests/test_daily_picks.py',
                  'ashare/value_review.py', 'tests/test_brief_changes.py',
                  'tests/test_value_review.py'}
     wealth = {n: p for n,p in common.items() if n not in main_only}
@@ -76,10 +78,11 @@ def build(dest):
     sources.update({FINANCE+'/'+n: p for n,p in wealth.items()})
     sources.update({'preopen/app/'+n: p for n,p in common.items()})
     # 观察端从另一台机器运行，恢复旧备份时也需同版金融索引模块。
-    for name in ('hk_probe.py', 'hk_preopen.py', 'hk_runtime.py', 'hk_backup.py', 'observer.py', 'recover_hk.py',
+    for name in ('hk_probe.py', 'hk_preopen.py', 'hk_runtime.py', 'hk_backup.py', 'hk_recovery.py', 'hk_wealth.py', 'observer.py', 'recover_hk.py',
                  'hk_pages.py', 'hk_git.py', 'hk_repos.py', 'hk_schedule.py', 'install_hk.py', 'wealth/ashare/finance_db.py',
                  'test_observer.py', 'test_hk_repos.py', 'test_preopen_status.py', 'test_hk_pages.py',
-                 'test_hk_schedule.py', 'test_recover_hk.py'):
+                 'wechat_hk.py', 'wealth/ashare/brief.py', 'test_hk_schedule.py', 'test_recover_hk.py',
+                 'test_hk_recovery.py', 'test_wechat_hk.py'):
         sources['app/deploy/'+name] = DEPLOY/name
     sources['app/docs/完整项目部署.md'] = ROOT/'docs/完整项目部署.md'
     discussion = 'docs/模拟账户完善讨论-2026-12-07.md'

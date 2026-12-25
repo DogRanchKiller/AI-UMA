@@ -494,7 +494,7 @@ def _forward_check(day, now=None):
                 or not (root/'history.json').is_file()):
             return False,'因子登记或历史参照不符'
         fields = set(factors.definitions()) - set(factors.AUCTION)
-        count = total = 0
+        count = total = paused = 0
         while stamp < date.fromisoformat(day):
             stamp += timedelta(days=1)
             session = exchange_calendar.is_session(stamp)
@@ -507,6 +507,9 @@ def _forward_check(day, now=None):
             if at >= start:
                 return False,f'{signal} 收盘前未登记'
             folder = paths.day_dir(signal)
+            if paths.paused(signal) and not (root/f'{signal}.json').exists():
+                paused += 1
+                continue
             if _read(folder/'summary.json').get('day') != signal:
                 return False,f'{signal} 缺当日复盘'
             picks = daily._read_csv(folder/'picks.csv')
@@ -540,7 +543,7 @@ def _forward_check(day, now=None):
         if (data['version']!=version[:8] or data['through']!=through or data['at']!=reg['at'] or data['errors']
                 or data['forward']['locked']!=count or data['forward']['n']!=total):
             return False,'封存与因子页汇总不符'
-        return True,f'{version[:8]} 历史截至 {through}，已封存 {count} 日 {total} 条'
+        return True,f'{version[:8]} 历史截至 {through}，已封存 {count} 日 {total} 条' + (f'，停采 {paused} 日没有封存' if paused else '')
     except (OSError,ValueError,TypeError,KeyError,AttributeError,IndexError):
         return False,'登记、封存或页面无法核对'
 

@@ -90,7 +90,7 @@ def _records(data, day):
         if 'realized' in t:
             exits[t['method'], t['trigger']].append(t['realized'])
     last = books[max(books)] if books else None
-    account = dict(sessions=len(books), last=last['day'] if last else None, fills=len(fills),
+    account = dict(sessions=sum(not b.get('paused') for b in books.values()), last=last['day'] if last else None, fills=len(fills),
                    fees_yuan=sum(t['fee'] for t in fills) / 100,
                    equity_yuan=last['equity'] / 100 if last and last['equity'] is not None else None,
                    realized_yuan=last['realized'] / 100 if exits else None,

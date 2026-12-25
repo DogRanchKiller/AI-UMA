@@ -233,6 +233,9 @@ def check(now):
         full = state != '部分报价无效'
         # 核心整档故障必须在轮巡异常持续期间立即升级。
         level = (4 if full else 3) if label == '固定' else (2 if full else 1)
+        # 轮巡每分钟换一批，零星停牌或慢一拍的报价只记账，连续 15 分钟才报。
+        if level == 1 and len(item['missing'])*10 < item['expected']:
+            level = 0
         severity = max(severity, level)
         prefix = '核心' if label == '固定' else '轮巡'
         extent = '' if item['expected'] is None else f"缺{len(item['missing'])}/{item['expected']}"
@@ -248,7 +251,7 @@ def check(now):
     with history.open('a',encoding='utf8') as f:
         f.write(json.dumps(dict(at=now.isoformat(),minute=prev,consecutive=count,severity=severity,
                                 action=action,**result),ensure_ascii=False)+'\n')
-    if count == 1 or (count and count % 15 == 0) or severity > last.get('severity', 0):
+    if (count == 1 and severity) or (count and count % 15 == 0) or severity > last.get('severity', 0):
         raise ValueError(f'{day} {prev} '+ '、'.join(gaps)+'，见当日 guard.jsonl')
     if not gaps and last.get('consecutive'):
         run_status.record('分钟值守','ok',f'{day} {prev} 本档报价已恢复，历史缺档见当日 guard.jsonl')

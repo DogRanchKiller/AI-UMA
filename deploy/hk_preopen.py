@@ -94,10 +94,44 @@ def inputs(today):
 PROMPT = '''为本人写中文盘前简报。只使用数据包的已封存公开市场证据。未开盘，无今日竞价、实时资金和隔夜更新。候选仅是模拟筛选，允许全否决。给出观察或等待的判断、关键依据及反证，写清可观察的确认和放弃条件。不得虚构数字、订单或实时信息，不预测收益，不给仓位。high、low 是模拟复核范围，level 是前期平台，区别盘中触碰与收盘失守。只选最值得复核的一只，证据不足就观望。返回 JSON 对象，code 为候选六位代码，观望则空字符串；summary 为今日判断，why 为具体原因，confirm 为开盘确认，cancel 为放弃条件，risk 为风险和证据局限。各项一句中文，分别不超过50字。无候选时也给出市场观察和等待的依据。'''
 
 
+def close_record(data, today, *, previous):
+    source = today
+    if previous:
+        source -= timedelta(days=1)
+        while calendar.is_session(source) is False:
+            source -= timedelta(days=1)
+    if calendar.is_session(source) is True:
+        for path in sorted((data/'ai-runs'/str(source)).glob('close-*.json'),reverse=True):
+            record = read(path)
+            if (record['prospective'] is True and record['packet']['date']==str(source)
+                    and record['answer']['date']==str(source)):
+                return record
+    raise ValueError('missing_close_analysis')
+
+
+def market_inputs(today):
+    close = close_record(DATA,today,previous=True)['packet']
+    day, source = str(today), close['date']
+    packet = dict(day=day,source=source,market=close['facts'],screened=None,candidates=[])
+    if not any((DATA/'scout'/source).glob('*/scan.json')):
+        return packet
+    # 发送进程是系统 Python。市场核验复用行情虚拟环境的 pandas 和封存读取器。
+    raw = subprocess.check_output([ROOT/'venv/bin/python','-B','-X','utf8','-c',
+        'import sys,json; from ashare.scout_archive import preopen_observations; '
+        'print(json.dumps(preopen_observations(*sys.argv[1:])))',source,day],
+        cwd=ROOT/'app',env=dict(os.environ,ASHARE_HOME=str(STATE)),timeout=60)
+    rows = json.loads(raw)
+    if rows:
+        packet.update(candidates=rows,screened=len(rows),independent=True)
+    return packet
+
+
 def analyse(packet):
     if not (STATE/'relay_enabled').is_file():
         raise ValueError('盘前未启用外部模型')
-    answer = ai_relay.ask(PROMPT, packet, timeout=210)
+    independent = packet.get('independent')
+    prompt = PROMPT + ('本批仅供独立市场观察，未取得个人或正式推荐资格。low、high 仅为价格观察范围。' if independent else '')
+    answer = ai_relay.ask(prompt, packet, timeout=210)
     choices = {s['code']:s for s in packet['candidates']}
     code = answer['code']
     if not isinstance(code,str) or (code and code not in choices):
@@ -114,11 +148,15 @@ def analyse(packet):
         label = f"昨收 {s['close']:.2f} 元"
         if s['level']:
             label += f"，原平台 {s['level']:.2f} 元"
-        rows.insert(1,['价格复核',label+f"。模拟复核区间 {s['low']:.2f}–{s['high']:.2f} 元。"])
+        interval = '观察区间' if independent else '模拟复核区间'
+        rows.insert(1,['价格复核',label+f"。{interval} {s['low']:.2f}–{s['high']:.2f} 元。"])
         flows = [x.replace('同源下午','午后净额').replace('主力 ','主力净额 ') for x in s['evidence'] if x.startswith(('主力 ','同源下午 '))]
         if flows:
             rows.insert(2,['昨日资金','，'.join(flows)+'。'])
-    rows.append(['市场背景',packet['market']+f"。共复核 {packet['screened']} 只候选。未含今日竞价，A 股当日买入次日才可卖出。"])
+    scope = '缺当日 D1 预案，仅复核上日市场统计' if packet['screened'] is None else f"共复核 {packet['screened']} 只候选"
+    if independent:
+        scope = f"独立扫描复核 {packet['screened']} 只，仅作市场观察，个人资格待核"
+    rows.append(['市场背景',packet['market']+f'。{scope}。未含今日竞价，A 股当日买入次日才可卖出。'])
     return [packet['day'],packet['source'],rows]
 
 
@@ -249,8 +287,11 @@ def main(job, deliver=None):
     stage='盘前资料待核，暂无全文'
     try:
         plan=DATA/'decision/D1/plans'/f'{today}.json'
-        if plan.exists():
-            packet=inputs(today)
+        if plan.exists() or (STATE/'relay_enabled').is_file():
+            if plan.exists():
+                packet=inputs(today)
+            else:
+                packet=market_inputs(today)
             stage='盘前分析未完成，暂无全文'
             report=analyse(packet)
             title='盘前'

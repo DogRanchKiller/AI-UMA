@@ -35,16 +35,33 @@ def packet(book, version=None):
                 f"{forward['day']} 候选 {forward['candidates']} 条，全部方案未选 {forward['omitted']} 条。"
                 f"累计放弃后涨 {forward['missed']}、未涨 {forward['counter']}，入选后跌 {forward['lost']}。"
                 '观察期重叠，未扣费，不能据此认定误判。')))
-        for kind in ('遗漏', '失败'):
-            case = next((c for c in reversed(book.cases.values()) if c['kind'] == kind
-                         and c['source'].startswith('data/daily/') and c['source'].endswith('/market.csv')), None)
-            if case:
+        contrast = next((t for t in book.tasks.values() if t.get('track_pairs') and not t.get('local_only')), None)
+        pair = contrast.get('pair') if contrast else None
+        paired = bool(pair and pair['close'] == report['close'])
+        if paired:
+            start = len(examples)
+            for role in ('missed', 'counter'):
+                case = book.cases[pair[role]['case']]
                 examples.append({k: case[k] for k in ('kind', 'title', 'detail')})
+        elif not contrast:
+            for kind in ('遗漏', '失败'):
+                case = next((c for c in reversed(book.cases.values()) if c['kind'] == kind
+                             and c['source'].startswith('data/daily/') and c['source'].endswith('/market.csv')), None)
+                if case:
+                    examples.append({k: case[k] for k in ('kind', 'title', 'detail')})
+        # 仅带回本机规则结算的公开行情数字，不拼接任务全文、个人记录或导入意见。
+        for case in reversed(book.cases.values()):
+            row = book.versions.get(case['source'])
+            if case.get('settlement') and case['kind'] == '失败' and row and row['origin'] == '本机规则':
+                examples.append({k: case[k] for k in ('kind', 'title', 'detail')})
+                break
         ordinary = [{k: c[k] for k in ('kind', 'title', 'detail')} for c in reversed(book.cases.values())
                     if c['kind'] in ('环境', '策略') and not c['source'].startswith('data/research/evo-r21/')][:6]
         cases = (examples + ordinary)[:6]
         budget = len(json.dumps(ordinary, ensure_ascii=False).encode())
         while len(json.dumps(cases, ensure_ascii=False).encode()) > budget:
+            cases.pop()
+        if paired and len(cases) == start + 1:
             cases.pop()
         data['cases'] = cases or ordinary
     return dict(data, fingerprint=digest(data))
@@ -95,7 +112,7 @@ def _receive(book, now, request, result, model, trusted, actions):
             v['review'] = review
             if not review['passed']:
                 v.update(limited=False, active=False, paused=True)
-                if v.get('topic'):
+                if book.current_proposal(v):
                     book.conclude(v['topic'], now, False, review['reason'], version)
         else:
             v['opinion'] = review

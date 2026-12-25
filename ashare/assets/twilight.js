@@ -17,7 +17,7 @@ const twilight = (() => {
     home.className = 'tw-nav-home';
     home.href = '#v=总览';
     home.setAttribute('aria-label','返回总览');
-    home.innerHTML = icon('返回')+' UMA';
+    home.innerHTML = icon('返回')+' 总览';
     brand.before(home);
     brand.textContent = page === '复盘' ? '完整复盘' : page;
     brand.insertAdjacentHTML('afterend', navigation(page));
@@ -35,11 +35,13 @@ const twilight = (() => {
     return `<span class="${shade(n)} tw-value">${n > 0 ? '+' : n < 0 ? '-' : ''}${amount}</span>`;
   };
   const read = key => { try { return JSON.parse(localStorage.getItem(key)) || {}; } catch { return {}; } };
-  let section, source, filter = 'turn', offset = 0, selected, concealed = false, directory, query = '', limit = 20;
+  let section, source, filter, offset = 0, selected, concealed = false, directory, query = '', limit = 20;
   let watch = followCodes(read(FOLLOW_KEY)), temporary = false;
   let period = 20, shelf;
   const unique = () => [...new Map(source.lists.map(r => [r.code, r])).values()];
   const turns = () => unique().filter(r => r.net_am * r.net_pm < 0);
+  const comparable = () => unique().filter(r=>Number.isFinite(r.net_am) && Number.isFinite(r.net_pm)).length;
+  const firstList = () => tabs.slice(1).find(([key])=>source.lists.some(r=>r.list===key))?.[0] || 'first';
   const company = r => `<span><b>${esc(r.name)}</b><small>${esc(r.code.slice(2))}</small></span>`;
   const row = r => `<button class="tw-stock" data-quote="${esc(r.code)}">${company(r)}${signed(r.pct,true)}${signed(r.net_am)}${signed(r.net_pm)}</button>`;
   function metrics() {
@@ -72,7 +74,7 @@ const twilight = (() => {
     $('tw-body').innerHTML = metrics()+`<div class="tw-grid"><section class="tw-card tw-list"><div class="tw-filter" role="group" aria-label="复盘分类">`+
       tabs.map(([k,t])=>`<button data-filter="${k}" aria-pressed="${k===filter}">${t}</button>`).join('')+'</div>'+
       (rows.length ? `<div class="tw-stock tw-label"><span>名称</span><span>涨跌幅</span><span>上午主力</span><span>下午主力</span></div>${rows.map(row).join('')}
-        <div class="tw-line tw-key"><b>半日对照</b><span>上条上午 · 下条下午</span><span>全天净额</span></div>${chart}${context(rows)}` : '<p>本期没有符合条件的记录。</p>')+
+        <div class="tw-line tw-key"><b>半日对照</b><span>上条上午 · 下条下午</span><span>全天净额</span></div>${chart}${context(rows)}` : `<p>${filter==='turn' && !comparable()?'缺少可比的上下午资金，暂时无法判断转向。':'本期没有符合条件的记录。'}</p>`)+
       `<div class="tw-line tw-links"><button data-action="tomorrow">明早核对什么？ →</button>${link('完整复盘','完整复盘 ↗')}</div>${nav}</section><aside id="tw-side" class="tw-card"></aside></div>`;
     if (selected) detail(selected, false);
     else $('tw-side').hidden = true;
@@ -210,21 +212,69 @@ const twilight = (() => {
       const end=shelf==='持仓' ? (Number.isFinite(cost)?cost.toFixed(2):'—') : signed(r?.net_main);
       return `<button class="tw-stock" data-quote="${c}">${company(r||{code:c,name:c.slice(2)})}<span class="tw-value">${Number.isFinite(r?.close)?r.close.toFixed(2):'—'}</span>${signed(r?.pct,true)}<span class="tw-value">${end}</span></button>`;
     }).join('');
-    $('tw-portfolio').innerHTML=`<div class="tw-line"><div class="tw-shelves">${Object.entries(groups).map(([k,a])=>`<button data-shelf="${k}" aria-pressed="${k===shelf}">${k}<small class="tw-value">${a.length}</small></button>`).join('')}</div>${shelf==='名单'?link('复盘','主板复盘 ›'):link('资产','全部资产 ›')}</div>`+
+    $('tw-portfolio').innerHTML=`<div class="tw-line"><div class="tw-shelves">${Object.entries(groups).map(([k,a])=>`<button data-shelf="${k}" aria-pressed="${k===shelf}">${k}<small class="tw-value">${a.length}</small></button>`).join('')}</div>${shelf==='名单'?link('发现','查个股 ›'):link('资产','全部资产 ›')}</div>`+
       (items?`<div class="tw-stock tw-label"><span>名称</span><span>收盘价</span><span>涨跌幅</span><span>${shelf==='持仓'?'成本价':'主力净额'}</span></div>${items}`:
       `<p>暂无${shelf}记录　${shelf==='持仓'?link('完整复盘','管理持仓 ›'):link('发现','查找股票 ›')}</p>`)+`<div id="tw-directory" role="status"></div>`;
     if (!directory && codes.some(c=>!lookup(c))) loadDirectory();
   }
+  let expiry, expanded = false;
+  function ranking() {
+    clearTimeout(expiry);
+    const host=$('tw-ranking'), data=source.ranking;
+    if (!host) return;
+    const scan=data?.scan, now=Date.now();
+    const market=scan && window.desk.scoutMarket(scan,now);
+    const official=!!market?.pool.length;
+    const rows=official ? market.pool : data?.rows || [];
+    const status=official ? '市场推荐' : '四榜观察';
+    const why=market?.marketReasons[0] || market?.rows[0]?.market[0] || (scan?'逐股复核待完成':'缺事前封存');
+    const line=rows.length ? official ? `有效至 ${esc(scan.eligibility.refresh.slice(11,19))} 前，按计划逐股到期` : `正式推荐暂空 · ${esc(why)}` : '同日排名待核，暂无可展示的股票';
+    const row=(r,i)=>`<button class="tw-pick" data-rank="${i}" aria-haspopup="dialog"><span>${String(i+1).padStart(2,'0')}</span><span><b>${esc(r.name)}</b> <small>${esc(r.code.slice(2))} · ${esc(official?r.strategy:r.list_label)}</small><span class="tw-summary">${concealed?'查看入选理由':esc(official?r.why:r.reason)}</span></span><span class="tw-value">${official?'查看':`${r.pass_n}/10`}</span>${icon('返回')}</button>`;
+    host.innerHTML=`<div class="tw-line"><h2>${status}排名</h2>${source.recoveredDay?link('AI研究','AI 研究 ›'):''}</div><div class="tw-status">${line}</div>`+
+      rows.slice(0,expanded?rows.length:3).map(row).join('')+
+      (rows.length>3?`<button data-action="ranks" aria-expanded="${expanded}">${expanded?'收起排名':`查看全部 ${rows.length} 只`}</button>`:'');
+    host.onclick=e=>{
+      const btn=e.target.closest('[data-rank]');
+      if (!btn) return;
+      const i=Number(btn.dataset.rank), r=rows[i];
+      if (official && Date.now()>=due) { ranking(); return; }
+      let body;
+      if (concealed) body='<p>数值已隐藏。点顶部眼睛显示后，可查看入选数据。</p>';
+      else if (official) {
+        body=`<h3>${esc(r.strategy)}</h3><p>${esc(r.why)}</p>`+scan.candidates.filter(c=>c.code===r.code).map(c=>`<b>${esc(c.group)}</b><p>${esc(c.reason)}</p><b>风险</b><p>${esc(c.risk)}</p>`).join('')+`<p>计划截止 ${esc(r.until.slice(11,19))} · 仅限当前核验时段</p>`;
+      } else {
+        const risks=r.risks.filter(x=>x.hit).map(x=>x.k+' · '+x.note);
+        const unmet=r.checks.filter(x=>x.ok!==true).map(x=>x.k+(x.ok===null?'待核':'未满足'));
+        body=`<h3>为什么入选</h3><p>${esc(r.list_label)} · ${esc(r.reason)}</p>
+          <b>为什么排第 ${i+1}</b><p>${esc(window.desk.rankDifference(rows,i))}。</p>
+          <b>风险与缺项</b><p>${esc([...risks,...unmet].join('。') || '本次核对未触发风险标记')}</p>
+          <details><summary>满足 ${r.pass_n} / 10 项 · 查看逐项依据</summary>${r.checks.map(c=>`<p>${esc(c.k)}　${esc(c.v)} · ${c.ok===null?'待核':c.ok?'满足':'未满足'}<small>${esc(c.why)}</small></p>`).join('')}</details>
+          <p class="tw-status">从 ${data.count} 只中比较 · ${esc(data.source)}</p>`;
+      }
+      selected=r;
+      dialog(`${status} ${i+1} · ${r.name}`,`<div class="tw-reasons">${body}</div><button class="tw-primary" data-action="analysis">查看个股分析与日 K →</button>`);
+      $('tw-dialog').scrollTop=0;
+    };
+    const due=official && Math.min(Date.parse(scan.eligibility.refresh),...rows.map(r=>r.end));
+    if (official) expiry=setTimeout(()=>{
+      if ($('tw-dialog')?.querySelector('.tw-reasons')) $('tw-dialog').close();
+      ranking();
+    },due-now);
+  }
   function home() {
     const count=turns().length, b=source.brief;
-    const comparable=unique().filter(r=>Number.isFinite(r.net_am)&&Number.isFinite(r.net_pm)).length;
-    const headline=comparable ? `名单中 ${count} 只午后资金转向` : '主板收盘回顾';
-    $('tw-body').innerHTML=`<div class="tw-board"><section class="tw-card tw-overview">
+    const breadth=`上涨 ${b?.up??'—'} 家 · 下跌 ${b?.down??'—'} 家`;
+    const headline=count ? `午后资金转向 ${count} 只` : breadth;
+    const detail=count ? breadth : comparable()?'可比名单中未见资金转向':'半日资金暂缺';
+    $('tw-body').innerHTML=`<div class="tw-board">
+      <section class="tw-card" id="tw-ranking"></section>
+      <a class="tw-card tw-brief" href="#v=复盘" data-list="${count?'turn':firstList()}">${sunset()}<div class="tw-note"><strong>主板收盘</strong><h2>${concealed?'主板收盘回顾':headline}</h2>
+      <p>${concealed?'':detail}</p><span>${count?'查看半日资金':'查看复盘名单'}　→</span></div></a>
+      ${metrics()}<section id="tw-portfolio" class="tw-card"></section>
+      <section class="tw-card tw-overview">
       <div class="tw-line"><span>主板成交额 · 亿元</span><div class="tw-period">${[5,10,20].map(n=>`<button data-period="${n}">${n} 日</button>`).join('')}</div></div><div id="tw-trend" class="tw-value"></div></section>
-      <a class="tw-card tw-brief" href="#v=复盘" data-turn>${sunset()}<div class="tw-note"><strong>AI 收盘简报</strong><h2>${concealed?'主板收盘回顾':headline}</h2>
-      <p>主板上涨 ${b?.up??'—'} 家，下跌 ${b?.down??'—'} 家。${comparable?`名单中有 ${comparable} 只可对照上下午主力净额。`:'半日资金暂缺。'}</p><span>查看半日资金　→</span></div></a>
-      <section id="tw-portfolio" class="tw-card"></section></div>`;
-    trend(); portfolio();
+      </div>`;
+    ranking(); trend(); portfolio();
   }
   function other() {
     const note = source.notes;
@@ -254,17 +304,18 @@ const twilight = (() => {
     if (!$('sync-retry').hidden) el.insertAdjacentHTML('beforeend','<button data-action="retry">重试</button>');
   }
   function show(v) {
-    if (source !== S.data) { directory = null; offset = 0; }
+    clearTimeout(expiry);
+    if (source !== S.data) { directory = null; offset = 0; filter = null; expanded = false; }
     source = S.data; section = v;
+    filter ||= turns().length ? 'turn' : firstList();
     if (!temporary) watch = followCodes(read(FOLLOW_KEY));
     const title = v === '总览' ? '财富总览' : v === '复盘' ? '主板复盘' : v === 'AI助手' ? 'AI 助手' : v;
     const date = new Date(source.day+'T12:00:00+08:00');
     const label = `${Number(source.day.slice(5,7))} 月 ${Number(source.day.slice(8))} 日　周${'日一二三四五六'[date.getUTCDay()]}`;
     root.classList.toggle('tw-mask',concealed);
-    root.innerHTML = `<div class="tw-wrap"><header class="tw-line"><a class="tw-brand" href="#v=总览"><svg viewBox="0 0 36 36" aria-hidden="true"><defs><linearGradient id="tw-logo" x2="1" y2="1"><stop stop-color="#ffe1b7"/><stop offset=".53" stop-color="#c3b6ff"/><stop offset="1" stop-color="#8380ed"/></linearGradient></defs><path fill="url(#tw-logo)" d="M1 27 14 5l4 7-9 15Zm11 0L25 5l4 7-9 15Zm11 0 7.5-12.5L35 27Z"/></svg>UMA</a>
-      <button data-action="tools" aria-haspopup="dialog">更多</button>
-      <button class="tw-circle" data-action="mask" aria-label="隐藏数值" aria-pressed="${concealed}">${icon(concealed?'隐藏':'查看')}</button><a class="tw-circle" href="#v=消息" aria-label="消息">${icon('消息')}</a></header>
-      <div class="tw-line tw-heading">${v==='总览'?'':`<a href="#v=总览" aria-label="返回总览">${icon('返回')}</a>`}<h1>${title}</h1><span>${label}　${link('盘中','竞价与盘中 ›')}</span></div>
+    root.innerHTML = `<div class="tw-wrap"><header class="tw-line tw-heading">${v==='总览'?'':`<a href="#v=总览" aria-label="返回总览">${icon('返回')}</a>`}<h1>${title}</h1><time datetime="${source.day}">${label}</time>
+      <button class="tw-circle" data-action="mask" aria-label="隐藏数值" aria-pressed="${concealed}">${icon(concealed?'隐藏':'查看')}</button>
+      <button data-action="tools" aria-haspopup="dialog">更多</button></header>
       <div role="status" id="tw-sync" hidden></div><div id="tw-body"></div></div>
       ${navigation(v)}<dialog id="tw-dialog" aria-labelledby="tw-title"></dialog>`;
     if (v === '总览') home();
@@ -281,15 +332,23 @@ const twilight = (() => {
     window.scrollTo(0,0);
   }
   root.addEventListener('click', e => {
-    if (e.target.closest('[data-turn]')) { filter='turn'; offset=0; }
+    const entry = e.target.closest('.tw-brief');
+    if (entry) { filter=entry.dataset.list; offset=0; }
     const btn = e.target.closest('button');
     if (!btn) return;
     const d = btn.dataset;
     if (d.period) { period=+d.period; trend(); }
+    if (d.action === 'ranks') {
+      expanded=!expanded; ranking();
+      root.querySelector(expanded?'[data-rank="3"]':'[data-action="ranks"]').focus({preventScroll:true});
+    }
     if (d.shelf) { shelf=d.shelf; portfolio(); root.querySelector(`[data-shelf="${shelf}"]`).focus({preventScroll:true}); }
     if (d.action === 'tools') {
       const research = S.data.recoveredDay ? link('决策','投资决策')+link('AI研究','逐股研究')+link('事后复盘') : '';
-      dialog('更多栏目',`<div class="tw-menu">${research}${['盘中','发现','个股分析','完整复盘','历史','模拟','体检','规则','因子'].map(k=>link(k)).join('')}</div>`);
+      dialog('更多栏目',`<div class="tw-menu"><h3>行情与跟踪</h3>${link('每日精选')}${link('盘中','竞价与盘中')}${link('发现','查找股票')}${link('个股分析')}${link('消息','盘面点评')}
+        <h3>复盘与研究</h3>${link('完整复盘')}${link('历史','历史记录')}${research}${link('因子','因子研究')}
+        <h3>模拟与验证</h3>${link('模拟','模拟账户')}${link('体检','名单体检')}${link('规则','规则实验')}</div>`);
+      $('tw-dialog').querySelector('.tw-menu').onclick = event => { if (event.target.closest('a')) $('tw-dialog').close(); };
     }
     if (d.filter || d.step) {
       if (d.filter) { filter=d.filter; offset=0; } else offset+=Number(d.step);

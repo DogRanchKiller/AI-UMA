@@ -8,9 +8,13 @@ from datetime import date, timedelta
 # https://www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml
 # 深证会〔2025〕481号，与上证公告〔2025〕45号一致。
 # https://www.szse.cn/disclosure/notice/general/t20251222_618087.html
+# 上证函〔2026〕4229号、深证会〔2026〕492号。
+# https://www.sse.com.cn/disclosure/announcement/general/c/c_20261223_10841920.shtml
+# https://www.szse.cn/disclosure/notice/general/t20261223_624535.html
 HOLIDAYS = {
     2025: ((101, 101), (128, 204), (404, 406), (501, 505), (531, 602), (1001, 1008)),
     2026: ((101, 103), (215, 223), (404, 406), (501, 505), (619, 621), (925, 927), (1001, 1007)),
+    2027: ((101, 103), (205, 213), (403, 405), (501, 505), (609, 609), (915, 915), (1001, 1007)),
 }
 
 

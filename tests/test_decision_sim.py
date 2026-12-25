@@ -51,7 +51,7 @@ def test_preview_expiry_coverage_and_missing():
     assert run(d, update=False)['plan']['counts'] == {'待核':1}
     d['feed']['news'][A]['rows'] = [dict(day=FRI, title='股东减持')]
     assert run(d, update=False)['plan']['counts'] == {'等待':1}
-    assert run(desk('2026-12-31'))['issue']
+    assert run(desk('2027-12-31'))['issue']
     assert not sim._root().exists()
 
 
@@ -267,6 +267,54 @@ def test_open_position_stops_on_market_gap_and_rejects_changed_basis():
     assert result['equity'] is None and result['plan']['risk']['risk'] is None
     assert 'remaining' not in result['portfolio'] and '待核' in result['portfolio']['label']
     assert result['plan']['counts'] == {'待核':1} and result['fills'] == 1
+
+
+@pytest.mark.parametrize('adj, prev', [(2, 10.4), (2.1, 10.4), (2, 10.3)])
+def test_registered_pause_voids_orders_and_resumes_on_verified_basis(tmp_path, monkeypatch, adj, prev):
+    from ashare import bars, sim_review
+    run(desk(FRI))
+    market(MON,10,10,10.2)
+    held = run(desk(MON,10.2))
+    assert held['plan']['target'] == TUE and held['account']['positions'][A]['days'] == 1
+    monkeypatch.setattr(paths, 'HOME', tmp_path/'state')
+    (tmp_path/'handover.json').write_text(json.dumps(dict(paused_sessions=[TUE])), encoding='utf8')
+    path = sim._root()/'plans'/f'{TUE}.json'
+    plan = json.loads(path.read_text(encoding='utf8'))
+    plan['rows'][0].update(action='加仓', qty=100)
+    path.write_text(json.dumps(plan), encoding='utf8')
+    sealed = path.read_bytes()
+    rows = [dict(date=d, code=A, open=c, high=c, low=c, close=c, preclose=c, volume=1, amount=1, adj=k)
+            for d,c,k in ((MON,10.2,2), (TUE,10.4,2), (WED,10.5,adj))]
+    monkeypatch.setattr(paths, 'BARS', tmp_path/'bars.csv.gz')
+    bars.save(bars.pd.DataFrame(rows))
+    market(WED,prev,prev,10.5)
+    monkeypatch.setattr(paths, 'private_jobs', lambda: True)
+    result = run(desk(WED,10.5))
+    first, last = [json.loads((sim._root()/'book'/f'{d}.json').read_text(encoding='utf8')) for d in (TUE,WED)]
+    assert path.read_bytes() == sealed and not result['issue'] and result['sessions'] == 2
+    assert first['paused'] == MON and first['equity'] == held['equity'] and first['account'] == held['account']
+    assert [(t['reason'], t['fee']) for t in first['trades']] == [('停采，当日不交易，指令作废', 0)]
+    assert sim_review.balanced(first, TUE) and last['account']['positions'][A]['days'] == 2
+    good = adj == 2 and prev == 10.4
+    assert sim_review.balanced(last, WED) is good
+    assert (result['equity'] is None) is not good
+    if good:
+        assert result['equity'] == held['equity'] + 30*held['account']['positions'][A]['qty']
+
+
+def test_unregistered_gap_or_existing_close_still_blocks(tmp_path, monkeypatch):
+    run(desk(FRI))
+    market(MON,10,10,10.2)
+    run(desk(MON,10.2))
+    monkeypatch.setattr(paths, 'HOME', tmp_path/'state')
+    monkeypatch.setattr(paths, 'private_jobs', lambda: True)
+    market(WED,10.4,10.4,10.5)
+    assert TUE in run(desk(WED,10.5))['issue']
+    (tmp_path/'handover.json').write_text(json.dumps(dict(paused_sessions=[TUE])), encoding='utf8')
+    folder = paths.day_dir(TUE)
+    folder.mkdir()
+    (folder/'summary.json').write_text('{}', encoding='utf8')
+    assert TUE in run(desk(WED,10.5))['issue']
 
 
 def test_minute_capture_uses_only_sealed_codes(monkeypatch):

@@ -1,7 +1,10 @@
 """按收盘盘面找历史相似日。收益存小数，交给页面时转成百分数。"""
 from __future__ import annotations
 
+import hashlib
 import json
+from pathlib import Path
+import sys
 from itertools import product
 from time import perf_counter
 
@@ -96,7 +99,7 @@ def build(f, log=print):
     hit = f.touch & ~f.one_word
     # 每个 code/date 的抽样身份独立于全期行数、次序及未来新增股票。
     pool = np.flatnonzero(ok)
-    hashes = pd.util.hash_pandas_object(f.iloc[pool][['code', 'date']], index=False).to_numpy()
+    hashes = pd.util.hash_pandas_object(f[['code', 'date']].iloc[pool], index=False).to_numpy()
     random = pool[hashes < int(rules.SAMPLE_ALL * 2**64)]
     groups = setup_masks(f, ok)
     groups.update(hit_first=ok & hit & ~prev, hit_ladder=ok & hit & prev)
@@ -346,12 +349,49 @@ def static_table(p, d):
     return out
 
 
-def walk(p, log=print):
+def _prefixes(p):
+    # 每个季度的键包含从首日到季末的完整输入。任一历史修订都使当季及以后失效。
+    digest = hashlib.sha256(repr((sys.version, np.__version__, pd.__version__, p.cols,
+                                  K, MIN_PAIRS, PENALTY, LIMIT, rules.CURRENT, rules.SPLIT,
+                                  rules.TRIM, rules.MIN_T, rules.MIN_DAYS)).encode())
+    for file in (__file__, rules.__file__, recap.__file__):
+        digest.update(Path(file).read_bytes())
+    for d, date in enumerate(p.dates):
+        digest.update(str(date).encode())
+        digest.update(str(p.moods[d]).encode())
+        for row in (p.x[d], p.a['own'][d], p.a['end'][d], p.a['count'][d], p.a['hold'][d]):
+            digest.update(np.ascontiguousarray(row))
+        q = (date[:4], (int(date[5:7])-1)//3)
+        if d+1 == len(p.dates) or (p.dates[d+1][:4], (int(p.dates[d+1][5:7])-1)//3) != q:
+            yield d+1, digest.hexdigest()
+
+
+def walk(p, log=print, *, cache=None):
     records, last_q, table = [], '', {}
-    for d in range(np.searchsorted(p.dates, '2021-01-01'), len(p.dates)):
+    start = np.searchsorted(p.dates, '2021-01-01')
+    if cache is not None:
+        from .daily import _write_text
+        ends = dict(_prefixes(p))
+        for stop, key in ends.items():
+            if stop <= start:
+                continue
+            file = cache/f'{p.dates[start]}.json'
+            try:
+                saved = json.loads(file.read_bytes())
+                body = saved['rows']
+                if saved['sha256'] != hashlib.sha256((key + body).encode()).hexdigest():
+                    break
+                records.extend(json.loads(body))
+            except (OSError, ValueError, KeyError, TypeError):
+                break
+            start = stop
+        if records:
+            log(f'  相似日前推复用至 {p.dates[start-1]}')
+    for d in range(start, len(p.dates)):
         date = p.dates[d]
         quarter = (date[:4], (int(date[5:7])-1)//3)
         if quarter != last_q:
+            first, offset = d, len(records)
             table, last_q = static_table(p, d), quarter
             if quarter[1] == 0:
                 log(f'  前推 {quarter[0]}')
@@ -363,6 +403,13 @@ def walk(p, log=print):
             plain = [p.ix[setup, gap, *p.cols[i][2:]] for i in chosen.get((setup, ''), [])] if gap in BANDS else []
             plain = (plain + [-1, -1])[:2]
             records.extend((d, col, baseline, *plain) for col in cols)
+        if cache is not None and d+1 in ends:
+            body = json.dumps(records[offset:], separators=(',', ':'))
+            saved = dict(rows=body, sha256=hashlib.sha256((ends[d+1] + body).encode()).hexdigest())
+            try:
+                _write_text(json.dumps(saved), cache/f'{p.dates[first]}.json')
+            except OSError as exc:
+                log(f'  季度断点未保存：{exc}')
     return np.array(records, dtype=np.int32).reshape(-1, 5)
 
 
@@ -456,7 +503,8 @@ def render(v):
 
 def save(states, a, log=print):
     p = Picker(states, a)
-    records = walk(p, log)
+    cache = paths.DATA/'automation/regime-walk' if paths.HOME != paths.ROOT and paths.enabled('resource_jobs') else None
+    records = walk(p, log, cache=cache)
     v = verdict(p, records, len(states)-1)
     path = paths.REPORTS / '规则.md'
     old = path.read_text(encoding='utf-8').split(SECTION)[0].rstrip() if path.exists() else '# 规则实验'
