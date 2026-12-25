@@ -270,6 +270,11 @@ def run(job):
     if exchange_calendar.is_session(now.date()) is not True:
         raise ValueError('非已确认交易日')
     _window(job,day)
+    if paths.core_only() and job in ('A1','A2'):
+        from . import day_status
+        ready, reason = day_status.close_check(day)
+        if not ready:
+            raise ValueError(f'{reason}，不交单')
     root = paths.DATA/'research/model-lab/blind'/day
     if job == 'questions':
         return _questions(day,root)

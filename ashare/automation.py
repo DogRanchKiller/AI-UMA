@@ -786,6 +786,11 @@ def _audit(day, repair):
 def run(job, now):
     day, clock = str(now.date()), now.strftime('%H:%M')
     failed = None
+    if paths.core_only() and job in ('audit','report'):
+        from . import day_status
+        if (job == 'audit' and clock >= '21:30') or (job == 'report' and clock >= '22:15'):
+            day_status.run(job, now.astimezone())
+        return
     if job == 'report':
         target = now.date()
         while exchange_calendar.is_session(target) is False:
@@ -834,7 +839,7 @@ def run(job, now):
         try:
             _call('ashare','reveal')
         finally:
-            if paths.research_jobs():
+            if not paths.core_only() and paths.research_jobs():
                 _call('ashare.premarket')
         return 'ok', '盘前流程完成'
     elif job == 'noon' and '11:35' <= clock < '13:00':

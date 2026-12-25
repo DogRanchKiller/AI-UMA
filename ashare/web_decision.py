@@ -101,12 +101,17 @@ def build(data, *, update=False):
     decision_feed.extend_funds(funds, feed.pop('funds'))
     feed.update(quote=market.get('quote'), flow=market.get('flow'), complete=market['complete'])
     summary = evidence._summary(day) or {}
+    core = paths.core_only()
     result = dict(day=day, stocks=stocks, dates=data['dates'][:end], bookDates=source['bookDates'],
                   recap={k: summary.get(k) for k in ('mood', 'zt', 'zb', 'dt')},
                   top=top, breadth=source['breadth'], candidates=candidates, extra=extra, feed=feed,
                   fallback=day != data['dates'][-1], errors=data['errors'], flows=flows,
-                  company=company.build(day, stocks), study=method_study.build(day), allocation=funds)
+                  company=None if core else company.build(day, stocks),
+                  study=None if core else method_study.build(day), allocation=funds)
     result['simulation'] = decision_sim.report(dict(result, overhead=source['overhead']), update=update)
+    if core:
+        # 两项仅供展示，不让扩展资料异常挡在 D1 账页和预案之前。
+        result.update(company=company.build(day, stocks), study=method_study.build(day))
     sim = result['simulation']
     if sim.get('trial'):
         # 原批对照和封存核验完成后才读补查资料，完整重筛不经过封存、结算入口。

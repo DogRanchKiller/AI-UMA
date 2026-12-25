@@ -492,7 +492,8 @@ def run(mode, args=()):
     if mode=='inspect':
         from deploy import hk_probe, observer
         os.environ['PATH'] = str(ROOT/'bin')+os.pathsep+os.environ['PATH']
-        plan = observer.schedule(NOW,formal=True)
+        core = (FORMAL/'core_only_enabled').is_file()
+        plan = observer.schedule(NOW,formal=True,core=core)
         records = hk_probe.snapshot(plan,lambda: current_home(operational=True))
         checks = observer.assess(NOW,plan,records)
         # 本机自检不能证明外部连通性或校时。
@@ -512,7 +513,7 @@ def run(mode, args=()):
             except Exception as exc:
                 checks['quality'] = False
                 details['quality'] = type(exc).__name__
-        events = observer.record(folder/'incidents.json',NOW,checks)
+        events = observer.record(folder/'incidents.json',NOW,checks,core=core)
         result = dict(at=NOW.isoformat(),checks={observer.LABELS[k]:v for k,v in checks.items()},plan=plan,details=details,events=events)
         (folder/f'{NOW:%H%M}-inspect.json').write_text(json.dumps(result,ensure_ascii=False),encoding='utf8')
         print(result['at'],[name for name,ok in result['checks'].items() if not ok])
@@ -534,6 +535,14 @@ def run(mode, args=()):
     if not (source/'private_jobs_enabled').is_file():
         raise RuntimeError('未启用独立任务')
     os.environ['ASHARE_HOME']=str(source)
+    if mode == 'day-notice':
+        if source != FORMAL or not (source/'core_only_enabled').is_file():
+            raise RuntimeError('仅正式最小流程允许推送日终状态')
+        sys.path.insert(0,str(PRE))
+        import hk_preopen as pre
+        pre.STATE,pre.DATA = source,source/'data'
+        from deploy import observer
+        return observer.send_day(pre, NOW, json.load(sys.stdin))
     if mode == 'scout-notice':
         if source != FORMAL:
             raise RuntimeError('仅正式目录允许推送')
@@ -590,7 +599,8 @@ def run(mode, args=()):
     if jobs:
         with ThreadPoolExecutor(len(jobs)) as pool:
             codes = list(pool.map(lambda job:duty.launch(job,NOW), jobs))
-        if source == FORMAL and 'capture' in jobs and not codes[jobs.index('capture')] and (source/'notify_enabled').is_file():
+        if (source == FORMAL and 'capture' in jobs and not codes[jobs.index('capture')]
+                and (source/'notify_enabled').is_file() and not (source/'core_only_enabled').is_file()):
             folder = source/'data/minute'/str(NOW.date())
             eligibility = folder/'scout-eligibility.json'
             if eligibility.is_file() and json.loads(eligibility.read_bytes())['eligibility']['plans']:

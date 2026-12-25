@@ -918,8 +918,9 @@ def refresh_local_pages(day, log, *, after_discover=False) -> bool:
         return True
     ok = True
     try:
-        from . import web_research
-        web_research.write(studies=True, refresh_home=False)
+        if not paths.core_only():
+            from . import web_research
+            web_research.write(studies=True, refresh_home=False)
     except Exception as exc:
         log(f'{day} 本机研究页更新失败：{type(exc).__name__}: {exc}')
         ok = False
@@ -1482,7 +1483,7 @@ def _reprocess(days: list[date], *, deadline=None, calendar=()) -> list[date]:
 
 def _evening_cache(now, day, b):
     # 香港在独立的低优先级时段重建相似日，不占用收盘发布及模拟封包窗口。
-    if day != now.date() or now.hour < 18 or (paths.HOME != paths.ROOT and paths.enabled('resource_jobs')):
+    if day != now.date() or now.hour < 18 or paths.core_only() or (paths.HOME != paths.ROOT and paths.enabled('resource_jobs')):
         return False
     try:
         if regime.stale(day, bars.dates(b)):

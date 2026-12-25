@@ -11,6 +11,7 @@
   note       写一段点评到盘中页：note noon|close 文件（UTF-8 文本），写完更新盘中页和线上页
   password   设线上盘中页的密码（输入时不显示），设完推送一次
   live       重出盘中页并推送线上页（推送失败后手动补推）
+  scorecard  只读存档生成统一成绩单（--out 输出目录；部分来源不可读时返回 2）
 
 退出码：0 完成或本来就不该跑（非交易日、时间不对），1 出错。
 """
@@ -45,6 +46,7 @@ def main(argv=None) -> int:
     n.add_argument('file', type=Path, help='点评文本，UTF-8')
     sub.add_parser('password')
     sub.add_parser('live')
+    sub.add_parser('scorecard').add_argument('--out', type=Path, help='默认 data/scorecard')
     paper_cmd = sub.add_parser('paper').add_subparsers(dest='operation', required=True)
     for operation in ('pack', 'settle', 'order'):
         cmd = paper_cmd.add_parser(operation)
@@ -52,6 +54,9 @@ def main(argv=None) -> int:
         if operation == 'order':
             cmd.add_argument('file', type=Path)
     args = p.parse_args(argv)
+    if args.cmd == 'scorecard':
+        from . import scorecard
+        return scorecard.run(args.out)
     if sys.platform == 'linux':
         # 竞价、午间、冻结记账和文件时间都按同一个交易日解释，不改宿主机时区。
         os.environ['TZ'] = 'Asia/Shanghai'
@@ -84,7 +89,7 @@ def main(argv=None) -> int:
         try:
             received = user_picks.collect(print)
             opened = duel.reveal(print)
-            if opened:
+            if opened and not paths.core_only():
                 daily.write_factor_page(print)
             daily.write_history_page(local_only=True)
             print(f'收取 {received} 份，新揭晓 {opened} 晚。详见复盘/历史.html 的「人机选股」。')
@@ -96,6 +101,12 @@ def main(argv=None) -> int:
             return 1
         return 0
     if args.cmd == 'paper':
+        if paths.core_only():
+            from . import day_status
+            ready, reason = day_status.close_check(str(started.date()))
+            if not ready:
+                print(f'{reason}，不封包、不交单、不结算', file=sys.stderr)
+                return 1
         sys.stdout.reconfigure(encoding='utf-8')
         sys.stderr.reconfigure(encoding='utf-8')
         try:
@@ -152,7 +163,7 @@ def main(argv=None) -> int:
                 online.set_password()
                 daily.log('线上页的密码设好了')
             daily.pending_refresh.set(True)
-        if args.cmd in ('auction', 'midday') and paths.private_jobs():
+        if args.cmd in ('auction', 'midday') and paths.private_jobs() and not paths.core_only():
             try:
                 from . import trend_research
                 trend_research.intraday(run_day)
@@ -182,7 +193,7 @@ def main(argv=None) -> int:
         run_status.append_run(args.cmd, result, msg, started, run_day)
     except Exception as exc:
         daily.log(f'追加 {args.cmd} 运行记录失败：{exc}')
-    if args.cmd == 'close' and result in ('ok', 'skip'):
+    def settle():
         try:
             paper.settle(daily.log)
         except Exception as exc:
@@ -199,14 +210,19 @@ def main(argv=None) -> int:
                 run_status.record('paper-a2', 'error', str(exc))
             except Exception as status_exc:
                 daily.log(f'记录 A2 模拟结算状态失败：{status_exc}')
+    core = paths.core_only()
+    if args.cmd == 'close' and result in ('ok', 'skip'):
+        if not core:
+            settle()
         try:
             user_picks.collect(daily.log)
             duel.reveal(daily.log)
         except Exception as exc:
             daily.log(f'收「锁定今晚所选」的文件失败：{exc}')
-        daily.write_factor_page(daily.log)
-        daily.write_discover_page(daily.log)
-        if paths.private_jobs() and result == 'ok':
+        if not core:
+            daily.write_factor_page(daily.log)
+            daily.write_discover_page(daily.log)
+        if not core and paths.private_jobs() and result == 'ok':
             try:
                 from . import trend_research
                 daily.log('趋势研究 ' + trend_research.refresh(paths.DATA, paths.REPORTS))
@@ -226,7 +242,26 @@ def main(argv=None) -> int:
             record_result()
     else:
         online.retry_pending(daily.log)
-    if (args.cmd in ('auction', 'midday', 'close') and paths.research_jobs() and not daily.reports_only.get()
+    if core and args.cmd == 'close':
+        # refresh_live 写完本机盘中页才把「等盘中页」切到「已发布」。
+        from . import day_seal, day_status
+        day = str(started.date())
+        ready, reason = day_status.close_check(day)
+        if ready:
+            verified = datetime.now().astimezone()
+            if verified.date() == started.date():
+                try:
+                    day_seal.save(verified, closing=True)
+                except (OSError, ValueError, KeyError) as exc:
+                    daily.log(f'收盘封存失败：{exc}')
+                    result, msg = 'error', '收盘封存失败'
+                    record_result()
+            settle()
+        else:
+            result, msg = 'error', f'{reason}，不结算、不交单'
+            daily.log(msg)
+            record_result()
+    if (not core and args.cmd in ('auction', 'midday', 'close') and paths.research_jobs() and not daily.reports_only.get()
             and (paths.DATA/'evolution'/'runs').is_dir() and result != 'skip'):
         from . import evolution
         try:

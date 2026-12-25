@@ -263,7 +263,7 @@ def capture(*, clock=None):
                 radar.update(folder, plan, base, SLOTS[:i+1])
         except Exception as exc:
             _error(scheduled, f'主板轮巡或回放失败：{type(exc).__name__} {exc}')
-        if scheduled.minute % 15 == 0:
+        if scheduled.minute % 15 == 0 and not paths.core_only():
             try:
                 from . import trend_research
                 trend_research.intraday(day)

@@ -84,6 +84,9 @@ def success(key, due, data, wealth, wx):
                 or not due <= start < due + timedelta(minutes=1) or end < start):
             return None
         if key == '05':
+            if (data.parent/'core_only_enabled').is_file():
+                state = json.loads((data/'mainline'/day/'status.json').read_bytes())
+                return end if state.get('day') == day and state.get('status') in ('正常','部分缺失','失败') else None
             report = json.loads((data/'automation/latest.json').read_bytes())
             if (report['day'] != day or not report['checks'] or not all(c['ok'] is True for c in report['checks'].values())):
                 return None

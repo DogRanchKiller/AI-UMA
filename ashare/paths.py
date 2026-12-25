@@ -30,6 +30,10 @@ SITE_KEY = DATA / 'site_key.json'    # 线上页密码派生出的密钥和盐�
 REPORTS = HOME / '复盘'              # 给人看的：最新.md / 最新.html / 盘中.html、<日期>.md / .html、体检.md、规则.md
 
 
+def core_only() -> bool:
+    return HOME != ROOT and (HOME / 'core_only_enabled').is_file()
+
+
 def private_jobs() -> bool:
     """独立目录单独启用研究和巡检，和正式发布开关无关。"""
     return HOME == ROOT or (HOME / 'private_jobs_enabled').is_file()
@@ -42,7 +46,7 @@ def enabled(feature: str) -> bool:
 
 def research_jobs() -> bool:
     """正式实例明确授权后才允许盘前更新和研究封存。"""
-    return private_jobs() and enabled('formal') and enabled('research_jobs')
+    return not core_only() and private_jobs() and enabled('formal') and enabled('research_jobs')
 
 
 def day_dir(day) -> Path:

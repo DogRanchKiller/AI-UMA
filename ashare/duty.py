@@ -19,18 +19,29 @@ DAILY = {
     'Maple': ('21:21','21:33'), 'audit': ('21:40',), 'report': ('22:15',),
 }
 WEEKLY = {'cold': (4,'18:15'), 'weekly': (5,'08:30'), 'methods': (5,'10:30'), 'report': (5,'11:15')}
+CORE_DAILY = {key:DAILY[key] for key in ('morning','auction','midday','close','window','noon','comment',
+                                        'check','feed','A1','A2','audit','report')}
+CORE_DAILY['scorecard'] = ('21:25',)
+CORE_WEEKLY = {'cold':WEEKLY['cold']}
+# M3 课题登记后才增加任务；登记项须写明时间、产物和所属课题。
+FORWARD = {}
 
 
-def due(now, guard=False):
+def tables(core):
+    return (CORE_DAILY | FORWARD, CORE_WEEKLY) if core else (DAILY, WEEKLY)
+
+
+def due(now, guard=False, *, core=None):
     if now.utcoffset() != timedelta(hours=8):
         raise ValueError('调度进程须使用北京时间')
     hm = now.strftime('%H:%M')
-    jobs = [key for key,(weekday,at) in WEEKLY.items() if now.weekday() == weekday and hm == at and not guard]
+    daily, weekly = tables(paths.core_only() if core is None else core)
+    jobs = [key for key,(weekday,at) in weekly.items() if now.weekday() == weekday and hm == at and not guard]
     if now.weekday() >= 5:
         return jobs
     morning = '09:30' <= hm <= ('11:31' if guard else '11:30')
     afternoon = '13:00' <= hm <= ('15:01' if guard else '15:00')
-    scheduled = [] if guard else [job for job,times in DAILY.items() if hm in times]
+    scheduled = [] if guard else [job for job,times in daily.items() if hm in times]
     if morning or afternoon:
         scheduled.append('guard' if guard else 'capture')
     if not scheduled:
@@ -43,7 +54,7 @@ def due(now, guard=False):
 
 
 def command(job):
-    if job in ('auction','midday','close'):
+    if job in ('auction','midday','close','scorecard'):
         return ['ashare', job]
     if job in ('capture','check'):
         return ['ashare.minute',job]
@@ -102,8 +113,9 @@ def main():
     parser.add_argument('request',nargs='?')
     args = parser.parse_args()
     if args.mode == 'list':
-        for job in sorted(set(DAILY)|set(WEEKLY)|{'capture','guard'}):
-            print(job, *command(job),DAILY.get(job,''),WEEKLY.get(job,''))
+        daily, weekly = tables(paths.core_only())
+        for job in sorted(set(daily)|set(weekly)|{'capture','guard'}):
+            print(job, *command(job),daily.get(job,''),weekly.get(job,''))
         return 0
     if os.name != 'posix' or paths.HOME == paths.ROOT or not paths.private_jobs():
         raise ValueError('仅用于已启用 private_jobs_enabled 的独立 Linux 目录')

@@ -32,19 +32,25 @@ SLOTS = {'01': (926, 7), '02': (1135, 15), '03': (1540, 40), '04': (1800, 35),
          '16': (2215, 30), '17': (2215, 30), '19': (2145, 15)}
 
 
-def schedule(now, formal=False):
+CORE_KEYS = {'00','clock','calendar','runtime','01','02','03','04','05','06','07','08','18',
+             'bars','feed','paper','d1','backup','quality'}
+
+
+def schedule(now, formal=False, *, core=False):
     plan = {}
     if formal and (now.hour, now.minute) >= (23, 45):
         plan['18'] = now.replace(hour=22, minute=45, second=0, microsecond=0).isoformat()
     if exchange_calendar.is_session(now.date()) is not True:
         return plan
-    if formal:
+    if formal and not core:
         from .hk_probe import NOTICES
         for key,slot in {**NOTICES,'25':'1500'}.items():
             due = now.replace(hour=int(slot[:2]),minute=int(slot[2:]),second=0,microsecond=0)
             if now >= due + timedelta(minutes={'24':40,'25':90}.get(key,2)):
                 plan[key] = due.isoformat()
     for key, (hm, grace) in SLOTS.items():
+        if core and key not in CORE_KEYS:
+            continue
         due = now.replace(hour=hm//100, minute=hm%100, second=0, microsecond=0)
         if now >= due + timedelta(minutes=grace) and (key not in ('10', '19') or formal):
             plan[key] = due.isoformat()
@@ -95,11 +101,17 @@ def assess(now, plan, records):
     return checks
 
 
-def record(path, now, checks):
+def record(path, now, checks, *, core=False):
     state = json.loads(path.read_bytes()) if path.exists() else {'open': {}, 'events': []}
     opened = state['open']
     events = []
+    if core:
+        for key in sorted(opened.keys() - CORE_KEYS):
+            del opened[key]
+            events.append('已停用 '+LABELS[key])
     for key, good in checks.items():
+        if core and key not in CORE_KEYS:
+            continue
         if good and key in opened:
             del opened[key]
             events.append('恢复 '+LABELS[key])
@@ -115,6 +127,26 @@ def record(path, now, checks):
     return events
 
 
+def send_day(pre, now, report):
+    day, _, rows = report
+    status = rows[0][1]
+    code = {'正常':'ok','部分缺失':'partial','失败':'failed'}[status]
+    key = f'mainline-{now:%Y%m%d}-{code}'
+    receipt = pre.WX/f'{key}.json'
+    if pre.recorded(receipt):
+        return
+
+    def allowed(clock):
+        return (str(clock.date()) == day and clock.strftime('%H:%M') >= '22:15'
+                and not (pre.WX/'trial-1217/confirmed').exists()
+                and all((pre.STATE/f'{flag}_enabled').is_file() for flag in ('formal','private_jobs','notify','core_only')))
+
+    if not allowed(now):
+        raise ValueError('未启用当日日终通知或不在时窗')
+    url = pre.link(report, (pre.ROOT/'reader.bin').read_bytes())
+    pre.deliver_notice(receipt, key, f'主线{status}·{day}成绩单', url, allowed)
+
+
 def send_changes(pre, now):
     """微信只报状态变化；交接前错过的固定时段保留在巡检，不补发。"""
     day = str(now.date())
@@ -123,6 +155,10 @@ def send_changes(pre, now):
     report = pre.read(folder/f'{datetime.fromisoformat(state["checked"]):%H%M}-inspect.json')
     previous = pre.DATA/'automation/alert-state.json'
     known = pre.read(previous) if previous.exists() else {}
+    if (pre.STATE/'core_only_enabled').is_file():
+        if known.keys() - CORE_KEYS:
+            pre.dump(previous, {k:v for k,v in known.items() if k in CORE_KEYS})
+        return  # 当日缺口统一由 report 通知
     enabled = datetime.fromtimestamp((pre.STATE/'formal_enabled').stat().st_mtime, now.tzinfo)
     active = {k for k in state['open'] if k != 'calendar' and LABELS[k] in report['checks'] and
               (k not in report['plan'] or stamp(report['plan'][k]) >= enabled)}
@@ -172,18 +208,18 @@ $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell
                    creationflags=subprocess.CREATE_NO_WINDOW)
 
 
-def run(ssh, path, formal=False, instance='ashare-accept-1215/full-1218'):
-    plan = schedule(datetime.now(BJ), formal)
+def run(ssh, path, formal=False, instance='ashare-accept-1215/full-1218', *, core=False):
+    plan = schedule(datetime.now(BJ), formal, core=core)
     try:
         records = probe(ssh, plan, instance)
     except (OSError, subprocess.SubprocessError, TypeError, ValueError, KeyError, IndexError):
         records = None
     now = datetime.now(BJ)
     checks = assess(now, plan, records)
-    events = record(path, now, checks)
+    events = record(path, now, checks, core=core)
     for event in events:
         print(event)
-    return events
+    return [event for event in events if not event.startswith('已停用 ')]
 
 
 if __name__ == '__main__':
@@ -192,6 +228,7 @@ if __name__ == '__main__':
     parser.add_argument('--toast', action='store_true', help='弹出 Windows 通知')
     parser.add_argument('--state', type=Path, default=Path('data/hk-observer.json'))
     parser.add_argument('--formal', action='store_true', help='正式接管后检查 Git 发布回执')
+    parser.add_argument('--core', action='store_true', help='独立观察端只检查最小流程')
     parser.add_argument('--instance', default='ashare-accept-1215/full-1218', help='香港实例绝对路径或相对用户主目录的路径')
     args = parser.parse_args()
     if args.host:
@@ -199,6 +236,6 @@ if __name__ == '__main__':
         ssh = [client, '-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '--', args.host]
     else:
         from data.cloud.accept.hk import ssh
-    events = run(ssh, args.state, args.formal, args.instance)
+    events = run(ssh, args.state, args.formal, args.instance, core=args.core)
     if args.toast:
         notify(events)

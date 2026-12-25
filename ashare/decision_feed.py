@@ -403,7 +403,7 @@ def refresh(data, log):
     target = folder / f'{day}.json'
     # 以采集结束时间为准，跨午夜或预案已封存的批次不能再流入事前研究。
     late = str(now.date()) != day or decision_sim.sealed_extra(day, ()) is not None
-    if not late and paths.HOME != paths.ROOT and paths.research_jobs():
+    if not paths.core_only() and not late and paths.HOME != paths.ROOT and paths.research_jobs():
         from . import scout_archive
         saved = scout_archive.first_seal(day)
         late = bool(saved and saved.get('independent'))
@@ -417,7 +417,7 @@ def refresh(data, log):
         log(f'决策 {day} 跨日或已封存，仅另存补查 {target.name}，未更新原档及预案')
         return None
     research = paths.DATA/'income-forward'
-    if (research/'registration.json').is_file() and openings:
+    if not paths.core_only() and (research/'registration.json').is_file() and openings:
         from . import income_forward
         try:
             income_forward.save_funds(day, openings, cache['funds'])
@@ -476,6 +476,12 @@ def main():
             daily.log('决策周检：历史方法对照已重算')
         elif sys.argv[1:] not in ([], ['offline'], ['settle']):
             raise ValueError('用法：python -m ashare.decision_feed [weekly|offline|settle|continuity YYYY-MM-DD]')
+        core = paths.core_only()
+        if core and sys.argv[1:] in ([], ['settle']):
+            from . import day_status
+            ready, reason = day_status.close_check(str(datetime.now(BJ).date()))
+            if not ready:
+                raise ValueError(f'{reason}，D1 不结算、不封预案')
         data = discover.build(daily.load_info())
         day = data['desk']['day']
         independent = in_window = False
@@ -486,7 +492,7 @@ def main():
                 raise ValueError('尚无今天的收盘截面，跳过旧日补数')
             batch = refresh(data, daily.log)
             now = datetime.now(BJ)
-            in_window = str(now.date()) == day and '15:00' <= now.strftime('%H:%M') < '21:38'
+            in_window = not core and str(now.date()) == day and '15:00' <= now.strftime('%H:%M') < '21:38'
             if batch is None:
                 if in_window:
                     _seal_scan(day, daily.log, data)
@@ -512,6 +518,10 @@ def main():
         daily.log(f'决策更新失败：{type(exc).__name__} {str(exc)[:120]}')
         raise
 
+    if core:
+        if stock_ready:
+            daily.refresh_local_pages(study['day'], daily.log)
+        return
     if not sys.argv[1:] and in_window and not independent and (plan.get('sealed') or sim['issue']):
         _seal_scan(day, daily.log, data)
 

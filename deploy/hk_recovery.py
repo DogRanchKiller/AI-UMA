@@ -46,6 +46,18 @@ def inspect_day(day):
     data, folder = paths.DATA, paths.day_dir(day)
     read = automation._read
     result = {}
+    if paths.core_only():
+        from ashare import day_status
+        result['bars'] = day_status.close_check(day)
+        books = day_status.books(day)
+        result['paper'] = (all(books[k][0] for k in ('A1','A2')), '；'.join(k+' '+books[k][1] for k in ('A1','A2')))
+        result['d1'] = books['D1']
+        feed = read(data/'decision'/f'{day}.json')
+        stamp = decision_feed.batch_time(feed.get('updated'))
+        result['feed'] = (bool(feed.get('day') == day and stamp and str(stamp.date()) == day), '补数批次 '+str(stamp or '缺失'))
+        if paths.enabled('backup'):
+            result['backup'] = backup.check_receipt(day)
+        return result
 
     def check(key, fn):
         try:
@@ -172,6 +184,9 @@ def run(now):
     minute = now.hour*60+now.minute
     late = minute >= 21*60+38
     following = minute in LATE_RECOVERY[1:]
+    core = paths.core_only()
+    if core and paths.paused(day):
+        return
     prior = []
     if late:
         if target.exists():
@@ -179,7 +194,7 @@ def run(now):
         for slot in LATE_RECOVERY:
             if slot < minute:
                 prior.append(automation._read(folder/f'{slot//60:02d}{slot%60:02d}-recover.json'))
-        if minute == LATE_RECOVERY[-1] and prior[-1].get('end') and 'wealth' not in prior[-1]['pending']:
+        if not core and minute == LATE_RECOVERY[-1] and prior[-1].get('end') and 'wealth' not in prior[-1]['pending']:
             return
     previous_steps = {key for item in prior for key in item.get('steps',{})}
     recheck = any(item.get('end') for item in prior)
@@ -193,7 +208,7 @@ def run(now):
         if datetime.now(now.tzinfo).date() != now.date():
             raise ValueError('跨日停止恢复')
         # 前档超时也保留已发起的补数和发布记录。后档只接续未做的步骤，行情可单独重建。
-        if key in previous_steps and key not in ('wealth','decision','report'):
+        if not core and key in previous_steps and key not in ('wealth','decision','report'):
             return
         if key == 'report' and 'report_pending' in receipt:
             return
@@ -202,7 +217,7 @@ def run(now):
             save()
         try:
             result = fn(*args, **kw)
-            receipt['steps'][key] = '未补入' if result is False else '执行完成'
+            receipt['steps'][key] = result if key == 'scorecard' else '未补入' if result is False else '执行完成'
         except Exception as exc:
             receipt['steps'][key] = type(exc).__name__
             daily.log(f'自动恢复 {key} 未完成：{type(exc).__name__}')
@@ -222,7 +237,8 @@ def run(now):
             automation._note(day,'close')
 
     with ExitStack() as stack:
-        for name in ('close','decision','comment','audit','report'):
+        locks = ('close','decision','audit','report','scorecard') if core else ('close','decision','comment','audit','report')
+        for name in locks:
             lock = stack.enter_context((paths.HOME/f'{name}.lock').open('a'))
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -232,6 +248,18 @@ def run(now):
                 return
         checks = receipt['before'] = inspect_day(day)
         save()
+        if core:
+            from ashare import day_status
+            day_status.repair(now, attempt)
+            if paths.enabled('backup') and not checks['backup'][0] and day_status.close_check(day)[0]:
+                attempt('backup', backup.sync, daily.log, now.date())
+            if following:
+                attempt('report', day_status.run, 'report', now)
+            receipt['after'] = inspect_day(day)
+            receipt['pending'] = [key for key,(ok,_) in receipt['after'].items() if not ok]
+            receipt['end'] = datetime.now(now.tzinfo).isoformat()
+            save()
+            return
         if not recheck and not checks['bars'][0] and automation._ready(day):
             attempt('bars',daily.ensure_bars,now.date())
         if not recheck and (not checks['bars'][0] or not checks['flow'][0]):

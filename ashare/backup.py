@@ -1,4 +1,4 @@
-"""仅备份每日复盘的公开行情数据和用户点评到指定私库。"""
+"""按白名单备份复盘、点评、模拟账户和主线凭据到指定私库。"""
 import filecmp
 import hashlib
 import json
@@ -76,6 +76,71 @@ def _daily_hashes(day):
             for p in paths.day_dir(day).glob('*') if p.name in DAILY and p.is_file() and p.resolve()==p.absolute()}
 
 
+def _mainline_files():
+    for folder in (paths.DATA/'mainline').glob('????-??-??'):
+        if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', folder.name):
+            continue
+        for path in folder.glob('*.json'):
+            if re.fullmatch(r'(?:(?:[01][0-9]|2[0-3])[0-5][0-9]|status(?:-[0-9]{12})?)\.json', path.name):
+                yield path
+    for name in ('scorecard.json','成绩单.md'):
+        yield paths.DATA/'scorecard'/name
+
+
+def _copy_files(repo, files):
+    added = []
+    for src in files:
+        if not src.is_file() or src.resolve() != src.absolute():
+            continue
+        rel = src.relative_to(paths.DATA); dst = repo / rel
+        if not dst.exists() or not filecmp.cmp(src,dst,shallow=False):
+            dst.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(src,dst)
+        added.append(rel.as_posix())
+    return added
+
+
+def _commit(git, added, message, day=None):
+    online._check_index(git, added)
+    for i in range(0,len(added),100):
+        git('-c','core.autocrlf=false','add','--',*added[i:i+100])
+    if day is not None:
+        # 旧索引可能把 CRLF 转成 LF。普通 add 会跳过工作树未变的文件。
+        originals = [name for name in added if name.startswith(f'daily/{day}/')]
+        if originals:
+            git('-c','core.autocrlf=false','add','--renormalize','--',*originals)
+    online._check_index(git, added)
+    if git('diff','--cached','--quiet',check=False).returncode:
+        git('commit', '-q', '-m', message)
+
+
+def _has_unpushed(git):
+    ref = 'refs/remotes/origin/main'
+    return (git('rev-parse','--verify','--quiet',ref,check=False).returncode != 0
+            or bool(git('rev-list','-1',ref+'..main').stdout.strip()))
+
+
+def sync_mainline(log):
+    """只补主线凭据，不消费日档 pending，也不改成绩单引用的推送回执。"""
+    if not paths.core_only() or not paths.enabled('backup') or not (paths.DATA/'backup_enabled').is_file():
+        return
+    repo = paths.DATA/'backup'
+    git = partial(online._git, cwd=repo)
+    try:
+        if not (repo/'.git').is_dir():
+            repo.mkdir(exist_ok=True)
+            git('init','-q','-b','main')
+            git('remote','add','origin',REMOTE)
+        online._check_remote(git, REMOTE)
+        added = _copy_files(repo, _mainline_files())
+        if added:
+            _commit(git, added, '备份主线清单、状态和成绩单')
+        if not git('rev-parse','--verify','--quiet','refs/heads/main',check=False).returncode and _has_unpushed(git):
+            online._push(git, repo, True, receipt=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        log(f'主线凭据备份失败，下次补推：{exc}')
+
+
 def check_receipt(day):
     repo = paths.DATA/'backup'
     try:
@@ -143,32 +208,15 @@ def sync(log, day=None, *, note=False):
             files += _paper_files()
             files += [p for p in paths.DAILY.glob('????-??-??/*') if p.name in DAILY]
             files += [p for p in (paths.DATA/'themes').glob('*.csv') if re.fullmatch(r'\d{4}-\d\d-\d\d(?:_blocks)?\.csv',p.name)]
-            added = []
-            for src in files:
-                if not src.is_file() or src.resolve() != src.absolute():
-                    continue
-                rel = src.relative_to(paths.DATA); dst = repo / rel
-                if not dst.exists() or not filecmp.cmp(src,dst,shallow=False):
-                    dst.parent.mkdir(parents=True,exist_ok=True)
-                    shutil.copyfile(src,dst)
-                added.append(rel.as_posix())
+            if paths.core_only():
+                files.extend(_mainline_files())
+            added = _copy_files(repo, files)
             message = f'备份 {day}'
         if note or day is not None:
-            online._check_index(git, added)
-            for i in range(0,len(added),100):
-                git('-c','core.autocrlf=false','add','--',*added[i:i+100])
-            if not note:
-                # 旧索引可能把 CRLF 转成 LF。普通 add 会跳过工作树未变的文件。
-                originals = [name for name in added if name.startswith(f'daily/{day}/')]
-                if originals:
-                    git('-c','core.autocrlf=false','add','--renormalize','--',*originals)
-            online._check_index(git, added)
-            if git('diff','--cached','--quiet',check=False).returncode:
-                git('commit', '-q', '-m', message)
+            _commit(git, added, message, None if note else day)
         if git('rev-parse','--verify','--quiet','refs/heads/main',check=False).returncode:
             return
-        ref = 'refs/remotes/origin/main'
-        if day is None and git('rev-parse','--verify','--quiet',ref,check=False).returncode == 0 and not git('rev-list','-1',ref+'..main').stdout.strip():
+        if day is None and not _has_unpushed(git):
             return
         commit = online._push(git, repo, True, receipt=True)
         if day is not None and not note:

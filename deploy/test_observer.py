@@ -430,6 +430,40 @@ def test_backup_keeps_stopped_continuation_and_source(tmp_path,monkeypatch):
         list(hk_backup.sources(work))
 
 
+def test_cold_inventory_and_migration_include_only_mainline_files(hk_instance,monkeypatch,capsys):
+    from ashare import cloud, paths
+    runtime, _, _ = hk_instance
+    monkeypatch.setitem(sys.modules,'hk_runtime',runtime)
+    from deploy import hk_backup
+    home = runtime.FORMAL
+    data = home/'data'
+    for name, path in dict(HOME=home,DATA=data,DAILY=data/'daily',PAPER=data/'paper',SEED=data/'raw',REPORTS=home/'复盘').items():
+        monkeypatch.setattr(paths,name,path)
+    assert not paths.core_only()
+    def inventories():
+        migration = {p.relative_to(home).as_posix() for p in cloud._state_files(False)}
+        hk_backup.business()
+        cold = set(json.loads(capsys.readouterr().out))
+        return migration,cold
+    before = inventories()
+    base = {'data/daily/2026-12-17/'+name for name in ('market.csv','picks.csv','source.txt','summary.json','published.txt')}
+    base.update(('复盘/2026-12-17.html','复盘/2026-12-17.md'))
+    assert before == (base,base)
+    day = 'data/mainline/2026-12-17/'
+    wanted = {day+name+'.json' for name in ('1801','2140','status','status-222000000000','audit','repairs')}
+    wanted.update(('data/mainline/objects/'+'a'*64,'data/scorecard/成绩单.md','data/scorecard/scorecard.json',
+                   'data/backup-receipts/2026-12-17.json'))
+    other = {day+'site_key.json',day+'123x.json',day+'status-test.json','data/mainline/objects/'+'x'*64,
+             'data/mainline/objects/private.key','data/mainline/private/status.json','data/scorecard/site_key.json',
+             'data/scorecard/old.md','data/backup-receipts/private.json','data/site_key.json','reader.bin'}
+    for name in wanted | other:
+        (home/name).parent.mkdir(parents=True,exist_ok=True)
+        (home/name).touch()
+    assert inventories()==(base|wanted,base|wanted)
+    (home/'core_only_enabled').touch()
+    assert inventories()==(base|wanted,base|wanted)
+
+
 def test_backup_uses_only_installed_project_jobs(hk_instance, monkeypatch):
     runtime, _, _ = hk_instance
     monkeypatch.setitem(sys.modules, 'hk_runtime', runtime)

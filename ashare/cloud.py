@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import platform
+import re
 import sys
 import tarfile
 import tempfile
@@ -47,11 +48,22 @@ def _state_files(personal, *, research=False):
     from . import backup, local_backup, overseas
 
     # 只复用业务备份中明确允许迁移的研究类别，分钟和浏览器选择不在其中。
-    allowed = ('decision/', 'income-forward/', 'focus-forward/', 'p0-forward/', 'position_study/',
+    allowed = ('backup-receipts/', 'decision/', 'income-forward/', 'focus-forward/', 'p0-forward/', 'position_study/',
                'automation/????-??-??-noon.txt', 'automation/????-??-??-close.txt',
                'dialogue/close.json', 'dialogue/events/',
                'research/method-study.json', 'research/factor-study/', 'research/model-lab/')
     patterns = [*backup.FILES, *STATE, *(p for p in local_backup.PATTERNS if p.startswith(allowed))]
+    # 香港冷备和迁移共用此清单。停用任务后也要保留已产出的原件。
+    patterns.extend(('scorecard/scorecard.json', 'scorecard/成绩单.md'))
+    for path in (paths.DATA/'mainline').glob('*/*'):
+        folder = path.parent.name
+        if folder == 'objects':
+            allowed_name = re.fullmatch(r'[0-9a-f]{64}', path.name)
+        else:
+            allowed_name = re.fullmatch(r'\d{4}-\d\d-\d\d', folder) and re.fullmatch(
+                r'(?:\d{4}|status(?:-\d{12})?|audit|repairs)\.json', path.name)
+        if allowed_name and path.is_file():
+            yield path
     patterns.extend(f'overseas/{symbol}.csv' for symbol in overseas._MARKETS)
     patterns.append(f'overseas/{overseas._US_SNAPSHOT}')
     if research:

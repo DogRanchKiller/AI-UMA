@@ -46,6 +46,6 @@ def write(root):
     _write_text(web._doc('盘中条件跟踪', web.nav('盘中跟踪') + body, assets.text('radar.js'), css), paths.REPORTS/'盘中跟踪.html')
     from . import messages
     messages.write(days)
-    if paths.private_jobs() and root == paths.DATA/'minute':
+    if paths.private_jobs() and not paths.core_only() and root == paths.DATA/'minute':
         from . import dialogue
         dialogue.refresh(days)

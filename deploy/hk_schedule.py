@@ -45,8 +45,9 @@ COMMANDS = {
 }
 
 
-def week_slots():
+def week_slots(core=False):
     """ISO 星期 → 入口 → 分钟集合。集合消除周任务与交易日任务的重复唤醒。"""
+    daily, weekly = duty.tables(core)
     slots = {weekday: defaultdict(set) for weekday in range(1, 8)}
     for weekday, modes in slots.items():
         modes['backup'].add(22*60 + 45)
@@ -65,14 +66,17 @@ def week_slots():
             modes['pages'].update((17*60+50,21*60+45,22*60+30,23*60+25))
             for hour, minute in WEALTH.values():
                 modes['wealth'].update(hour*60 + minute + delta for delta in RETRIES)
-            for times in duty.DAILY.values():
+            for times in daily.values():
                 for stamp in times:
                     at = time.fromisoformat(stamp)
                     modes['tick'].add(at.hour*60 + at.minute)
             for start, end in ((9*60 + 30, 11*60 + 30), (13*60, 15*60)):
                 modes['tick'].update(range(start, end+1))
                 modes['guard'].update(range(start, end+2))
-    for weekday, stamp in duty.WEEKLY.values():
+        if core:
+            for mode in set(modes) - {'backup','inspect','recover','tick','guard'}:
+                del modes[mode]
+    for weekday, stamp in weekly.values():
         at = time.fromisoformat(stamp)
         slots[weekday+1]['tick'].add(at.hour*60 + at.minute)
     return slots
@@ -86,15 +90,17 @@ def cron_field(values):
     return ','.join(parts)
 
 
-def template():
+def template(core=False):
     lines = ['# 香港正式实例。cron 守护进程使用北京时间，以下为用户 crontab 格式。',
              '# tick/guard 使用 duty 的逐任务非阻塞锁，盘前与财富分别使用 job.lock 和 wealth.lock。',
              '# 休市交易任务跳过。财富每档只在首轮、+5、+12 分钟复核，已有 done 时直接返回。',
              '# 独立观察端在另一台机器每五分钟调用 python -m deploy.observer <SSH别名> --formal。',
              '# 财富回环后台 hk_office.py 由长期服务独立管理。',
              'SHELL=/bin/sh', 'PATH=/usr/bin:/bin', 'TZ=Asia/Shanghai', 'CRON_TZ=Asia/Shanghai']
+    if core:
+        lines[1:5] = ['# 最小自动流程；独立目录需启用 state/core_only_enabled。']
     rows = defaultdict(set)
-    for weekday, modes in week_slots().items():
+    for weekday, modes in week_slots(core).items():
         for mode, slots in modes.items():
             for hour, group in groupby(sorted(slots), key=lambda value: value//60):
                 minutes = tuple(value % 60 for value in group)
@@ -104,6 +110,8 @@ def template():
         fields = f'{cron_field(minutes)} {hour} * * {dow}'
         prefix = ('cd "$HOME/ashare-accept-1215/full-1218" && test -f handover.json && '
                   'test -f state/formal_enabled && test -f state/private_jobs_enabled && ')
+        if core:
+            prefix += 'test -f state/core_only_enabled && '
         # duty 按启动当分钟重新算 due；其他入口仅限其列出的实际时刻，避免延误后补跑旧档。
         if mode not in ('tick','guard'):
             allowed = '|'.join(f'{hour:02d}{minute:02d}' for minute in minutes)
@@ -116,18 +124,18 @@ def template():
     return '\n'.join(lines)
 
 
-def merged_cron(original, *, remove=False):
+def merged_cron(original, *, remove=False, core=False):
     # 隔离试跑按整行精确撤档，保留其他任务的原始字节，不改全局环境。
     keep = b''.join(line for line in original.splitlines(keepends=True) if not line.rstrip().endswith(TAG.encode()))
     if remove:
         return keep
     if keep and not keep.endswith(b'\n'):
         keep += b'\n'
-    return keep + b''.join(line.encode()+b'\n' for line in template().splitlines() if line.endswith(TAG))
+    return keep + b''.join(line.encode()+b'\n' for line in template(core).splitlines() if line.endswith(TAG))
 
 
-def coverage(day):
-    slots = week_slots()[day.isoweekday()]
+def coverage(day, core=False):
+    slots = week_slots(core)[day.isoweekday()]
     session = exchange_calendar.is_session(day)
     events = []
     start = datetime.combine(day, time(), BJ)
@@ -137,7 +145,7 @@ def coverage(day):
             if minute not in times:
                 continue
             if mode in ('tick','guard'):
-                jobs = duty.due(clock, guard=mode=='guard')
+                jobs = duty.due(clock, guard=mode=='guard', core=core)
             elif mode in ('backup','inspect','resources','regime') or session is True:
                 jobs = [mode]
                 if mode=='wealth':
@@ -152,15 +160,16 @@ def coverage(day):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--core',action='store_true',help='只列最小自动流程')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--date', type=date.fromisoformat, help='按北京时间打印计划覆盖 JSON')
     mode.add_argument('--merge', action='store_true', help='从标准输入读取现有 crontab，输出合并稿')
     mode.add_argument('--remove', action='store_true', help='从标准输入读取现有 crontab，输出撤除正式任务后的内容')
     args = parser.parse_args(argv)
     if args.merge or args.remove:
-        sys.stdout.buffer.write(merged_cron(sys.stdin.buffer.read(),remove=args.remove))
+        sys.stdout.buffer.write(merged_cron(sys.stdin.buffer.read(),remove=args.remove,core=args.core))
         return
-    print(json.dumps(coverage(args.date),ensure_ascii=False,indent=2) if args.date else template())
+    print(json.dumps(coverage(args.date,args.core),ensure_ascii=False,indent=2) if args.date else template(args.core))
 
 
 if __name__ == '__main__':
