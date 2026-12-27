@@ -102,6 +102,19 @@ def test_flow_requires_one_source_even_when_the_numbers_look_valid():
     assert zero['value'] == 0 and reconcile(pending, [zero]) == {}
 
 
+def test_absent_visibility_does_not_poison_other_fields_or_imply_zero():
+    unknown = Sample(FLOW, 'sina/flow', None, 0)
+    result = select_field(FLOW, [unknown.source], [unknown], as_of=NOW)
+    assert result['status'] == 'missing_available_at' and result['value'] is None
+    good = Sample(CLOSE, QUOTES[1], NOW, 10.4)
+    price = select_field(CLOSE, QUOTES, [replace(good, source=QUOTES[0], available_at=None, value=10), good], as_of=NOW)
+    assert price['value'] == 10.4 and price['source'] == QUOTES[1]
+    pending = reconcile({}, [result, price])
+    assert len(pending) == 1
+    fixed = select_field(FLOW, [unknown.source], [replace(unknown, available_at=NOW + 1)], as_of=NOW + 1)
+    assert fixed['value'] == 0 and not reconcile(pending, [fixed])
+
+
 def test_replay_deduplicates_and_only_verified_field_recovery_clears():
     missing = select_field(CLOSE, QUOTES, [], as_of=NOW)
     pending = reconcile({}, [missing, missing])

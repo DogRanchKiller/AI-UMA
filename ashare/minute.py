@@ -12,7 +12,7 @@ import time
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 
-from . import bars, board, minute_review, paths, radar, report, sources, user_picks
+from . import bars, board, exchange_calendar, link_router, minute_review, paths, quote_followup, radar, report, sources, user_picks
 from .daily import _write_text
 
 BJ = timezone(timedelta(hours=8))
@@ -115,14 +115,13 @@ def _plan(day, *, scheduled=None):
     source = '当天竞价对照'
     picks = auction
     if not auction.is_file():
-        prev = day - timedelta(days=1)
-        while prev.weekday() >= 5:
-            prev -= timedelta(days=1)
-        prior = paths.day_dir(prev)
-        picks = prior / 'picks.csv'
-        marker = prior / 'published.txt'
-        source = (f'{prev} 四榜' if picks.is_file() and marker.is_file()
-                  and marker.read_text(encoding='utf-8').strip() == '已发布' else '')
+        source = ''
+        if exchange_calendar.is_session(day) and (prev := link_router.previous(str(day))):
+            prior = paths.day_dir(prev)
+            picks = prior / 'picks.csv'
+            marker = prior / 'published.txt'
+            if picks.is_file() and marker.is_file() and marker.read_text(encoding='utf-8').strip() == '已发布':
+                source = f'{prev} 四榜'
     codes = set()
     if source:
         with picks.open(encoding='utf-8-sig', newline='') as f:
@@ -146,6 +145,11 @@ def _plan(day, *, scheduled=None):
         if paths.private_jobs():
             from . import decision_sim
             extra.update(c for c in decision_sim.watch(day) if c not in names or board.tradable_name(names[c] or ''))
+            research = paths.DATA / 'ai_million' / 'research' / f'{day}.json'
+            if (paths.HOME/'million_writer_enabled').is_file() and research.is_file():
+                sealed = json.loads(research.read_bytes())
+                if sealed['status'] == '已有预案' and sealed['target'] == str(day):
+                    extra.update(r['code'] for r in sealed['reports'])
     plan = dict(day=str(day), source=source, codes=sorted(extra) + sorted(codes - extra), extra=len(extra - codes),
                 reconstructed=closing)
     if not closing:
@@ -214,7 +218,9 @@ def _quote(code, lines, received, scheduled):
         issues.append('价量额无效')
     # 盘口缺值不影响报价核对，也不能把缺失的卖单当作零。
     row['name'] = board.clean_name(v[1])
-    for key, i in (('preclose', 4), ('ask', 19), ('ask_volume', 20), ('limit_up', 47), ('low', 34)):
+    row['suspended'] = False
+    for key, i in (('preclose', 4), ('bid', 9), ('bid_volume', 10), ('ask', 19), ('ask_volume', 20),
+                   ('limit_up', 47), ('limit_down', 48), ('low', 34)):
         try:
             value = float(v[i])
         except ValueError:
@@ -229,8 +235,10 @@ def capture(*, clock=None):
     clock = clock or _now
     scheduled = clock().astimezone(BJ).replace(second=0, microsecond=0)
     day, hm = scheduled.date(), scheduled.strftime('%H:%M')
-    if day.weekday() >= 5 or hm not in SLOTS:
+    if hm not in SLOTS or exchange_calendar.is_session(day) is False:
         return '跳过：非采集时段'
+    if day.year not in exchange_calendar.HOLIDAYS:
+        return '跳过：' + exchange_calendar.coverage_warning(day)
     target = paths.DATA / 'minute' / str(day) / 'slots' / f'{scheduled:%H%M}.json'
     if target.is_file():
         return f'{day} {hm} 已留档'
@@ -238,16 +246,31 @@ def capture(*, clock=None):
     if not plan:
         return f'跳过：{day} 本机未确认开市或没有可采代码'
     codes = plan['codes']
-    rows = _collect(codes, scheduled, clock)
+    folder = target.parent.parent
+    i = SLOTS.index(hm)
+    scanning = paths.private_jobs() and (paths.DATA / 'info.csv').is_file()
+    base, items = None, []
+    additions = {'fixed': [], 'rotation': []}
+    # 只提前读已有的冻结分组。首档建基准仍放在固定名单留档之后。
+    if scanning and (folder/'radar-base.json').is_file() and (folder/'radar.json').is_file():
+        try:
+            previous = SLOTS[i-1] if hm not in ('09:30', '13:00') else None
+            through, due = quote_followup.targets(folder, codes, minute=hm, previous=previous)
+            if due:
+                base = radar.prepare(folder, codes, i, BATCH)
+                if base['day'] == str(day):
+                    items, additions = quote_followup.schedule(folder, due, codes, base, SLOTS, i, BATCH)
+        except Exception as exc:
+            _error(scheduled, f'延迟采样名单未生成：{type(exc).__name__} {exc}')
+    rows = _collect(codes + additions['fixed'], scheduled, clock)
+    quotes = {c: rows.pop(c) for c in additions['fixed'] if c in rows}
     slot = dict(day=str(day), minute=hm, source='腾讯', rows=rows)
     _write_text(json.dumps(slot, ensure_ascii=False, allow_nan=False, separators=(',', ':')), target)
-    if paths.private_jobs() and (paths.DATA / 'info.csv').is_file():
+    if scanning:
         try:
-            folder = target.parent.parent
-            i = SLOTS.index(hm)
             added = set(plan.get('scout', {}).get('added', []))
             first = added and not (folder/'radar-base.json').exists()
-            base = radar.prepare(folder, codes, i, BATCH)
+            base = base or radar.prepare(folder, codes, i, BATCH)
             if base and base['day'] == str(day):
                 if first and added.intersection(base['names']):
                     # 保留原轮巡时序。直接重新分组可能挤掉尾组，使原来只需一批的档位变成两批。
@@ -258,9 +281,20 @@ def capture(*, clock=None):
                     radar._save(base, folder/'radar-base.json')
                 if hm >= '13:00':
                     radar.noon(folder, clock)
-                extra = _collect(radar.rotation(base, i), scheduled, clock, rotating=True)
+                extra = _collect(radar.rotation(base, i) + additions['rotation'], scheduled, clock, rotating=True)
+                quotes.update({c: extra.pop(c) for c in additions['rotation'] if c in extra})
                 radar._save(dict(day=str(day), minute=hm, source='腾讯', rows=extra), folder/'radar'/target.name)
+                if items:
+                    try:
+                        quote_followup.save(folder, hm, through, items, quotes | extra)
+                    except Exception as exc:
+                        _error(scheduled, f'延迟报价未留档：{type(exc).__name__} {exc}')
                 radar.update(folder, plan, base, SLOTS[:i+1])
+                if hm == '15:00':
+                    try:
+                        radar._save(quote_followup.replay(folder), folder/'quote-followup.json')
+                    except Exception as exc:
+                        _error(scheduled, f'延迟报价汇总未生成：{type(exc).__name__} {exc}')
         except Exception as exc:
             _error(scheduled, f'主板轮巡或回放失败：{type(exc).__name__} {exc}')
         if scheduled.minute % 15 == 0 and not paths.core_only():
@@ -339,14 +373,20 @@ def _closes(day):
     return closes, '' if closes else '本地快照没有有效收盘价'
 
 
-def _slot(folder, hm):
+def _slot(folder, hm, *, evidence=None):
     path = folder / 'slots' / (hm.replace(':', '') + '.json')
     if not path.is_file():
         return {}, '缺档'
     try:
-        slot = json.loads(path.read_text(encoding='utf-8'))
+        raw = path.read_bytes()
+        slot = json.loads(raw)
         if (isinstance(slot, dict) and slot.get('day') == folder.name and slot.get('minute') == hm
                 and isinstance(slot.get('rows'), dict)):
+            if evidence is not None:
+                from hashlib import sha256
+                if slot.get('source') != '腾讯':
+                    return {}, '报价来源待核'
+                evidence.update(source=slot['source'], revision=sha256(raw).hexdigest())
             return slot['rows'], ''
     except ValueError:
         pass
@@ -508,7 +548,7 @@ def check(day=None, *, now=None):
     """独立日终核对，允许同日收盘文件补齐后重跑；未到最后一档结束时不报缺。"""
     now = (now or _now()).astimezone(BJ)
     day = day or now.date()
-    if day.weekday() >= 5 or day > now.date() or (day == now.date() and now.strftime('%H:%M') <= '15:00'):
+    if not exchange_calendar.is_session(day) or day > now.date() or (day == now.date() and now.strftime('%H:%M') <= '15:00'):
         return None
     folder = paths.DATA / 'minute' / str(day)
     closes, market_issue = _closes(day)

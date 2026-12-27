@@ -290,6 +290,21 @@ def track(day: str, universe: dict, today: date, missed=(), *, archive=None, rec
         result['delay'] = scout_delay.compare(archive, receipts, days, today)
     series = {c: _series(c, r['close'], days) for c, r in universe.items()}
     result['strategies'] = _by_strategy(universe, series)
+    # 单独跟踪主动研究提名，原四榜及原程序候选的对照组沿用当时口径。
+    research = defaultdict(set)
+    for code, stock in universe.items():
+        if not stock.get('research_themes'):
+            continue
+        research['全部提名'].add(code)
+        if stock['origin'] == '四榜外':
+            research['四榜外提名'].add(code)
+        if code in missed:
+            research['明确错过'].add(code)
+        for theme in stock['research_themes']:
+            research[theme].add(code)
+    if research:
+        research['未提名'] = universe.keys() - research['全部提名']
+        result['research'] = {name:{} for name in research}
     sectors = np.array([r['industry'] for r in universe.values()])
     sizes = Counter(sectors)
     lines = {name: [] for name in groups}
@@ -313,6 +328,8 @@ def track(day: str, universe: dict, today: date, missed=(), *, archive=None, rec
         if issue:
             result['summary'].append(f'{label} {issue}')
         fields = [('open', '开'), ('close', '收')] if not i else [('close', '收'), ('net', '模拟净')]
+        for name, codes in research.items():
+            result['research'][name][key] = _stats(codes, points, fields)[0]
         for name, codes in groups.items():
             stats, text = _stats(codes, points, fields)
             result['groups'].setdefault(name, {})[key] = stats

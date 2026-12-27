@@ -1,4 +1,5 @@
 """固定发布档的只读回归样本；不复制源文件。"""
+import pandas as pd
 import pytest
 
 from ashare import finance_long as long
@@ -53,6 +54,26 @@ def test_combined_overlap_is_comparison_only():
     assert frame.tail(3).trading_confirmed.isna().all()
     assert frame.available_at.isna().all() and frame.observed_at.notna().sum() == 3
     assert frame.price_basis.eq('unadjusted').all() and 'adj' not in frame
+    assert joined.decision_rows(frame, '2026-12-17T10:00:00+08:00').empty
+
+
+def test_decision_visibility_is_version_specific_and_does_not_bridge_holes():
+    frame = joined.timeline('sh600000', '2026-12-07', '2026-12-11')
+    with pytest.raises(ValueError, match='时区'):
+        joined.decision_rows(frame, '2026-12-11 15:30')
+    # 只在内存模拟逐日封存时刻，第三行事后修订、第四行迟到。
+    frame['available_at'] = frame['observed_at'] = pd.to_datetime(frame.date + 'T14:30:00+08:00', utc=True)
+    frame.loc[1, 'isST'] = 1
+    frame.loc[2, 'available_at'] = pd.Timestamp('2026-12-11T07:01Z')
+    frame.loc[3, 'observed_at'] = pd.Timestamp('2026-12-11T07:02Z')
+    assert joined.decision_rows(frame, '2026-12-11T06:59:59Z').date.tolist() == ['2026-12-07']
+    seen = joined.decision_rows(frame, '2026-12-11T07:00Z')
+    assert seen.date.tolist() == ['2026-12-07', '2026-12-11'] and not seen.attrs
+    assert not seen.link_previous.any()
+    frame.loc[4, 'preclose'] = frame.loc[3, 'close'] - 0.1
+    late = joined.decision_rows(frame, '2026-12-11T15:02+08:00')
+    assert late.date.tolist() == ['2026-12-07', '2026-12-09', '2026-12-10', '2026-12-11']
+    assert not late.link_previous.iloc[-1]
 
 
 def test_missing_snapshot_is_a_break_not_a_suspension():

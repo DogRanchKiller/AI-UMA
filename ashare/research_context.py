@@ -153,6 +153,14 @@ def _context(day, fetch):
         reports = _reports(listing, day)
     except _ERRORS:
         reports = {}
+    else:
+        # 月底上月 PMI 已滚出首页。次页只补缺项，离线回读仍核对同批原件。
+        if len(reports) < len(_TOPICS) and b'createPageHTML(' in listing:
+            try:
+                earlier, _ = evidence('releases-2.html', _NBS + 'index_1.html')
+                reports = _reports(earlier, day) | reports
+            except _ERRORS:
+                pass
     for key in _TOPICS:
         try:
             item = reports[key]

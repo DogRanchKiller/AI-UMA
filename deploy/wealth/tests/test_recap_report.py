@@ -488,7 +488,7 @@ def test_live_page_is_self_contained_and_main_board_only():
     assert '<title>盘中</title>' in page and 'href="最新.html"' in page and '不是买卖信号' in page
     assert '<script src' not in page and '<link' not in page          # 单个文件，浏览器自己去取数
     assert '</script><b>' not in page and r'\u003c/script>\u003cb>' in page   # 点评里的 </script> 不会提前结束脚本
-    # 只连东财的分时资金、涨停池和腾讯行情、腾讯指数分时；线上版另外只读同目录的 data.json 和 pages.json（都走 fetchBox）
+    # 只连东财的分时资金、涨停池和腾讯行情、腾讯指数分时；线上版另外只读同目录的 data.json、栏目索引和分栏（都走 fetchBox）
     hosts = {'push2.eastmoney.com', 'push2ex.eastmoney.com', 'qt.gtimg.cn', 'web.ifzq.gtimg.cn'}
     assert set(re.findall(r"https://([^/'\"]+)", page)) == hosts and live.SCRIPT.count('fetch(') == 2
     # 两市（上证 + 深证成指）减去科创板（科创综指）、创业板（创业板综）
@@ -499,8 +499,8 @@ def test_live_page_is_self_contained_and_main_board_only():
     site = live.page(online=True)
     assert 'id="gate"' in site and 'id="page-data"' not in site and '最新.html' not in site and 'noindex' in site
     # 线上版的栏目在同一页里切换，其余栏目放进 iframe；本机版的栏目直接链到文件
-    assert 'href="#v=复盘"' in site and 'id="view-f"' in site and "fetchBox('pages.json')" in site
-    # 12-08 起模拟页也放进线上版，和其他栏目一样从 pages.json 取
+    assert 'href="#v=复盘"' in site and 'id="view-f"' in site and "fetchBox('pages-index.json')" in site and 'pages.json' not in site
+    # 12-08 起模拟页也放进线上版，和其他栏目一样按索引取分栏
     assert 'href="#v=模拟"' in site and '模拟.html' not in site
     assert 'href="历史.html"' in page and 'aria-current=page>盘中' in page and 'id="view"' not in page
     # 侧边栏的本页小节；名单表的触发价用腾讯行情里已有的开盘、最低（字段 5、34）判断，不加请求

@@ -29,6 +29,30 @@ def archive(tmp_path, monkeypatch):
     return write
 
 
+@pytest.mark.parametrize('channel', ['slots', 'radar'])
+def test_minute_reader_accepts_old_and_current_depth_rows(archive, channel):
+    archive(channel, '0930')
+    archive(channel, '0931', suspended=False, bid=9.99, bid_volume=120, limit_down=9)
+    archive(channel, '0932', bid=0, bid_volume=0)
+    archive(channel, '0933', suspended=True)
+    archive(channel, '0934', suspended=False, issues=['停牌'])
+    archive(channel, '0935', suspended=False, quote_at='20261216093522')
+    result = intraday.minute_quality(DAY, channel)
+    assert result['valid'] == 3 and result['skipped'] == 0
+    assert result['issues'] == {'停牌': 2, '时点不符': 1}
+    window = inspect_minutes(DAY, '0935')['channels'][channel]
+    assert window['valid_slots'] == 3 and window['latest'] == '09:32'
+    assert window['no_valid_slots'] == ['09:33', '09:34', '09:35']
+
+
+@pytest.mark.parametrize('bad', [dict(suspended='false'), dict(bid=-1), dict(bid_volume=True),
+                                 dict(limit_down=float('inf'))])
+def test_malformed_depth_does_not_count_as_a_quote(archive, bad):
+    archive('slots', '0930', **bad)
+    result = intraday.minute_quality(DAY, 'slots')
+    assert result['valid'] == 0 and result['issues'] == {'字段无效': 1}
+
+
 def test_read_only_expected_files_and_stale_alone(archive, monkeypatch):
     allowed = set()
     for channel in ('slots', 'radar'):

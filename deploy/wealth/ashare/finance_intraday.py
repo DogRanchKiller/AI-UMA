@@ -20,8 +20,9 @@ TREE = Path(__file__).resolve().parents[1]
 DATA = TREE.parents[1] if TREE.parts[-3:] == ('data', 'wt', 'finance-1217') else TREE / 'data'
 FLOW = DATA / 'research/flow_257'
 MINUTES = DATA / 'minute'
+_BID_FIELDS = ('bid', 'bid_volume', 'limit_down')
 _FIELDS = {'collected_at', 'issues', 'quote_at', 'price', 'volume', 'amount', 'name', 'preclose',
-           'ask', 'ask_volume', 'limit_up', 'low', 'reply_count', 'stamps', 'error'}
+           'ask', 'ask_volume', 'limit_up', 'low', 'reply_count', 'stamps', 'error', 'suspended', *_BID_FIELDS}
 _ISSUES = {'缺报价', '回包重码', '截断或错码', '名称不适用', '时间无效', '未来报价', '过期报价',
            '跨分钟回包', '停牌', '价量额无效', '断连', '回包无效'}
 
@@ -197,6 +198,16 @@ def _quote(row, scheduled):
         return None
     if issues:
         return {'issues': issues}
+    if 'suspended' in row:
+        if type(row['suspended']) is not bool:
+            return {'issues': ['字段无效']}
+        if row['suspended']:
+            return {'issues': ['停牌']}
+    for key in _BID_FIELDS:
+        if key in row:
+            v = row[key]
+            if type(v) not in (int, float) or not math.isfinite(v) or v < 0:
+                return {'issues': ['字段无效']}
     try:
         received = datetime.fromisoformat(row['collected_at'])
         stamp = datetime.strptime(row['quote_at'], '%Y%m%d%H%M%S').replace(tzinfo=minute.BJ)

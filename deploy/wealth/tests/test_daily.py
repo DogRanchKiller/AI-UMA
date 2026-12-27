@@ -264,6 +264,14 @@ def test_live_page_carries_list_and_notes(env, monkeypatch):
     daily.add_note('close', '收盘', now=at.replace(hour=15, minute=55))
     daily.add_note('noon', '改过的午休', now=at.replace(hour=11, minute=45))       # 同一时段再写：换掉
     items = _page_data()['notes']['items']
+    assert next(r for r in data['lists'] if r['list'] == 'first')['amount'] == 3e7
+    assert items[0]['seen']['zt'] == 1 and 'seen' not in items[1]
+    pending = paths.day_dir(str(TODAY))/'rebuild_snapshot.pending'
+    pending.touch()
+    with pytest.raises(daily.Skip, match='重算待核'):
+        daily.add_note('close', '重算中', now=at.replace(hour=18))
+    assert daily._notes()['items'] == items
+    pending.unlink()
     assert [(i['slot'], i['at'], i['text']) for i in items] == [('收盘后', '15:55', '收盘'), ('午休', '11:45', '改过的午休')]
     monkeypatch.setattr(sources, 'trade_days', lambda beg, end: [TODAY, TODAY + timedelta(days=1)])
     daily.add_note('noon', '第二天', now=at.replace(hour=11, minute=40) + timedelta(days=1))

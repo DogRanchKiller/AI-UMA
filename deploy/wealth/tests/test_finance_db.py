@@ -60,6 +60,21 @@ def test_history_idempotent_and_rebuild_without_either_database(sample):
     assert db.read_batch()['data']['checks'][0]['flow_comparison'] == 'same'
 
 
+@pytest.mark.parametrize('table', ['quotes', 'flows', 'checks'])
+def test_wrong_batch_view_with_same_shape_is_rejected(sample, table):
+    first, second = sample(-12), sample(21)
+    db.register(first)
+    db.register(second)
+    slot = json.loads((db._CATALOG / 'current.json').read_bytes())['slot']
+    with db.duckdb.connect(str(db._CATALOG / f'{slot}.duckdb'), config=db._CONFIG) as conn:
+        conn.execute(f'CREATE OR REPLACE VIEW b1.{table} AS SELECT * FROM b2.{table}')
+    with pytest.raises(ValueError, match='批次'):
+        db.read_batch(first)
+    assert db.read_batch(second)['data']['checks'][0]['flow_comparison'] == 'same'
+    db.rebuild()
+    assert db.read_batch(first)['data']['checks'][0]['flow_comparison'] == 'opposite'
+
+
 def test_corrupt_archive_blocks_read_and_recovery(sample):
     first, second = sample(1), sample(2)
     db.register(first)

@@ -135,7 +135,9 @@ def _check_state():
 EXTRA_APP = ('README.md','LICENSE','docs/模块.md','docs/RETROSPECTIVE.md','pytest.ini','conftest.py',
              'scripts/*.py','scripts/*.cmd','scripts/*.ps1','scripts/run_background.pyw','tests/*.py','tests/clock_vm.cjs',
              'tests/data/ths_20261204/*.json','tests/data/ths_20261204/*.csv','deploy/*.cron',
-             'deploy/replay_settlement.py')
+             'deploy/replay_settlement.py','deploy/hk_recovery.py','deploy/hk_schedule.py','deploy/hk_probe.py',
+             'deploy/observer.py','deploy/hk_runtime.py','deploy/hk_preopen.py','deploy/recover_hk.py',
+             'deploy/hk_book_proof.py','docs/趋势研究.md','docs/*R[0-9]*.md')
 RESEARCH = ('long-audit/identity','long-audit/indices','long-audit/entries','long-audit/ranks','long-audit/paths',
             'factor-study/quality','factor-study/dividends','factor-study/income','factor-study/lists',
             'factor-study/lots','factor-study/market','factor-study/p0','factor-study/paired','factor-study/panel',
@@ -344,10 +346,25 @@ def verify():
 
 def rebuild():
     """仅对私有隔离副本，离线恢复由原档生成的派生文件。"""
+    _rebuild(archive=False)
+
+
+def _rebuild(*, archive):
     from . import automation, daily_picks, minute, web_radar
     if not paths.private_jobs() or paths.PUSH_ENABLED:
         raise ValueError('仅允许在已启用私有研究的隔离副本重建')
     day = _verify_state()
+    if archive:
+        from .lab.__main__ import refresh, version
+        report = json.loads((paths.DATA/'research/model-lab/latest.json').read_bytes())
+        if report['day'] != day:
+            raise ValueError('封存的模型研究日期与收盘档不符')
+        previous = report['version']
+        del report
+        current = version()
+        if previous != current:
+            print('隔离重算模型',previous,'→',current,flush=True)
+            print(refresh(expected_day=day),flush=True)
     for plan in sorted(paths.DATA.glob('minute/????-??-??/plan.json')):
         if plan.parent.name <= day:
             result = minute.check(date.fromisoformat(plan.parent.name))
@@ -359,7 +376,7 @@ def rebuild():
     web_radar.write(paths.DATA/'minute')
     daily_picks.write()
     _trial_pages()
-    issues = automation._audit(day,False)
+    issues = automation._audit(day,False,archive=archive)
     print(f'{day} 隔离报告已生成，业务待核：'+('、'.join(issues) or '无'))
 
 

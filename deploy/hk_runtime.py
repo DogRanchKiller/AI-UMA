@@ -211,7 +211,7 @@ def publish_brief(day, url):
     if not re.fullmatch('[A-Za-z0-9_-]{70,2000}',blob):
         raise ValueError('简报密文链接无效')
     template = (ROOT/'reader/preopen.html').read_bytes()
-    if hashlib.sha256(template).hexdigest() != 'a52f0093a414b89fd14af24770b2b694bd6749c1ebb407a43835c50f723c0113':
+    if hashlib.sha256(template).hexdigest() != '98b04dc7cc9c01e5d60e6c167d46571044625d4b690193b926ea3019a5c1b521':
         raise ValueError('简报模板待核')
     page = template.replace(b'location.hash.slice(1)',b"'"+blob.encode()+b"'").replace(b'else if(location.hash)openBrief()',b'else openBrief()')
     name = f'b{day:%Y%m%d}.html'
@@ -431,6 +431,28 @@ def send_scout(pre, state, notice):
         pre.deliver_notice(receipt, key, f'{start:%H:%M}市场首选·点开核对时效', url, allowed)
 
 
+def recover(now):
+    from ashare import automation
+    from deploy import hk_recovery
+    finished = False
+    try:
+        result = hk_recovery.run(now)
+        finished = True
+        return result
+    finally:
+        if now.hour*60 + now.minute in hk_recovery.LATE_RECOVERY:
+            automation.night_sync('recover', now, pending_only=not finished)
+
+
+def independent_schedule(mode):
+    selected = os.environ.get('UMA_SCHEDULE') == 'independent'
+    if mode in ('preopen','resources','scout-local') and selected != (FORMAL/'independent_enabled').is_file():
+        raise RuntimeError('独立调度开关和任务入口不一致')
+    if selected and not all((FORMAL/f'{flag}_enabled').is_file() for flag in ('formal','private_jobs','core_only')):
+        raise RuntimeError('独立调度缺少主线开关')
+    return selected
+
+
 def run(mode, args=()):
     sys.path.insert(0,str(ROOT/'app'))
     if mode=='check-handover':
@@ -456,6 +478,7 @@ def run(mode, args=()):
     if mode=='check-formal':
         print(json.dumps(formal_status(),ensure_ascii=False))
         return
+    independent = independent_schedule(mode)
     if mode=='resources':
         os.environ['ASHARE_HOME'] = str(FORMAL)
         from ashare import resource_guard
@@ -467,7 +490,7 @@ def run(mode, args=()):
         notified = root/'alert-state.json'
         checks, details = {'resources':ok}, {'resources':detail}
         marker = FORMAL/'resource_jobs_enabled'
-        if marker.is_file() and NOW.hour >= 2:
+        if not independent and marker.is_file() and NOW.hour >= 2:
             from ashare import exchange_calendar
             day = NOW.date()-timedelta(days=1)
             if (marker.stat().st_mtime < NOW.replace(hour=1,minute=10,second=0,microsecond=0).timestamp()
@@ -494,6 +517,13 @@ def run(mode, args=()):
         os.environ['PATH'] = str(ROOT/'bin')+os.pathsep+os.environ['PATH']
         core = (FORMAL/'core_only_enabled').is_file()
         plan = observer.schedule(NOW,formal=True,core=core)
+        extra = set()
+        if core and (FORMAL/'independent_enabled').is_file():
+            os.environ['ASHARE_HOME'] = str(FORMAL)
+            additions = observer.independent_plan(NOW,FORMAL)
+            plan.update(additions)
+            extra.update(additions)
+            extra.add('resources')
         records = hk_probe.snapshot(plan,lambda: current_home(operational=True))
         checks = observer.assess(NOW,plan,records)
         # 本机自检不能证明外部连通性或校时。
@@ -513,7 +543,7 @@ def run(mode, args=()):
             except Exception as exc:
                 checks['quality'] = False
                 details['quality'] = type(exc).__name__
-        events = observer.record(folder/'incidents.json',NOW,checks,core=core)
+        events = observer.record(folder/'incidents.json',NOW,checks,core=core,extra=extra)
         result = dict(at=NOW.isoformat(),checks={observer.LABELS[k]:v for k,v in checks.items()},plan=plan,details=details,events=events)
         (folder/f'{NOW:%H%M}-inspect.json').write_text(json.dumps(result,ensure_ascii=False),encoding='utf8')
         print(result['at'],[name for name,ok in result['checks'].items() if not ok])
@@ -535,6 +565,19 @@ def run(mode, args=()):
     if not (source/'private_jobs_enabled').is_file():
         raise RuntimeError('未启用独立任务')
     os.environ['ASHARE_HOME']=str(source)
+    million = source == FORMAL and all((source/f'{flag}_enabled').is_file() for flag in ('independent','million_writer'))
+    if mode=='million':
+        if not independent or not million:
+            raise RuntimeError('未接管百万模拟账本')
+        from ashare import ai_million, million_jobs
+        book = ai_million.update(NOW, online=True)
+        evidence = million_jobs.evidence(str(NOW.date()))
+        ai_million._save(source/'data/automation'/str(NOW.date())/'1630-million.json', evidence)
+        from ashare import million_forward
+        million_forward.after_close(book,NOW)
+        if evidence['issues']:
+            raise ValueError('、'.join(evidence['issues']))
+        return
     if mode == 'day-notice':
         if source != FORMAL or not (source/'core_only_enabled').is_file():
             raise RuntimeError('仅正式最小流程允许推送日终状态')
@@ -551,6 +594,31 @@ def run(mode, args=()):
         return send_scout(pre, source, json.load(sys.stdin))
     if mode=='research':
         return research(source)
+    if mode=='scout-local':
+        if (not independent or source != FORMAL or not (source/'scout_local_enabled').is_file()
+                or not (source/'research_jobs_enabled').is_file()):
+            raise RuntimeError('未开启本地初筛')
+        from ashare import exchange_calendar, paths
+        if NOW.strftime('%H:%M') != '20:15' or exchange_calendar.is_session(NOW.date()) is not True or paths.paused(NOW.date()):
+            return
+        from ashare import evo_store, scout
+        day = str(NOW.date())
+        receipt = source/'data/automation'/day/'2015-scout-local.json'
+        if receipt.exists():
+            scan = json.loads(receipt.read_bytes())
+        else:
+            # 初筛与研究分开续办。封存当时使用的行情，重入时不再读变化后的收盘档。
+            local = scout.build(day,query_industry=False)
+            scan = dict(local,at=NOW.isoformat(),ready=bool(local.get('universe')))
+            evo_store.seal(receipt,scan)
+        if not scan.get('ready') or scan.get('day') != day:
+            raise ValueError('本地收盘初筛缺行情')
+        if million and (source/'million_relay_enabled').is_file():
+            from ashare import million_jobs
+            result = million_jobs.research(scan,NOW)
+            if result['status'] not in ('已有预案','主动空仓'):
+                raise RuntimeError(result['status'])
+        return
     if mode=='preopen':
         import fcntl
         sys.path.insert(0,str(PRE))
@@ -558,6 +626,8 @@ def run(mode, args=()):
         pre.STATE,pre.DATA = source,source/'data'
         send = pre.send
         def send_brief(day,text,url):
+            if independent and not pre.independent_notify():
+                raise RuntimeError('独立盘前通知已关闭')
             if url and (source/'publish_enabled').is_file():
                 try:
                     url = publish_brief(day,url)
@@ -566,7 +636,12 @@ def run(mode, args=()):
             return send(day,text,url)
         with (PRE/'job.lock').open('a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            pre.main('morning',deliver=send_brief)
+            if independent:
+                if source != FORMAL:
+                    raise RuntimeError('独立盘前仅使用正式目录')
+                pre.independent_morning(NOW, deliver=send_brief)
+            else:
+                pre.main('morning',deliver=send_brief)
         return
     if mode=='wealth':
         subprocess.run([sys.executable,'-B',str(ROOT/'hk_wealth.py'),'live'],check=True,timeout=600)
@@ -589,16 +664,27 @@ def run(mode, args=()):
                 print(day,ai_relay.scheduled_close(day),flush=True)
         return
     if mode=='recover':
-        from deploy import hk_recovery
         if source != FORMAL:
             raise RuntimeError('仅正式目录允许自动恢复')
-        return hk_recovery.run(NOW)
+        return recover(NOW)
     if mode not in ('tick','guard'):
         raise ValueError(mode)
     jobs = duty.due(NOW,mode=='guard')
     if jobs:
         with ThreadPoolExecutor(len(jobs)) as pool:
             codes = list(pool.map(lambda job:duty.launch(job,NOW), jobs))
+        if 'window' in jobs and not codes[jobs.index('window')] and NOW.strftime('%H:%M') == '09:28':
+            # 竞价补采完成后先锁名单，独立进程使用财富树；失败不以午后账户补写。
+            subprocess.run([sys.executable,'-B',str(ROOT/'hk_wealth.py'),'freeze'],check=True,timeout=85)
+        if (million and 'capture' in jobs and not codes[jobs.index('capture')]
+                and (source/'notify_enabled').is_file() and (source/'million_relay_enabled').is_file()):
+            import fcntl
+            from ashare import million_jobs
+            sys.path.insert(0,str(PRE))
+            import hk_preopen as pre
+            with (ROOT/'million.lock').open('a') as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                million_jobs.monitor(pre,pre.now())
         if (source == FORMAL and 'capture' in jobs and not codes[jobs.index('capture')]
                 and (source/'notify_enabled').is_file() and not (source/'core_only_enabled').is_file()):
             folder = source/'data/minute'/str(NOW.date())

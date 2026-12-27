@@ -25,6 +25,11 @@ def _model_receipt(folder, name, role, answers):
                 or proof['output_sha256'] != collected['answer']):
             return {}, '调用失败、超时或回执与原卷不符'
         info, reason = review_receipts.verify_calls(proof, answers, at)
+        if not reason:
+            info['started'] = datetime.fromisoformat(proof['calls'][0]['started_at'])
+            info['collected'] = datetime.fromisoformat(collected['at'])
+            if info['started'] < datetime.fromisoformat(paper._read(folder/'seal.json')['at']):
+                reason = '调用早于封包'
         for key in ('cost', 'ms'):
             value = proof.get(key)
             info[key] = value if type(value) is int and value >= 0 else None
@@ -55,6 +60,11 @@ def _batch(folder, packets, gaps):
             slot.update(call_matched=not reason, cost=info.get('cost'), ms=info.get('ms'))
             if reason:
                 slot['issues'].append(reason)
+    for name, role in review.ROLES.items():
+        if role == 'challenge' and slots[name]['call_matched']:
+            if any(not slots[k]['call_matched'] or calls[k]['collected'] > calls[name]['started']
+                   for k,v in review.ROLES.items() if v == 'analyst'):
+                slots[name]['issues'].append('反方调用前未核齐独立答卷')
     for a, b in combinations(calls, 2):
         for key, label in [('model', '请求模型重复'), ('actual_model', '实际模型重复'),
                            ('response_id', '响应凭证重复'), ('context_id', '上下文重复')]:

@@ -69,13 +69,13 @@ function show(code) {
     study.href = `AI研究.html#${study.dataset.day}/${code}`;
   }
   const stock = document.getElementById('card-stock');
-  if (stock && document.querySelector('.views a[data-v="个股分析"]')) {
+  if (stock && document.querySelector('.site a[data-v="个股分析"]')) {
     stock.hidden = false;
     stock.dataset.stock = code;
     stock.href = `个股分析.html#${code}`;
   }
   const detail = document.getElementById('card-decision');
-  if (detail && document.querySelector('.views a[data-v="决策"]')) detail.href = `决策.html#overview/${code}`;
+  if (detail && document.querySelector('.site a[data-v="决策"]')) detail.href = `决策.html#overview/${code}`;
   else if (detail) detail.hidden = true;
   document.getElementById('card-name').innerHTML = esc(m.name) + ` <small>${esc(code.slice(2))}${m.ind ? ' · ' + esc(m.ind) : ''}</small>`;
   document.getElementById('card-tags').innerHTML = m.tags.map(t => `<span class="pill">${esc(t)}</span>`).join('');

@@ -44,6 +44,10 @@ def _verify(db, number, key, digest, *, create=False):
     schema = f'b{number}'
     if create:
         db.execute(f'CREATE SCHEMA {schema}')
+    else:
+        views = dict(db.execute('''SELECT view_name, sql FROM duckdb_views()
+                                   WHERE database_name = current_database() AND schema_name = ?''',
+                                [schema]).fetchall())
     data = {}
     for name, layer in _TABLES.items():
         info = manifest['tables'][name]
@@ -51,10 +55,13 @@ def _verify(db, number, key, digest, *, create=False):
         if info['path'] != relative:
             raise ValueError(f'{name} 路径不符')
         view = f'{schema}.{name}'
+        literal = (root / relative).as_posix().replace("'", "''")
+        definition = f"CREATE VIEW {view} AS SELECT * FROM read_parquet('{literal}',"
         if create:
             # CREATE VIEW 不支持绑定文件名；名称只用内部序号和固定表名。
-            literal = (root / relative).as_posix().replace("'", "''")
-            db.execute(f"CREATE VIEW {view} AS SELECT * FROM read_parquet('{literal}', hive_partitioning=false)")
+            db.execute(definition + ' hive_partitioning=false)')
+        elif not views.get(name, '').startswith(definition):
+            raise ValueError(f'{view} 视图与登记批次不符')
         result = db.execute(f'SELECT * FROM {view}')
         columns = [col[0] for col in result.description]
         required = {'day', 'code'} if name == 'checks' else {'day', 'code', 'source'}

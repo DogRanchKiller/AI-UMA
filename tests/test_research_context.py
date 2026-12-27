@@ -56,6 +56,22 @@ def test_offline_as_of_and_integrity(archive, monkeypatch, tmp_path):
     assert context.read('2026-12-17') == []
 
 
+def test_month_end_pmi_on_second_page(archive, tmp_path, monkeypatch):
+    archive[context._NBS] += 'createPageHTML(67, 0, "index", "html");'
+    title = '2026年11月中国采购经理指数运行情况'
+    archive[context._NBS + 'index_1.html'] = f'<a href="./202611/t20261130_3.html" title="{title}">'
+    archive[context._NBS + '202611/t20261130_3.html'] = (
+        f'<meta name="ArticleTitle" content="{title}"><meta name="PubDate" content="2026/11/30 09:30">'
+        '11月份，制造业采购经理指数（PMI）为49.4%，新订单指数为49.4%。')
+    lines = context.collect(DAY)
+    assert '2026-11 制造业 PMI 49.4' in ''.join(lines)
+    monkeypatch.setattr(context.requests, 'get', lambda *a, **kw: pytest.fail('回读联网'))
+    assert context.read(DAY) == lines
+    (tmp_path / 'research-evidence' / DAY / 'context/releases-2.html').write_bytes(b'')
+    text = ''.join(context.read(DAY))
+    assert '制造业 PMI' not in text and 'CPI 同比 -0.2%' in text
+
+
 def test_wrong_day_future_and_unavailable_close(archive, monkeypatch):
     archive[context._SHIBOR] = archive[context._SHIBOR].replace(DAY, '2026-12-17')
     article = context._NBS + '202612/t20261209_1.html'

@@ -63,12 +63,15 @@ def _bar(values):
     return op, high, low, close, int(volume), amount
 
 
-def _daypack(raw, day, *, previous=None, halted=None):
+def _daypack(raw, day, *, previous=None, halted=None, research=False):
     """g4day 的 cod 与 md1 按行号配对，股数和成交额分别为 uint64、double。"""
     stamp = date.fromisoformat(day).strftime('%y%m%d')
     result = {}
     with ZipFile(io.BytesIO(raw)) as archive:
-        for market in ('sh', 'sz'):
+        markets = ['sh', 'sz']
+        if research and any(n.startswith('bj' + stamp) for n in archive.namelist()):
+            markets.append('bj')
+        for market in markets:
             names = [market + stamp + ext for ext in ('.cod', '.md1')]
             if any(archive.namelist().count(n) != 1 for n in names):
                 raise ValueError('日包交易所或日期不符')
@@ -80,7 +83,8 @@ def _daypack(raw, day, *, previous=None, halted=None):
                 if not num.isdigit():
                     continue
                 code = market + num.decode()
-                if not (board.is_main(code) or code.startswith(('sh5', 'sz15'))):
+                if not (board.is_main(code) or code.startswith(('sh5', 'sz15'))
+                        or research and code.startswith(('sh688', 'sh689', 'sz300', 'sz301', 'bj920'))):
                     continue
                 values = struct.unpack_from('<4d12xQ8xd', quotes, i*512+12)
                 if previous is not None:
@@ -553,7 +557,7 @@ def run(day, *, file=None, online=False):
                 d = item['day']
                 if (_instant(d+'T15:00:00+08:00') > stamp or exchange_calendar.is_session(date.fromisoformat(d)) is False):
                     raise ValueError('日包时点异常')
-                rows = _daypack(raw, d)
+                rows = _daypack(raw, d, research=True)
                 if d in packs and packs[d][0] != digest:
                     gaps['daypack_revision'] += 1
                 if d not in packs or stamp > packs[d][3]:
@@ -618,6 +622,11 @@ def run(day, *, file=None, online=False):
     for d, (digest, rows, source, stamp) in sorted(packs.items()):
         try:
             history[d] = dict(_compare(d, rows, cutoff, bao), source=source, sha256=digest, received=stamp.isoformat())
+            if source == 'g4day':
+                # 仅统计能核实的有量日线。旧包可能没有北交所文件。
+                history[d]['research_traded'] = {
+                    prefix: sum(c.startswith(prefix) for c in rows) or None
+                    for prefix in ('sh60', 'sz00', 'sh68', 'sz30', 'bj920')}
         except BAD:
             gaps['daily_reference'] += 1
     for period in {key[1] for key in reports}:

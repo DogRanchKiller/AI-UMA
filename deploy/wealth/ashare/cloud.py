@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import platform
+import re
 import sys
 import tarfile
 import tempfile
@@ -16,7 +17,8 @@ from pathlib import Path
 from . import board, daily, paths
 
 APP = ('requirements.txt', 'ashare/*.py', 'ashare/lab/*.py', 'ashare/assets/*.css', 'ashare/assets/*.js',
-        'ashare/assets/allocation.json', 'ashare/assets/company.json', 'ashare/assets/wealth-push.webmanifest',
+       'ashare/assets/allocation.json', 'ashare/assets/company.json', 'ashare/assets/wealth-push.webmanifest',
+       'ashare/assets/pick_rank.json',
        'deploy/systemd/ashare*.timer', 'deploy/systemd/ashare*.service',
        'docs/双环境运行.md', 'docs/仓位退出对照实验规格.md', 'docs/模拟账户方案-2026-12-07.md',
        'docs/模拟账户实现规格-2026-12-07.md', 'docs/模拟账户变更规格-2026-12-08.md',
@@ -44,15 +46,27 @@ PAPER = ('account.json', 'ledger.json', 'hs300.csv', 'settled.csv', 'corrections
 
 
 def _state_files(personal, *, research=False):
-    from . import backup, brief, local_backup
+    from . import backup, brief, local_backup, overseas
 
     # 只复用业务备份中明确允许迁移的研究类别，分钟和浏览器选择不在其中。
-    allowed = ('decision/', 'income-forward/', 'focus-forward/', 'p0-forward/', 'position_study/',
+    allowed = ('backup-receipts/', 'decision/', 'income-forward/', 'focus-forward/', 'p0-forward/', 'position_study/',
                'automation/????-??-??-noon.txt', 'automation/????-??-??-close.txt',
                'dialogue/close.json', 'dialogue/events/',
                'research/method-study.json', 'research/factor-study/', 'research/model-lab/')
     yield from brief.archives()
     patterns = [*backup.FILES, *STATE, *(p for p in local_backup.PATTERNS if p.startswith(allowed))]
+    patterns.extend(('scorecard/scorecard.json', 'scorecard/成绩单.md'))
+    for path in (paths.DATA/'mainline').glob('*/*'):
+        folder = path.parent.name
+        if folder == 'objects':
+            allowed_name = re.fullmatch(r'[0-9a-f]{64}', path.name)
+        else:
+            allowed_name = re.fullmatch(r'\d{4}-\d\d-\d\d', folder) and re.fullmatch(
+                r'(?:\d{4}|status(?:-\d{12})?|audit|repairs)\.json', path.name)
+        if allowed_name and path.is_file():
+            yield path
+    patterns.extend(f'overseas/{symbol}.csv' for symbol in overseas._MARKETS)
+    patterns.append(f'overseas/{overseas._US_SNAPSHOT}')
     if research:
         patterns.extend(p for p in local_backup.RESEARCH if p.endswith('/scan.json') or
                         p.startswith(('scout-reviews/', 'research-evidence/', 'supplement-close/')))
@@ -128,7 +142,11 @@ def _check_state():
 
 
 EXTRA_APP = ('README.md','LICENSE','docs/模块.md','docs/RETROSPECTIVE.md','pytest.ini','conftest.py',
-             'scripts/*.py','scripts/*.cmd','scripts/*.ps1','tests/*.py','tests/clock_vm.cjs','tests/wealth-push.test.cjs',
+             'scripts/*.py','scripts/*.cmd','scripts/*.ps1','scripts/run_background.pyw','deploy/replay_settlement.py',
+             'deploy/hk_recovery.py','deploy/hk_schedule.py','deploy/hk_probe.py','deploy/observer.py',
+             'deploy/hk_runtime.py','deploy/hk_preopen.py','deploy/recover_hk.py','deploy/hk_book_proof.py',
+             'docs/趋势研究.md','docs/*R[0-9]*.md',
+             'tests/*.py','tests/clock_vm.cjs','tests/wealth-push.test.cjs',
              'tests/data/ths_20261204/*.json','tests/data/ths_20261204/*.csv','deploy/*.cron')
 RESEARCH = ('long-audit/identity','long-audit/indices','long-audit/entries','long-audit/ranks','long-audit/paths',
             'factor-study/quality','factor-study/dividends','factor-study/income','factor-study/lists',
@@ -145,9 +163,10 @@ def _dependencies():
 
 
 def _history_files():
-    for pattern in ('research/model-lab/sources/*/index.json', 'research/model-lab/sources/csrc/????-??-??.pdf',
+    for pattern in ('brief/industry/????-??-??.json','brief/value/????-??-??/*.json','brief/value/????-??-??/latest.txt',
+                    'research/model-lab/sources/*/index.json', 'research/model-lab/sources/csrc/????-??-??.pdf',
                     'research/long-audit/indices/sha256.txt', 'research/factor-study/dividends/gbbq.zip',
-                    'ai-runs/????-??-??/*.receipt.json', 'ai-runs/????-??-??/close-*.json', 'ai-runs/????-??-??/close-*.review'):
+                    'ai-runs/????-??-??/*.receipt.json', 'ai-runs/????-??-??/close-*.json', 'ai-runs/????-??-??/picks.json', 'ai-runs/????-??-??/close-*.review'):
         yield from paths.DATA.glob(pattern)
     for name in RESEARCH:
         for path in (paths.DATA/'research'/name).rglob('*'):
@@ -244,14 +263,14 @@ def _manifest(archive, day, entries):
     print(f'版本 {version}，程序 {len(app)}，业务 {len(entries)-len(app)}')
 
 
-def pack(personal=False, *, release=False):
+def pack(personal=False, *, release=False, research=False):
     data = _check_state()
     folder = paths.DATA / 'cloud'
     folder.mkdir(parents=True, exist_ok=True)
     file = folder / f'ashare-{datetime.now():%Y%m%d-%H%M%S-%f}.tar.gz'
     app = (path for pattern in APP + (EXTRA_APP if release else ()) for path in paths.ROOT.glob(pattern))
     with tempfile.TemporaryDirectory(dir=folder) as work, tarfile.open(file.with_suffix('.partial'), 'x:gz', compresslevel=1) as archive:
-        sources = [('app', paths.ROOT, app), ('state', paths.HOME, _state_files(personal))]
+        sources = [('app', paths.ROOT, app), ('state', paths.HOME, _state_files(personal, research=research))]
         if release:
             sources.extend([('state',paths.HOME,_history_files()),('state',Path(work),_minutes(Path(work)))])
         entries = {}
@@ -323,10 +342,21 @@ def _verify_state():
     return data['day']
 
 
-def _trial_pages():
+def _trial_pages(*, archive_day=None):
     daily.write_history_page(local_only=True)
     # 历史和研究栏目均参与盘中页版本计算，须按重建后的实际内容取摘要。
-    daily.write_local_live(daily._live_payload()[0])
+    data, pages = daily._live_payload()
+    daily._write_hubs(data, pages)
+    daily.write_local_live(data, record=archive_day is None)
+    if archive_day and not (paths.DATA/'brief'/f'{archive_day}.json').exists():
+        from . import brief, sources
+        # 只补隔离副本的派生简报，保留真实生成时间和已有行业原档。
+        batch = data.get('brief')
+        if batch and data['day'] == archive_day:
+            market = sources.saved_table(paths.day_dir(archive_day)/'market.csv', require_date=True)
+            brief.record(dict(batch, changes={}), market, daily._write_text, date.fromisoformat(archive_day))
+            if (paths.DATA/'brief'/f'{archive_day}.json').is_file():
+                print(f'{archive_day} 简报由同日资料离线重建，非事前记录')
 
 
 def verify():
@@ -336,10 +366,25 @@ def verify():
 
 def rebuild():
     """仅对私有隔离副本，离线恢复由原档生成的派生文件。"""
-    from . import automation, minute, web_radar
+    _rebuild(archive=False)
+
+
+def _rebuild(*, archive):
+    from . import automation, daily_picks, minute, web_radar
     if not paths.private_jobs() or paths.PUSH_ENABLED:
         raise ValueError('仅允许在已启用私有研究的隔离副本重建')
     day = _verify_state()
+    if archive:
+        from .lab.__main__ import refresh, version
+        report = json.loads((paths.DATA/'research/model-lab/latest.json').read_bytes())
+        if report['day'] != day:
+            raise ValueError('封存的模型研究日期与收盘档不符')
+        previous = report['version']
+        del report
+        current = version()
+        if previous != current:
+            print('隔离重算模型',previous,'→',current,flush=True)
+            print(refresh(expected_day=day),flush=True)
     for plan in sorted(paths.DATA.glob('minute/????-??-??/plan.json')):
         if plan.parent.name <= day:
             result = minute.check(date.fromisoformat(plan.parent.name))
@@ -349,8 +394,9 @@ def rebuild():
     if not daily.write_factor_page(print) or not daily.write_discover_page(print):
         raise ValueError('研究或发现页面重建失败')
     web_radar.write(paths.DATA/'minute')
-    _trial_pages()
-    issues = automation._audit(day,False)
+    daily_picks.write()
+    _trial_pages(archive_day=day if archive else None)
+    issues = automation._audit(day,False,archive=archive)
     print(f'{day} 隔离报告已生成，业务待核：'+('、'.join(issues) or '无'))
 
 
@@ -361,7 +407,9 @@ def main(argv=None):
     bundle.add_argument('--with-picks', action='store_true', help='另带个人锁定文件、对账记录、自选和分钟存档')
     commands.add_parser('verify', help='在独立试跑目录检查存档、重出历史和盘中页')
     commands.add_parser('rebuild', help='在隔离恢复目录离线重出分钟、消息、研究和自动运行报告')
-    commands.add_parser('release',help='完整私有冷备，含测试、运行版本及非个人分钟历史')
+    release = commands.add_parser('release',help='完整私有冷备，含测试、运行版本及非个人分钟历史')
+    for command in (bundle, release):
+        command.add_argument('--with-research', action='store_true', help='另带扫描、研究证据、事后复盘及研究页')
     recovery = commands.add_parser('restore',help='核对整包及逐文件摘要并还原至新目录')
     recovery.add_argument('file',type=Path)
     recovery.add_argument('target',type=Path)
@@ -369,9 +417,9 @@ def main(argv=None):
     args = p.parse_args(argv)
     try:
         if args.cmd == 'pack':
-            pack(args.with_picks)
+            pack(args.with_picks, research=args.with_research)
         elif args.cmd == 'release':
-            pack(release=True)
+            pack(release=True, research=args.with_research)
         elif args.cmd == 'restore':
             restore(args.file,args.target,args.sha256)
         elif args.cmd == 'rebuild':

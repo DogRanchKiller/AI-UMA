@@ -23,6 +23,7 @@ class Batch:
     issue: str = ''
     rejected: int = 0
     quotes_ok: bool = False
+    label: str = ''
 
     @property
     def count(self):
@@ -50,9 +51,10 @@ def batch(folder, midday, typical):
     if frame is None or frame.empty or not {'name','pct','amount'} <= set(frame):
         return Batch('', pd.DataFrame(), f'{slot}档日期或内容待核' if file.exists() else f'缺{slot}档')
     try:
-        kind = sources.source_kind(sources.saved_source(folder,frame,midday=midday))
+        label = sources.saved_source(folder, frame, midday=midday)
+        kind = sources.source_kind(label)
     except (OSError, ValueError):
-        kind = ''
+        label = kind = ''
     rows = frame.loc[frame.name.fillna('').map(board.tradable_name)].set_index('code')
     net = sources.flow_values(rows, kind)
     amount = pd.to_numeric(rows.amount, errors='coerce')
@@ -66,8 +68,30 @@ def batch(folder, midday, typical):
         issue = f'行情不足 {len(frame)}/{typical}'
     elif kind not in sources.FLOW_NAMES:
         issue = '仅有腾讯行情' if kind == sources.QQ_SOURCE else '资金来源待核'
+    elif midday and 'trade_date' not in frame and not file.with_suffix('.sha256').is_file():
+        issue = '午间档无日期凭据'
     return Batch(sources.FLOW_NAMES.get(kind, '—'), rows, issue, rejected,
-                 quotes_ok=not rows.empty and len(frame) >= .95 * typical)
+                 quotes_ok=not rows.empty and len(frame) >= .95 * typical, label=label)
+
+
+def afternoon(end, first, end_label, first_label):
+    """已核同日同资金口径的午间、收盘快照。比率按午后成交，速度按交易分钟。"""
+    first = first.reindex(end.index)
+    amount = (end.amount - first.amount).round(2)
+    net = (end.net_main - first.net_main).round(2)
+    valid = (first.amount.gt(0) & amount.gt(0) & np.isfinite(amount)
+             & first.net_main.abs().le(first.amount) & net.abs().le(amount))
+    result = pd.DataFrame(index=end.index, columns=['pm_per_minute', 'pm_share', 'pm_price_pct'], dtype=float)
+    # 同为新浪资金也可能换过配套行情，混合批无法确认单股报价归属。
+    if end_label != first_label or end_label not in ('东财', sources.SINA_SOURCE, sources.EM_SINA_SOURCE):
+        return result
+    result['pm_per_minute'] = net.where(valid) / 120
+    result['pm_share'] = net.where(valid) * 100 / amount.where(valid)
+    # 旧午间摘录只有相对昨收涨跌幅。不能直接把两次涨跌幅之差当成午后收益。
+    start, finish = (pd.to_numeric(f.pct, errors='coerce') for f in (first, end))
+    price_ok = start.gt(-100) & finish.gt(-100) & np.isfinite(start) & np.isfinite(finish)
+    result['pm_price_pct'] = 100 * (finish - start).where(price_ok) / (100 + start.where(price_ok))
+    return result
 
 
 @dataclass

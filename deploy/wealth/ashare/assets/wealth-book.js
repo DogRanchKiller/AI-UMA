@@ -1,12 +1,18 @@
 labels.book='资产账本';
 const bookKinds={open:'开账',fill:'快速记成交',statement:'核对交割单',order:'登记委托',cancel:'确认撤单',reject:'确认拒单',
-  dividend:'分红送股',flow:'出入金',mark:'更新估值',reconcile:'期末对账',fee:'费用修正',dispute:'成交差异'};
+  dividend:'分红送股',flow:'出入金',mark:'更新估值',reconcile:'期末对账',fee:'费用修正',dispute:'成交差异',
+  pause:'暂停新增',resume:'恢复新增',reserve:'预留资金',release:'释放预留'};
 const bookButton=(key,text,primary=false)=>`<button type="button" data-book="${key}" class="${primary?'primary':''}">${text}</button>`;
-const bookQty=(code,n)=>data.sampleFunds?.includes(code.slice(2))?(masked?'••••':`${n} 份`):shares(n);
+const bookUnit=code=>data.units?.[code.slice(-6)]||(data.sampleFunds?.includes(code.slice(-6))?'份':'股');
+const bookQty=(code,n)=>masked?'••••':`${n||0} ${bookUnit(code)}`;
 const bookPositions=p=>Object.entries(p).map(([c,n])=>`${esc(c.slice(2))} ${bookQty(c,n)}`).join('、')||'空仓';
 let bookPrefill;
 const ledgerUpdates=typeof BroadcastChannel==='function'?new BroadcastChannel('sample-statement'):null;
 function resumeBook(){
+  if(data?.personalBook){
+    if(!document.hidden&&byId('own')&&!sheet.open) renderOwn('',true);
+    return;
+  }
   if(!document.hidden&&byId('ledger-summary')) renderBook('',null,true);
 }
 if(ledgerUpdates) ledgerUpdates.onmessage=resumeBook;
@@ -14,7 +20,9 @@ window.addEventListener('pageshow',e=>{if(e.persisted) resumeBook()});
 document.addEventListener('visibilitychange',resumeBook);
 
 async function requestBook(payload,file=false){
+  // 只给读取限时。写入超时无法断定是否已入账。
   const res=await fetch(file?'/statement':'/book',{method:'POST',mode:'same-origin',redirect:'error',
+    signal:payload.op==='read'?AbortSignal.timeout(30000):null,
     headers:{'Content-Type':file?'text/csv':'application/json'},body:file?payload:JSON.stringify(payload)});
   if(!res.ok) throw Error('请求失败，请刷新核对账本。');
   const reply=await res.json();
@@ -22,28 +30,37 @@ async function requestBook(payload,file=false){
   return reply;
 }
 
-function bookSummary({state:s,events}){
-  if(!s.version) return block('开立样例账本',`<p>请从第一笔成交之前的现金和持仓开始。仅填写虚构数据。</p>${bookButton('open','填写期初余额',true)}`);
-  const last=s.curve.at(-1);
-  const orders=Object.entries(s.orders).filter(([,o])=>o.remaining).map(([id,o])=>
+function bookOrders(s){
+  return Object.entries(s.orders).filter(([,o])=>o.remaining).map(([id,o])=>
     `<div class="entry" data-order="${esc(id)}">${esc(id)} · ${esc(o.code.slice(2))} ${o.side==='buy'?'买入':'卖出'}
       <p>${o.status} · 余单 ${bookQty(o.code,o.remaining)} · 限价 ${o.price/1000} 元<br>${o.side==='buy'?'占用含剩余预估费用 '+money(o.fee_left):'已冻结 '+bookQty(o.code,o.remaining)+'，未计入现金'}</p>
       <div class="actions">${bookButton('fill','补记成交')}${bookButton('cancel','核对撤单')}</div></div>`).join('');
-  const disputes=events.filter(e=>s.disputes[e.id]).map(e=>`<p>${esc(e.deal||'期末余额')} · ${esc(e.reported?e.difference:`回报 ${money(e.cash)}，${bookPositions(e.positions)}`)}</p>`).join('');
-  const history=events.map((e,i)=>{
+}
+
+function bookHistory({state:s,events}){
+  return events.map((e,i)=>{
     const row=s.history[i];
     return `<div class="entry"><b>${esc(bookKinds[e.kind])} ${esc(e.deal||e.order||'')}</b> · ${e.source==='manual'?'手填':'交割单'}<p>${esc(e.at.replace('T',' '))}${e.code?' · '+esc(e.code):''}</p>
-      ${e.kind==='dispute'?`<p>${esc(e.difference)}</p>`:''}
+      ${e.trade_at?`<p>实际成交 ${esc(e.trade_at.replace('T',' '))}</p>`:''}
+      ${e.kind==='dispute'?`<p>${esc(e.difference||'成交信息与账本不一致')}</p>`:''}
       ${e.qty?`<p>${e.side==='buy'?'买入':'卖出'} ${bookQty(e.code,e.qty)} × ${e.price/1000} 元</p>`:''}
       ${e.fee!=null?`<p>费用 ${e.previous_fee!=null?money(e.previous_fee)+' → ':''}${money(e.fee)}</p>`:''}
       <small>现金 ${money(row.cash)} · ${bookPositions(row.positions)}</small></div>`;
   }).reverse().join('');
+}
+
+function bookSummary({state:s,events}){
+  if(!s.version) return block('开立样例账本',`<p>请从第一笔成交之前的现金和持仓开始。仅填写虚构数据。</p>${bookButton('open','填写期初余额',true)}`);
+  const last=s.curve.at(-1);
+  const orders=bookOrders(s);
+  const disputes=events.filter(e=>s.disputes[e.id]).map(e=>`<p>${esc(e.deal||'期末余额')} · ${esc(e.kind==='dispute'?e.difference||'成交信息与账本不一致':`回报 ${money(e.cash)}，${bookPositions(e.positions)}`)}</p>`).join('');
+  const history=bookHistory({state:s,events});
   return block(`${s.reconciliation} · 第 ${s.version} 版`,
     `<div class="pair"><div>可用现金<strong>${money(s.available)}</strong></div><div>委托占用<strong>${money(s.reserved)}</strong></div></div>
      <p>现金余额 ${money(s.cash)} · 累计费用 ${money(s.fees)}</p>
      ${disputes?'<b>差异未解除，现金与关联可卖量已冻结</b>'+disputes:''}
      <p>持仓 ${bookPositions(s.positions)}<br>上笔流水时可卖 ${bookPositions(s.sellable)}</p>${orders}
-     <div class="actions">${bookButton('fill','快速记成交',true)}${bookButton('file','导入交割单')}${bookButton('reconcile','期末对账')}</div>
+      <div class="actions">${bookButton('fill','快速记成交',true)}${data.privateGate?'':bookButton('file','导入交割单')}${bookButton('reconcile','期末对账')}</div>
      <details><summary>委托、资金和估值</summary><div class="actions">${['order','cancel','reject','flow','dividend','mark'].map(k=>bookButton(k,bookKinds[k])).join('')}</div></details>`)+
     '<div id="book-scenario"></div>'+block(`收益与风险 · ${s.risk}`,`<small>上次估值 ${last.at.replace('T',' ')} · 总资产 ${money(last.equity)}</small>${plot(s.curve.map(p=>p.gain),0,'历次估值收益率')}
       <p>${last.nav==null?'行情不全或有待核差异':`净收益 ${money(last.profit)} · 收益率 ${(last.gain*100).toFixed(3)}% · 回撤 ${(last.drawdown*100).toFixed(3)}%`}</p>`)+
@@ -132,6 +149,7 @@ function scenarioForm({state:s,head,events,scenarios}){
 }
 
 async function renderBook(message='',file,resume=false){
+  if(data.personalBook) return renderOwn(message,resume);
   if(!resume){
     byId('caption').textContent='本机独立样例 · '+(masked?'金额已隐藏':'与计划回放分开记账');
     byId('status').textContent=message;
@@ -144,7 +162,7 @@ async function renderBook(message='',file,resume=false){
     if(!host.isConnected) return;
     if(resume){
       if(host.dataset.head===result.head) return;
-      byId('status').textContent='账本已更新，已重算余额和余单，请重新核对试算。';
+      byId('status').textContent='已重新核对账本和报价。';
     }
     host.dataset.head=result.head;
     host.innerHTML=`<div id="ledger-summary">${bookSummary(result)}</div>`;
@@ -161,8 +179,8 @@ async function renderBook(message='',file,resume=false){
       byId('status').textContent='请先填写期初余额，开账后再补核本次成交。';
     }
     if(result.state.version){
-      scenarioForm(result);
-      reviewForm(result);
+      scenarioForm(result);reviewForm(result);
+      if(data.privateGate) return;
       host.insertAdjacentHTML('afterbegin','<input hidden type="file" id="statement-file" aria-label="选择虚构交割单" accept=".csv,.tsv,.txt"><div id="bill"></div>');
       host.insertAdjacentHTML('beforeend',block('交割单格式',`<p>仅用虚构 CSV 或制表符文本，UTF-8 或 GB18030，最多 500 笔、512 KB。原件只在本机解析。</p>${bookButton('template','下载虚构样例')}`));
       if(file) await readStatement(file);
@@ -172,7 +190,7 @@ async function renderBook(message='',file,resume=false){
 
 async function readStatement(file){
   const host=byId('bill');
-  host.textContent='正在本机核对…';
+  host.textContent='正在核对交割单…';
   host.scrollIntoView({block:'start'});
   if(!file.size||file.size>524288){host.textContent='文件为空或超过 512 KB。';return}
   try{
@@ -189,6 +207,7 @@ async function readStatement(file){
 }
 
 function bookForm(kind,initial={},file){
+  if(data.personalBook&&masked){modal('金额已隐藏','<p>请先显示金额，再核对和记账。</p>');return}
   const field=(name,title,placeholder='',optional=false,mode='text')=>`<label>${title}<input name="${name}" value="${esc(initial[name]||'')}" placeholder="${placeholder}" inputmode="${mode}" ${optional?'':'required'}></label>`;
   const code=field('code','证券代码','6 位代码',false,'numeric');
   const cash=field('cash','现金余额（元）','',false,'decimal');
@@ -202,22 +221,27 @@ function bookForm(kind,initial={},file){
       (isOrder?'':field('order','委托编号（有余单时必填）','无在途委托可留空',true));
   }else if(kind==='open') fields=cash+field('lots','期初持仓（空仓留空）','603926 100 100 1000 10',true)+'<small>代码 数量 可卖数量 总成本（元） 估值单价（元），股票按股、ETF 按份，多笔用英文分号分隔。</small>';
   else if(kind==='cancel'||kind==='reject') fields=order;
+  else if(kind==='reserve') fields=field('amount','预留金额（元）','',false,'decimal')+field('purpose','用途')+field('review_at','复核时间（北京时间）','年-月-日 时:分:秒');
+  else if(kind==='release') fields=field('reserve','预留编号');
+  else if(kind==='pause'||kind==='resume') fields='<small>只影响个人新增风险试算。</small>';
   else if(kind==='dividend') fields=code+field('amount','到账分红（元）')+field('bonus','送股数量（隔日可卖）');
   else if(kind==='reconcile') fields=cash+field('values','全部持仓（空仓留空）','603926 100;002472 200',true)+'<small>代码 数量，股票按股、ETF 按份，多只用英文分号分隔。请先核实全部差异再解除冻结。</small>';
   else fields=(kind==='flow'?field('amount','入金为正，取款为负（元）'):'')+field('values','各持仓估值单价（元）','603926 10;002472 12.03',true)+'<small>代码 单价，多只用英文分号分隔。</small>';
-  modal(bookKinds[kind],`<form id="book-form" class="assistant" autocomplete="off"><p>只填写虚构样例，按北京时间顺序记录。</p>
-    ${field('at','业务时间（精确到秒）','2026-12-16 10:03:00')}${fields}
+  if(data.personalBook) fields=ownFields(kind,initial)??fields;
+  modal(bookKinds[kind],`<form id="book-form" class="assistant" autocomplete="off"><p>${data.personalBook?'个人账本':'只填写虚构样例'}，按北京时间顺序记录。</p>
+    ${data.personalBook?timeField('at',['fill','statement'].includes(kind)?'实际成交时间':'业务时间',initial.at||beijingNow()):field('at','业务时间（精确到秒）','2026-12-16 10:03:00')}${fields}
     <p role="status" id="book-hint"></p><button class="primary">预览变化</button></form>`);
   const form=byId('book-form'),hint=byId('book-hint');
+  if(data.personalBook) ownFormReady(form);
   form.onsubmit=async e=>{
     e.preventDefault();
-    const values={kind,...Object.fromEntries(new FormData(form))};
-    const button=form.querySelector('button');
+    const values=data.personalBook?ownValues(form,kind):{kind,...Object.fromEntries(new FormData(form))};
+    const button=form.querySelector('.primary');
     button.disabled=true;
     try{
       const p=await requestBook({op:'preview',form:values});
       if(!form.isConnected||!sheet.open) return;
-      const lines=Array.from(form.querySelectorAll('label'),label=>`${label.firstChild.textContent}　${esc(label.lastElementChild.value||'—')}`);
+      const lines=Array.from(form.querySelectorAll('label'),label=>`${label.firstChild.textContent}　${esc(label.lastElementChild.value.replace('T',' ')||'—')}`);
       modal(bookKinds[kind],`<div class="assistant"><p>${lines.join('<br>')}</p><b>${esc(p.note)}</b>
         <p>现金变动 ${money(p.change)} · 余额 ${money(p.cash)}<br>可用 ${money(p.available)} · 占用 ${money(p.reserved)}<br>持仓 ${bookPositions(p.positions)}</p>
         <p role="status" id="book-result"></p><div class="actions"><button class="primary" id="book-confirm">${p.action}</button><button id="book-edit">返回更正</button></div></div>`);
@@ -229,7 +253,7 @@ function bookForm(kind,initial={},file){
         try{
           const saved=await requestBook({op:'confirm',form:values,signature:p.signature,confirmed:true});
           ledgerUpdates?.postMessage('changed');
-          if(!confirm.isConnected||view!=='book') return;
+          if(!confirm.isConnected||view!=='book'&&!data.personalBook) return;
           sheet.close();
           await renderBook(`${saved.result} · 第 ${saved.version} 版`,file);
         }catch(e){result.textContent=e.message;edit.disabled=false}
@@ -250,7 +274,9 @@ document.addEventListener('click',({target})=>{
     if(sheet.open) sheet.close();
     location.hash='book';return;
   }
+  if(target.dataset.release) return bookForm('release',{reserve:target.dataset.release});
   const key=target.dataset.book;
+  if(key==='refresh') return renderBook();
   if(!key||target.closest('[data-order]')) return;
   if(key==='file') byId('statement-file').click();
   else if(key==='clear') renderBook();

@@ -1,3 +1,4 @@
+import hashlib
 import json
 from datetime import datetime
 
@@ -9,6 +10,23 @@ from ashare import decision_feed as feed, strategy_review, daily, discover
 
 DAY = '2026-12-11'
 CODE = 'sh600356'
+
+
+def test_trial_requires_matching_source_and_complete_added_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(feed.paths, 'DATA', tmp_path)
+    base = tmp_path/'decision'/f'{DAY}.json'
+    trial = base.parent/'trials'/base.name
+    daily._write_text(json.dumps(dict(day=DAY, updated=DAY+'T20:49')), base)
+    packet = dict(day=DAY, updated='2026-12-14T19:00', srcHash=hashlib.sha256(base.read_bytes()).hexdigest(),
+                  reports={CODE: {}}, quotes={CODE: {}}, news={CODE: dict(rows=[])})
+    for delta in ({'quotes': {}}, {'reports': {CODE: None}}, {'news': [CODE]}, {'updated': None}):
+        daily._write_text(json.dumps(packet | delta), trial)
+        assert feed.trial_feed(DAY, {CODE}) is None
+    daily._write_text(json.dumps(packet), trial)
+    assert feed.trial_feed(DAY, {CODE}) == packet
+    assert feed.trial_feed(DAY, {CODE, 'sh600001'}) is None
+    base.write_bytes(base.read_bytes() + b' ')
+    assert feed.trial_feed(DAY, {CODE}) is None
 
 
 def test_late_nav_preserves_history_and_supplements_only_missing_dates(monkeypatch):

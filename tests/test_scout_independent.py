@@ -76,7 +76,9 @@ def test_daily_feed_seals_when_d1_stops_at_gap(market, monkeypatch):
         return dict(day=DAY, stocks={}, simulation=dict(plan=dict(day=DAY, target=TARGET, rows=[]),
                                                        issue=check['issue'], sessions=1))
 
-    monkeypatch.setattr(web_decision, 'build', preview)
+    monkeypatch.setattr(feed, 'settle', preview)
+    monkeypatch.setattr(feed, 'research', lambda *_: None)
+    monkeypatch.setattr(web_decision, 'build_from_settlement', lambda data, settled: settled)
     with monkeypatch.context() as patch:
         patch.setattr(feed, 'refresh', lambda *_: feed.read(DAY))
         feed.main()

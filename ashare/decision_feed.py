@@ -40,8 +40,11 @@ def trial_feed(day, added):
     folder = paths.DATA / 'decision'
     try:
         data = json.loads((folder / 'trials' / f'{day}.json').read_text(encoding='utf-8'))
-        if (data['day'] == day and data['srcHash'] == hashlib.sha256((folder / f'{day}.json').read_bytes()).hexdigest()
-                and all(set(data[k]) == added for k in ('quotes', 'news', 'reports'))):
+        if (data['day'] == day and batch_time(data['updated'])
+                and data['srcHash'] == hashlib.sha256((folder / f'{day}.json').read_bytes()).hexdigest()
+                and all(isinstance(data[k], dict) and data[k].keys() == added
+                        and all(isinstance(v, dict) for v in data[k].values())
+                        for k in ('quotes', 'news', 'reports'))):
             return data
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -429,6 +432,52 @@ def refresh(data, log):
     return cache
 
 
+def settle(data, *, update=False):
+    """从发现截面和本地补数准备 D1，默认只读。写账和封存条件由 report 判断。"""
+    from . import decision_auto, decision_sim, evidence
+
+    source = data['desk']
+    day = source['day']
+    market = data['market'][day]
+    if not source['stocks'] or day not in data['dates']:
+        raise ValueError('缺少同日主板数据')
+    end = data['dates'].index(day) + 1
+    stocks = {}
+    for code, quote in source['stocks'].items():
+        series = data['price'].get(code, [])[:end]
+        stocks[code] = dict(quote, series=series, lists=market['lists'].get(code, '' if market['complete'] else None))
+    feed = read(day)
+    candidates = list(market['lists'])
+    flows = evidence.flows(day)
+    extra = decision_sim.sealed_extra(day, candidates)
+    if extra is None:
+        extra = decision_auto.shortlist(data, flows)
+    quotes = feed.pop('quotes')
+    feed['values'] = {c: multiples(stocks[c]['close'], quotes.get(c, {}), feed['reports'].get(c, {}))
+                      for c in set(candidates + extra) | quotes.keys() | feed['reports'].keys() if c in stocks}
+    funds = allocation.build(day)
+    extend_funds(funds, feed.pop('funds'))
+    feed['complete'] = market['complete']
+    summary = evidence._summary(day) or {}
+    result = dict(day=day, stocks=stocks, recap={k: summary.get(k) for k in ('mood', 'zt', 'zb', 'dt')},
+                  breadth=source['breadth'], candidates=candidates, extra=extra, feed=feed,
+                  fallback=day != data['dates'][-1], flows=flows, allocation=funds)
+    result['simulation'] = decision_sim.report(dict(result, overhead=source['overhead']), update=update)
+    return result
+
+
+def research(data, settled):
+    """八类研究只用原批名单和预案，补查重筛的新增股票不在研究范围内。"""
+    from . import strategy_review
+
+    end = data['dates'].index(settled['day']) + 1
+    try:
+        return strategy_review.build(dict(settled, dates=data['dates'][:end]))
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
+        from . import daily
+        daily.log(f'自动研究记录未生成 {type(exc).__name__} {str(exc)[:120]}')
+
+
 def _seal_scan(day, log, data=None):
     from . import scout_archive
     if paths.HOME == paths.ROOT or not paths.research_jobs():
@@ -461,7 +510,7 @@ def _seal_scan(day, log, data=None):
 
 
 def main():
-    from . import daily, discover, method_study, web_decision
+    from . import daily, discover
 
     if not paths.private_jobs():
         raise RuntimeError('此目录未启用决策补数')
@@ -470,6 +519,7 @@ def main():
         return
     try:
         if sys.argv[1:] == ['weekly']:
+            from . import method_study
             from .resource_guard import heavy
             with heavy('methods'):
                 method_study.main()
@@ -503,17 +553,23 @@ def main():
                     daily.log(f"D1 上次结算 {check['last_book'] or '未见'}，{check['issue']}，独立扫描今日市场")
                     _seal_scan(day, daily.log, data)
                     independent = True
-        study = web_decision.build(data, update=not independent and sys.argv[1:] in ([], ['settle']))
-        sim = study['simulation']
+        save_research = sys.argv[1:] in ([], ['settle'])
+        settled = settle(data, update=save_research and not independent)
+        sim = settled['simulation']
         plan = sim['plan']
         daily.log(f"D1 {plan['day']} → {plan['target']} {sim['issue'] or plan.get('sealed', '预览')}，"
                   f"预案 {sum(bool(r['qty']) for r in plan['rows'])} 笔，已结算 {sim['sessions']} 日")
+        # 巡检会对缺失的八类研究重跑 settle，不能让出页失败留下这个缺口。
+        if save_research:
+            from . import strategy_review
+            settled['autoResearch'] = research(data, settled)
+            strategy_review.save(settled)
+
+        from . import web_decision
+        study = web_decision.build_from_settlement(data, settled)
         daily._write_text(web_decision.page(study), paths.REPORTS / '决策.html')
         daily._write_text(web_decision.markdown(study), paths.REPORTS / '决策.md')
         stock_ready = bool(study['stocks']) and daily.write_stock_page(data, daily.log, study)
-        if sys.argv[1:] in ([], ['settle']):
-            from . import strategy_review
-            strategy_review.save(study)
     except Exception as exc:
         daily.log(f'决策更新失败：{type(exc).__name__} {str(exc)[:120]}')
         raise

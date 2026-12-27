@@ -26,6 +26,72 @@ S, T, U, V = '2026-12-14', '2026-12-15', '2026-12-16', '2026-12-17'
 A, B, C, D, E, F = [f'sh60000{i}' for i in range(1, 7)]
 
 
+def test_comparison_reads_only_named_accounts_in_cents(tmp_path, monkeypatch):
+    from ashare import decision_sim, paper
+
+    root = tmp_path/'data'
+    for name, folder, day, value in [('A1', 'paper', S, 20001.10), ('A2', 'paper-a2', T, 19800.01)]:
+        write(root/folder/'ledger.json', dict(account=dict(id=name, capital=20000), last_settled=day,
+              days=[day], agent=dict(equity=[value])))
+    write(root/'paper/corrections.csv', f'day,now\n{S},20001.21\n{S},20001.22\n')
+    d1 = root/'decision/D1'
+    write(d1/'plans'/f'{U}.json', dict(day=T, target=U, version=2, sealed=T+'T20:50+08:00', rows=[]))
+    write(d1/'book'/f'{U}.json', dict(day=U, account=dict(cash=2020000, positions={}),
+          equity=2020000, realized=20000, trades=[], planned=True))
+    before = hashes(root)
+    monkeypatch.setattr(paths, 'DATA', tmp_path/'other')
+    monkeypatch.setattr(paths, 'PAPER', tmp_path/'other/paper')
+    for mod, name in [(paper, 'settle'), (paper, 'order'), (paper, 'simulate'), (decision_sim, 'report'),
+                      (decision_sim, '_ledger'), (decision_sim, '_execute')]:
+        monkeypatch.setattr(mod, name, lambda *a, **kw: pytest.fail('只读对照不得重演'))
+    original = type(root).open
+
+    def check_open(path, mode='r', *args, **kwargs):
+        assert path.relative_to(root) in before and mode in ('r', 'rb')
+        return original(path, mode, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(type(root), 'open', check_open)
+        rows = scorecard.comparison_accounts(root)
+    assert hashes(root) == before
+    assert rows == [dict(account=name, day=day, equity=equity, total_return=rate, status='已结算', reason='')
+                    for name, day, equity, rate in [('A1', S, 2000122, .000061), ('A2', T, 1980001, -.0099995),
+                                                     ('D1', U, 2020000, .01)]]
+
+
+def test_comparison_gaps_do_not_reuse_previous_equity(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromisoformat(U+'T15:00+08:00').astimezone(tz)
+
+    monkeypatch.setattr(scorecard, 'datetime', Clock)
+    root = tmp_path/'missing'
+    assert all(r['equity'] is r['day'] is r['total_return'] is None and r['reason']
+               for r in scorecard.comparison_accounts(root))
+    assert not root.exists()
+    write(root/'paper/ledger.json', '{')
+    write(root/'paper-a2/ledger.json', dict(account=dict(id='A2', capital=20000), days=[S], agent=dict(equity=[20000])))
+    d1 = root/'decision/D1'
+    page = d1/'book'/f'{U}.json'
+    book = dict(day=U, account=dict(cash=2000000, positions={}), equity=2000000, realized=0, trades=[])
+    write(page, book)
+    write(d1/'plans'/f'{V}.json', dict(day=U, target=V, version=2, sealed=U+'T20:50+08:00', rows=[]))
+    a1, a2, current = scorecard.comparison_accounts(root)
+    assert a1['equity'] is None and '格式' in a1['reason']
+    assert a2['total_return'] == current['total_return'] == 0 and current['day'] == U
+    for change, reason in [({'paused': T}, '停采'), ({'equity': None}, '估值'), ({'planned': True}, '缺原封存预案')]:
+        write(page, book | change)
+        d = scorecard.comparison_accounts(root)[2]
+        assert d['day'] == U and d['equity'] is d['total_return'] is None and reason in d['reason']
+    write(page, book)
+    write(d1/'plans'/f'{T}.json', dict(day=S, target=T, version=2, sealed=S+'T20:50+08:00', rows=[]))
+    assert scorecard.comparison_accounts(root)[2] == dict(account='D1', day=T, equity=None, total_return=None,
+                                                         status='未结算', reason='到期预案缺账页')
+
+
 def paper_order(root, day, top, buys):
     pack = root/'inputs'/day
     files = {name:write(pack/name, text) for name, text in [

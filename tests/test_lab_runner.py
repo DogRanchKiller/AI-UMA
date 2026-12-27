@@ -34,8 +34,10 @@ def test_feed_after_success_runs_offline_stages_and_isolates_research_failure(tm
     monkeypatch.setattr(lab.paper, '_now', lambda: datetime.fromisoformat(day+'T16:35:00+08:00'))
     monkeypatch.setattr(decision_feed, 'refresh', lambda data, log: {})
     plan = {'day': day, 'target': '2026-12-17', 'rows': []}
-    monkeypatch.setattr(web_decision, 'build', lambda data, update: {'day': day, 'stocks': {},
+    monkeypatch.setattr(decision_feed, 'settle', lambda data, update: {'day': day, 'stocks': {},
         'simulation': {'plan': plan, 'issue': '', 'sessions': 0}})
+    monkeypatch.setattr(decision_feed, 'research', lambda *_: None)
+    monkeypatch.setattr(web_decision, 'build_from_settlement', lambda data, settled: settled)
     monkeypatch.setattr(web_decision, 'markdown', lambda _: '决策已生成')
     decision_feed.main()
     assert log[-1].startswith('模型研究 '), log

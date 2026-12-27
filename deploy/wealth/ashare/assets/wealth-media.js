@@ -1,6 +1,6 @@
 let mediaJob;
 function preview(){
-  const local=location.hostname==='127.0.0.1'&&location.protocol==='http:';
+  const local=!data.privateGate&&location.hostname==='127.0.0.1'&&location.protocol==='http:';
   return `<h3>核对单笔成交</h3>
     ${local?`<small>仅用脱敏样例。文件只在本机识别，不保存原件。</small>
     <div class="actions"><button id="choose-image">选截图</button><button id="choose-audio">选录音</button><button id="record">开始录音</button></div>
@@ -17,8 +17,9 @@ function preview(){
     </div><p role="status" id="review"></p>
     <div class="actions"><button class="primary" id="review-fields">核对字段</button><button type="button" id="edit-fields" hidden>返回更正</button><button type="button" id="clear-media">清空</button></div>
     <small>仅本页确认，不入账。离开后清空。</small>
-    ${data.ledger?'<div class="actions"><button type="button" id="book-prefill" class="primary" hidden>带入样例账本</button></div>':''}</form>
-    <details><summary>试用内置样例</summary><label>虚构成交<select id="sample"><option value="">选择样例</option>${data.media.map((r,i)=>`<option value="${i}">${r.file.endsWith('wav')?'语音':'截图'} ${esc(r.file.slice(0,2))} · 部分成交</option>`).join('')}</select></label></details>`;
+    ${data.ledger?`<div class="actions"><button type="button" id="book-prefill" class="primary" hidden>${data.personalBook?'带入个人账本核对':'带入样例账本'}</button></div>`:''}</form>
+    ${data.personalBook?'':`
+    <details><summary>试用内置样例</summary><label>虚构成交<select id="sample"><option value="">选择样例</option>${data.media.map((r,i)=>`<option value="${i}">${r.file.endsWith('wav')?'语音':'截图'} ${esc(r.file.slice(0,2))} · 部分成交</option>`).join('')}</select></label></details>`}`;
 }
 function lockFields(locked){
   for(const el of byId('candidate').querySelectorAll('input,select')) el.disabled=locked;
@@ -46,7 +47,7 @@ function reviewMedia(form){
     byId('review').textContent='成交价须大于零。';
     form.elements.price.focus();return;
   }
-  byId('review').textContent=`${f.code} · ${f.side} ${f.qty} 股 · ${f.price} 元`;
+  byId('review').textContent=`${f.code} · ${f.side} ${f.qty} ${typeof bookUnit==='function'?bookUnit(f.code):'股'} · ${f.price} 元`;
   byId('media-state').textContent='请与原始成交回报逐项核对。';
   lockFields(true);
   button.textContent='确认本次记录';
@@ -67,7 +68,7 @@ function resetMedia(message,fields={}){
   const form=byId('candidate');
   for(const el of form.querySelectorAll('input,select')) el.value=fields[el.name]||'';
   if(byId('record')) byId('record').textContent='开始录音';
-  byId('sample').value='';
+  if(byId('sample')) byId('sample').value='';
   byId('media-state').textContent=message;
 }
 function showFields(fields,source,voice=false){

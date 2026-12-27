@@ -49,3 +49,15 @@ dialog{margin:auto 0 0;width:100%;border-radius:18px 18px 0 0;padding-bottom:cal
 @media(max-width:480px){main{padding-top:10px}header{gap:6px}header h1{font-size:21px}.block{padding:12px 14px;margin:10px 0}.actions{gap:6px}.actions button{font-size:14px}.pair strong{font-size:20px}.pair>div:first-child strong{font-size:23px}}
 .budget-mode{margin:12px 0 16px;background:var(--fill2);border-radius:var(--r2)}
 .budget-mode button[aria-pressed=true]{color:var(--on-pri);background:var(--pri)}
+.desk{display:grid;grid-template:"a" "n" "h"/minmax(0,1fr)}.desk-a{grid-area:a}.desk-n{grid-area:n}.desk-h{grid-area:h}
+@media(min-width:1060px){.desk{grid-template:"a n" auto "h n" 1fr/minmax(0,1fr) minmax(0,1fr);column-gap:16px}}
+.block.alert{background:var(--mid-bg)}.block>h2:empty{display:none}.block h2 small{display:inline;margin-left:6px;font-weight:400}
+.plan summary{display:flex;align-items:center;justify-content:space-between;gap:12px;color:var(--text);list-style:none;min-height:46px;padding:6px 0}
+.plan summary::-webkit-details-marker{display:none}.plan summary::after{content:'›';color:var(--text2)}.plan[open] summary::after{transform:rotate(90deg)}
+.plan summary>span{flex:1;min-width:0}.plan summary>small{flex:none}.plan summary b,.plan summary strong,.plan summary span small{display:block}.plan summary strong{font-size:14px;font-weight:400;color:var(--text2)}
+.plan summary strong.act{font-weight:600;color:var(--text)}.plan summary .gain{flex:none;text-align:right}.plan ul{margin:4px 0 8px;padding-left:20px;font-size:14px}
+.line>span small{display:block}header a[aria-current=page]{font-weight:600}
+.held-row{margin:12px 0;padding:10px 12px;border:1px solid var(--line);border-radius:var(--r2);min-width:0}.held-row legend{padding:0 4px;font-size:14px}.held-row button{justify-self:start;align-self:end}
+.trouble{color:var(--mid)}.line.digest{min-height:46px;cursor:default}
+.versus{width:100%;border-collapse:collapse;font-size:15px}.versus :is(th,td){padding:9px 0;text-align:right;font-weight:400;border-top:1px solid var(--line)}
+.versus th:first-child{text-align:left}.versus tbody th{font-weight:600}.versus thead th{border:0;font-size:13px;color:var(--text2)}.versus small{display:block;font-weight:400}

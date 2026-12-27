@@ -4,7 +4,7 @@ import json
 import re
 import subprocess
 
-from . import (automation, backup, daily, day_seal, deadlines, decision_feed, duty, exchange_calendar, flow_audit,
+from . import (automation, backup, daily, day_seal, deadlines, decision_feed, duty, evo_store, exchange_calendar, flow_audit,
                 paths, run_status, scorecard, sim_review, sources)
 
 EXTRA_SOURCES = {'每日精选', '三日模型', '五日模型', 'R21', '盲评', '因子', '首页行业', 'P0', '回踩', '策略进化'}
@@ -37,6 +37,11 @@ def books(day):
         previous = automation._read(prior) if prior else {}
         ok = not prior or (sim_review.balanced(previous, prior.stem) and not previous['account']['positions'])
         detail = '未见当日预案，无待结算指令或持仓，非主动空仓' if ok else '无当日预案，前账或持仓估值待核'
+    if ok:
+        missing = min((p.stem for p in (root/'plans').glob('????-??-??.json')
+                       if p.stem < day and not (root/'book'/p.name).is_file()), default=None)
+        if missing:
+            ok, detail = False, f'{missing} 有预案但缺账页，结算待核'
     checks['D1'] = ok, detail
     return checks
 
@@ -87,12 +92,37 @@ def _latest(folder):
 
 
 def _streak(day, checks):
-    if not all(checks[key]['ok'] for key in ('收盘原件','封存','结算','成绩单')):
+    million = '百万模拟' in checks
+    if (million and not checks['百万模拟']['ok']) or not all(checks[key]['ok'] for key in ('收盘原件','封存','结算','成绩单')):
         return 0
     prior = date.fromisoformat(day) - timedelta(days=1)
-    while exchange_calendar.is_session(prior) is False or paths.paused(prior):
+    while exchange_calendar.is_session(prior) is False or (not million and paths.paused(prior)):
         prior -= timedelta(days=1)
-    return 1 + _latest(paths.DATA/'mainline'/str(prior)).get('streak', 0)
+    previous = _latest(paths.DATA/'mainline'/str(prior))
+    if not million and '百万模拟' in previous.get('checks', {}):
+        return 1
+    if million and (not exchange_calendar.is_session(prior) or paths.paused(prior)
+                    or not previous.get('checks', {}).get('百万模拟', {}).get('ok')):
+        return 1
+    return 1 + previous.get('streak', 0)
+
+
+def minute_summary(day):
+    from .minute import SLOTS
+    result = automation._read(paths.DATA/'minute'/day/'check.json')
+    valid, expected = result.get('valid'), result.get('expected')
+    missing = result.get('missing_slots')
+    if (result.get('day') != day or type(valid) is not int or type(expected) is not int
+            or not 0 <= valid <= expected or not expected or not isinstance(missing, list)
+            or not all(hm in SLOTS for hm in missing) or len(set(missing)) != len(missing)):
+        return '缺分钟核对结果，有效报价占比待核'
+    note = (f'已采 {len(SLOTS)-len(missing)}/{len(SLOTS)} 档，重点股有效报价 '
+            f'{valid:,}/{expected:,}（{valid/expected:.2%}）')
+    if missing:
+        note += '，缺档 ' + '、'.join(missing[:5]) + (' 等' if len(missing) > 5 else '')
+    if result.get('market_issue'):
+        note += '，收盘对照待核'
+    return note
 
 
 def inspect(day):
@@ -123,27 +153,31 @@ def inspect(day):
         issue = deadlines.order_status(day, name)
         record = automation._read(paths.DATA/root/'orders'/f'{day}.json')
         orders[name] = issue or ('主动空仓' if record['order']['action'] == 'none' else '有单')
-    check('交单', all(v in ('主动空仓','有单') for v in orders.values()),
-          '；'.join(f'{k} {v}' for k,v in orders.items()), '缺次日模拟指令', '19:00 后不能补交')
+    submitted = all(v in ('主动空仓','有单') for v in orders.values())
+    if orders['A2'] == '主动空仓' and automation._read(paths.DATA/'paper-a2/inputs'/day/'state.json').get('positions'):
+        orders['A2'] = '无新委托，仍有持仓'
+    check('交单', submitted, '；'.join(f'{k} {v}' for k,v in orders.items()), '缺次日模拟指令', '19:00 后不能补交')
     ledger = books(day)
     check('结算', all(ok for ok,_ in ledger.values()), '；'.join(f'{k} {v}' for k,(_,v) in ledger.items()),
           '模拟权益待核', '原件齐后可重核')
     check('次日预案', *next_plan(day), 'D1 缺次日依据', '当晚可补，过期不补录')
     extras = {}
     check('成绩单', *card_check(day, extras=extras), '对照或结论不完整', '可按原账重算，失败保留上期')
+    if (paths.HOME/'million_writer_enabled').is_file():
+        from . import million_jobs
+        proof = million_jobs.evidence(day)
+        check('百万模拟', not proof['issues'], '、'.join(proof['issues']) or proof['delivery'],
+              '模拟成绩或运行证据待核', '核验预案、受理回执、收盘价及日结')
     missing = [key for key,row in checks.items() if not row['ok']]
     status = '失败' if {'收盘原件','结算'}.intersection(missing) else '部分缺失' if missing else '正常'
-    minute = automation._read(paths.DATA/'minute'/day/'check.json')
     for job in ('noon','comment',*duty.FORWARD):
         receipts = (paths.DATA/'automation'/day).glob(f'????-{job}.json')
         extras[job] = '已完成' if any(automation._read(f).get('code') == 0 for f in receipts) else '缺成功回执'
     picks = automation._read(paths.DATA/'ai-runs'/day/'picks.json')
     packet = picks.get('packet')
     extras['每日精选'] = '已留档' if isinstance(packet,dict) and packet.get('date') == day else '缺当日精选'
-    note = (f"有效报价 {minute.get('valid','—')}/{minute.get('expected','—')}，缺档 {minute.get('missing_slots',[])}"
-            if minute else '缺分钟核对结果，错过窗口不能恢复')
     return dict(day=day, status=status, missing=missing, checks=checks, streak=_streak(day, checks),
-                extras=extras, minute=note)
+                extras=extras, minute=minute_summary(day))
 
 
 def repair(now, attempt):
@@ -186,13 +220,25 @@ def notice(state):
             detail = detail[:NOTICE_DETAIL-1]+'等'
         missing.append(f'{key}：{detail}')
     rows = [['总状态', state['status']], ['缺口', '；'.join(missing) or '无']]
+    if state.get('minute'):
+        rows.append(['盘中采集', state['minute']])
     try:
         md = (folder/'成绩单.md').read_text(encoding='utf8')
-        valid = bool(card) and md == scorecard._markdown(card)
+        valid = bool(card) and (md == scorecard._markdown(card) or md == scorecard._markdown(card, legacy=True))
     except scorecard.BAD_INPUT:
         valid = False
     if valid:
-        equity = '、'.join(f"{k} {scorecard._money(card['accounts'][k].get('equity'))}" for k in scorecard.ACCOUNTS)
+        accounts = card['accounts']
+        simple = scorecard.is_simple_card(card)
+        amounts = []
+        for name in scorecard.ACCOUNTS:
+            account = accounts.get(name) or {}
+            if simple:
+                text = scorecard._money(account['equity'])
+            else:
+                _, text = scorecard.equity_text(account, card['through'])
+            amounts.append(f'{name} {text}')
+        equity = '、'.join(amounts)
         rows.append(['模拟权益（元）', equity])
         conclusion = md.partition('\n## 模拟账户')[0].rstrip()
         rows.append([f'成绩单 · 截至 {source}', conclusion+'\n\n完整成绩单留在 scorecard/成绩单.md'])
@@ -201,11 +247,15 @@ def notice(state):
     return [day, source, rows]
 
 
-def _send(state):
+def _send(state, *, window=None):
     if not paths.enabled('notify'):
         return
+    report = notice(state)
+    if window:
+        # 恢复任务先补数再核对，微信子进程启动时可能已过调度分钟。
+        report = dict(report=report, window=window)
     subprocess.run(['/usr/bin/python3','-I','-B',str(paths.HOME.parent/'hk_runtime.py'),'day-notice'],
-                   input=json.dumps(notice(state),ensure_ascii=False).encode(),check=True,timeout=100)
+                   input=json.dumps(report,ensure_ascii=False).encode(),check=True,timeout=100)
 
 
 def run(job, now):
@@ -227,7 +277,19 @@ def run(job, now):
         state = inspect(day)
         daily._write_text(json.dumps(state,ensure_ascii=False,indent=2), folder/'audit.json')
         return state
-    previous = _latest(folder)
+    first = folder/'status.json'
+    records = sorted(folder.glob('status-*.json'),reverse=True)
+    if first.exists():
+        records.append(first)
+    previous = {}
+    damaged = False
+    for path in records:
+        saved = automation._read(path)
+        if saved.get('day') == day and saved.get('status') in ('正常','部分缺失','失败'):
+            previous = saved
+            break
+        damaged = True
+        daily.log(f'日终状态 {path.name} 损坏待核，保留原件，另存本次核对')
     try:
         state = inspect(day)
     except Exception as exc:
@@ -236,15 +298,22 @@ def run(job, now):
     if not previous and now.strftime('%H:%M') > '22:15':
         state.update(status='失败', missing=[*state['missing'],'日终时限'])
         state['checks']['日终时限'] = dict(ok=False,detail='22:15 未生成状态',impact='未按时报告',repair='已补核')
-    if previous and all(previous.get(k) == v for k,v in state.items()):
-        backup.sync_mainline(daily.log)
-        return previous
-    state['at'] = now.isoformat()
-    target = folder/(f'status-{now:%H%M%S%f}.json' if previous else 'status.json')
-    with target.open('x',encoding='utf8') as stream:
-        json.dump(state,stream,ensure_ascii=False,indent=2)
+    if not damaged and previous and all(previous.get(k) == v for k,v in state.items()):
+        state = previous
+    else:
+        state['at'] = now.isoformat()
+        target = folder/f'status-{now:%H%M%S%f}.json' if records else first
+        if damaged and target == records[0]:
+            target = folder/f'status-{now + timedelta(microseconds=1):%H%M%S%f}.json'
+        evo_store.seal(target,state)
+    window = now.strftime('%H:%M')
     try:
-        if previous.get('status') != state['status']:
+        if window in ('22:20','22:31') and paths.enabled('notify'):
+            try:
+                _send(state, window=window)
+            except Exception as exc:
+                daily.log(f'日终微信恢复窗口 {window} 待核：{type(exc).__name__}')
+        elif previous.get('status') != state['status']:
             _send(state)
     finally:
         backup.sync_mainline(daily.log)

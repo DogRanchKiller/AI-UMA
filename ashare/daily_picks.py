@@ -11,7 +11,7 @@ import json
 
 import pandas as pd
 
-from . import ai_relay, automation, bars, board, daily, exchange_calendar, paper, paths, pick_rank, track
+from . import ai_relay, automation, bars, board, daily, exchange_calendar, paper, paths, pick_rank, review_receipts, track
 
 LISTS = {'ladder': '连板', 'first': '首板', 'pullback': '回调', 'breakout': '突破'}
 MIN_NIGHTS = 20
@@ -115,18 +115,20 @@ def pick(day):
     data = packet(day)
     info = daily.load_info()
     rule = choose(data, set(info.code[[not board.tradable_name(n) for n in info.name]]))
-    config = error = None
+    config = error = call = None
     answer = dict(market='', picks=[dict(code=code) for code in data['chosen']])
     if _relay_ready():
         try:
             config = ai_relay.settings()
-            answer = check(ai_relay.ask(INSTRUCTION, data), data)
+            call = dict(model=config['model'], started_at=paper._now().isoformat())
+            answer = check(review_receipts.ask_logged(INSTRUCTION, data, call), data)
         except Exception as e:  # 股票由规则定，AI 不通只缺说明，不能耽误封存
             error = f'{type(e).__name__}: {e}'[:200]
     now = paper._now()
     if not _prospective(day, now):
         raise ValueError('已过封存时间，不收')
-    body = dict(at=now.isoformat(), rule=rule, config=config, ai_error=error, instruction=INSTRUCTION, packet=data, answer=answer)
+    body = dict(at=now.isoformat(), rule=rule, config=config, ai_error=error, call=call,
+                instruction=INSTRUCTION, packet=data, answer=answer)
     paper._write(file, dict(body, sha256=_seal(body)), exclusive=True)
     return ((f"已封存 {len(answer['picks'])} 只" if answer['picks'] else '已封存，今晚空仓')
             + (f'，AI 说明没拿到（{error}）' if error else ''))

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 import pandas as pd
 
-from . import board, recap, sources
+from . import board, exchange_calendar, flow_audit, recap, sources
 
 
 _TREE = Path(__file__).resolve().parents[1]
@@ -142,7 +142,8 @@ def read_market(day: str, revision: str) -> pd.DataFrame:
 def _splits(close, noon):
     # 与 flow_audit.batch 一样，先按各自时段剔除 ST 等，再核两侧累计值与午后差值。
     end = close.loc[close.name.fillna('').map(board.tradable_name)].set_index('code')
-    result = pd.DataFrame(index=end.index, columns=['net_am', 'net_pm'], dtype=float)
+    result = pd.DataFrame(index=end.index, columns=['net_am', 'net_pm', 'pm_per_minute', 'pm_share',
+                                                  'pm_price_pct'], dtype=float)
     result['status'] = 'missing_midday'
     if noon is None:
         return result
@@ -153,6 +154,10 @@ def _splits(close, noon):
         result['status'] = 'unknown_source'
     elif kinds[0] != kinds[1]:
         result['status'] = 'source_conflict'
+    elif not noon.date_basis.isin(['trade_date', 'midday.sha256']).all():
+        result['status'] = 'unverified_midday_date'
+    elif not exchange_calendar.is_session(date.fromisoformat(close.day.iloc[0])):
+        result['status'] = 'unconfirmed_session'
     else:
         paired = end.index.intersection(first.index)
         end, first = end.loc[paired].copy(), first.loc[paired].copy()
@@ -165,11 +170,14 @@ def _splits(close, noon):
             result.loc[frame.index[frame.net_main.isna()], 'status'] = 'missing_net'
             invalid = ~frame.amount.gt(0) | frame.net_main.abs().gt(frame.amount)
             result.loc[frame.index[invalid], 'status'] = 'invalid_amount'
+        result.loc[paired[end.amount.eq(first.amount)], 'status'] = 'invalid_amount'
         for code, reason in issues.items():
             result.at[code, 'status'] = reason
         valid = result.index[result.status.eq('ok')]
         result.loc[valid, 'net_am'] = first.loc[valid, 'net_main']
         result.loc[valid, 'net_pm'] = end.loc[valid, 'net_main'] - first.loc[valid, 'net_main']
+        metrics = flow_audit.afternoon(end, first, close.source_label.iloc[0], noon.source_label.iloc[0])
+        result.loc[valid, metrics.columns] = metrics.loc[valid]
     return result
 
 

@@ -128,6 +128,25 @@ def test_fail_closed(tmp_path):
     assert len(load(tmp_path, A)[0]) == 3
 
 
+@pytest.mark.parametrize('change', [dict(code='sz000001'), dict(side='sell'), dict(at='2026-12-16T10:04:00')])
+def test_conflicting_receipt_preserves_original_position(tmp_path, change):
+    events = sample()[:3]
+    for item in events:
+        confirm(tmp_path, A, item)
+    incoming = dict(events[2], id='bill', source='statement', **change)
+    assert preview(events, [incoming])[0]['status'] == '差异'
+    assert confirm(tmp_path, A, incoming) == '待对账'
+    state = replay(A, load(tmp_path, A)[0])
+    assert state['positions'] == {C: 100} and state['cash'] == 1900750 and not state['available']
+
+
+def test_missing_receipt_number_matches_order_identity():
+    events = sample()[:3]
+    row = dict(events[2], deal='', order='', code=C, side='buy')
+    checks = preview(events, [row, dict(row, code='sz000001'), dict(row, side='sell')])
+    assert [c['candidates'] for c in checks] == [['a'], [], []]
+
+
 def test_late_bill_and_partial_cancel(tmp_path):
     for item in sample()[:3]:
         confirm(tmp_path, A, item)
@@ -146,3 +165,53 @@ def test_pending_fee_and_rounding():
     state = replay(A, events)
     assert state['cash'] == 1899659 and state['reserved'] == 199200
     assert replay(A, sample()[:1]+[sample()[1], evt(3, 'reject', order='2')])['available'] == 2000000
+
+
+def test_partial_sale_fee_corrections_do_not_accumulate_rounding():
+    events = [evt(1, 'open', cash=2000000),
+              evt(2, 'fill', order='2', deal='x', code=C, side='buy', qty=200, price=10000, fee=500),
+              evt(8, 'fill', order='8', deal='x', code=C, side='sell', qty=100, price=11000, fee=500)]
+    changes = [evt(i, 'fee', day='2026-12-16', deal='x', fee=fee) for i, fee in [(9, 501), (10, 502)]]
+    for corrections in (changes, changes[1:]):
+        state = replay(A, events + corrections)
+        assert (state['cash'], state['fees'], state['lots'][0]['cost']) == (1908998, 1002, 100251)
+
+
+def test_order_identity_and_conflicting_late_statement(tmp_path):
+    events = sample()[:5]
+    for wrong in (dict(code='sz000001'), dict(side='sell')):
+        with pytest.raises(ValueError, match='与委托不符'):
+            replay(A, events[:2] + [dict(events[2], **wrong)])
+    for event in events:
+        confirm(tmp_path, A, event)
+    conflict = dict(events[2], id='bill', source='statement', code='sz000001')
+    assert confirm(tmp_path, A, conflict) == '待对账'
+    assert confirm(tmp_path, A, conflict) == '重复'
+    saved, _ = load(tmp_path, A)
+    d = saved[-1]
+    assert d['original'] == '3' and d['code'] == C and d['difference']
+    assert d['at'] == events[-1]['at'] and d['reported']['at'] == events[2]['at']
+    assert d['reported']['code'] == 'sz000001' and d['reported']['side'] == 'buy'
+    assert replay(A, saved)['disputes'] == {'dispute-bill': [C, 'sz000001']}
+
+
+def test_personal_incremental_restore_after_partial_fill(tmp_path):
+    source, restored = tmp_path/'source', tmp_path/'restored'
+    events = [dict(e, account='personal') for e in sample()]
+    for e in events[:3]:
+        assert confirm(source, 'personal', e) == '已确认'
+    shutil.copytree(source, restored)
+    for e in events[3:]:
+        assert confirm(source, 'personal', e) == '已确认'
+    saved, head = load(source, 'personal')
+    for e in saved[2:]:
+        assert confirm(restored, 'personal', e) == ('重复' if e['id']=='3' else '已确认')
+    assert load(restored, 'personal') == (saved, head)
+    state = replay('personal', saved)
+    assert state['cash'] == 2032090 and state['fees'] == 1110 and state['positions'] == {C:110}
+    assert state['sellable'] == {C:100} and state['orders']['2']['remaining'] == 0
+    assert state['curve'][-1]['profit'] == 22090 and state['reconciliation'] == '已核对'
+    page = restored/'personal'/'00000003.json'
+    page.write_bytes(page.read_bytes()+b' ')
+    with pytest.raises(ValueError, match='摘要不符'):
+        load(restored, 'personal')

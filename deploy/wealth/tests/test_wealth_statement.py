@@ -13,6 +13,220 @@ BUY = dict(kind='fill', at='2026-12-16 10:00:00', code='603926', side='买入', 
            price='10.00', fee='5.00', deal='001', order='')
 
 
+def record_form(ledger, form, expected='已确认'):
+    preview = ledger.dispatch(json.dumps(dict(op='preview', form=form)))
+    reply = ledger.dispatch(json.dumps(dict(op='confirm', form=form, confirmed=True,
+                                           signature=preview['signature'])))
+    assert reply['result'] == expected
+    return preview
+
+
+@pytest.mark.parametrize('code', ['sh510300', 'sz159915', 'sh518880', 'sh513100', 'sh511010', 'sz123001'])
+def test_personal_mobile_existing_instrument_and_sellable(tmp_path, code):
+    from ashare import wealth_admission
+
+    ledger = st.Ledger(tmp_path, personal_data=tmp_path)
+    bare = code[2:]
+    opening = dict(OPEN, lots=f'{bare} 200 100 1800 10')
+    if bare != '510300':
+        with pytest.raises(ValueError, match='仅支持'):
+            st.prepare(opening, [], {}, st.ACCOUNT)
+    record_form(ledger, opening)
+    snap = ledger.dispatch('{"op":"read"}')
+    assert snap['state']['sellable'] == {code: 100}
+    sell = dict(BUY, side='卖出', code=bare)
+    event, _, _ = st.prepare(sell, snap['events'], snap['state'], 'personal')
+    assert (event['code'], event['side'], event['fee']) == (code, 'sell', 500)
+    assert record_form(ledger, sell)['change'] == 99500
+    with pytest.raises(ValueError, match='可卖'):
+        record_form(ledger, dict(sell, deal='002'))
+    rec = dict(kind='reconcile', at='2026-12-16 15:00:00', cash='20995', values=f'{bare} 100')
+    record_form(ledger, rec)
+    state = st.Ledger(tmp_path, personal_data=tmp_path).dispatch('{"op":"read"}')['state']
+    assert state['positions'] == {code: 100} and state['sellable'] == {code: 0}
+    assert state['lots'][0]['cost'] == 90000 and state['reconciliation'] == '已核对'
+    assert code not in wealth_admission.PERSONAL_ETFS
+    assert wealth_book.load(tmp_path, st.ACCOUNT) == ([], None)
+
+
+@pytest.mark.parametrize('code,free', [
+    ('sz123001', 200), ('sh513100', 200), ('sh518880', 200), ('sh511010', 200),
+    ('sz159915', 100), ('sh510300', 100), ('sh510880', 100), ('sh603926', 100), ('sz000001', 100),
+])
+def test_personal_old_and_new_lots_weekend_and_next_session(tmp_path, code, free):
+    from datetime import datetime
+    from ashare.wealth_policy import desk_review
+
+    ledger = st.Ledger(tmp_path, personal_data=tmp_path)
+    bare = code[2:]
+    record_form(ledger, dict(OPEN, at='2026-12-18 09:30:00', lots=f'{bare} 100 100 900 10'))
+    record_form(ledger, dict(BUY, at='2026-12-18 10:00:00', code=bare))
+    snap = ledger.dispatch('{"op":"read"}')
+    assert snap['state']['positions'] == {code:200} and snap['state']['sellable'] == {code:free}
+    for date, expected in [('18', free), ('19', free), ('20', free), ('21', 200)]:
+        at = datetime.fromisoformat(f'2026-12-{date}T10:01:00')
+        assert desk_review(tmp_path, {}, at)['funds']['sellable'] == {code:expected}
+    sell = dict(BUY, code=bare, side='卖出', qty='200', deal='002', at='2026-12-18 10:02:00')
+    with pytest.raises(ValueError, match='交易日'):
+        record_form(ledger, dict(sell, at='2026-12-19 10:02:00'))
+    if free == 100:
+        with pytest.raises(ValueError, match='可卖'):
+            record_form(ledger, sell)
+        record_form(ledger, dict(sell, qty='100'))
+        assert ledger.dispatch('{"op":"read"}')['state']['sellable'] == {code:0}
+        sell.update(at='2026-12-21 10:02:00', qty='100', deal='003')
+    record_form(ledger, sell)
+    state = st.Ledger(tmp_path, personal_data=tmp_path).dispatch('{"op":"read"}')['state']
+    assert not state['positions'] and not state['lots'] and state['cash'] == (2099000 if free == 200 else 2098500)
+
+
+@pytest.mark.parametrize('code', ['123001', '513100', '518880', '511010'])
+def test_personal_intraday_supplementary_fill_and_order_freeze(tmp_path, code):
+    from ashare.wealth_plan import personal_funds
+
+    ledger = st.Ledger(tmp_path, personal_data=tmp_path)
+    symbol = st.symbol(code, 'personal')
+    record_form(ledger, OPEN)
+    record_form(ledger, dict(kind='pause', at='2026-12-16 11:00:00'))
+    record_form(ledger, dict(BUY, code=code, qty='300'))
+    sell = dict(BUY, code=code, side='卖出', deal='002', at='2026-12-16 10:10:00')
+    with pytest.raises(ValueError, match='成交时可卖量'):
+        record_form(ledger, dict(sell, at='2026-12-16 09:59:00'))
+    record_form(ledger, sell)
+    snap = ledger.dispatch('{"op":"read"}')
+    assert [e['trade_at'] for e in snap['events'][-2:]] == ['2026-12-16T10:00:00', '2026-12-16T10:10:00']
+    assert snap['state']['sellable'] == {symbol:200}
+    order = dict(kind='order', at='2026-12-16 11:01:00', code=code, side='卖出', qty='200', price='10', fee='5', order='A')
+    record_form(ledger, order)
+    with pytest.raises(ValueError, match='可卖'):
+        record_form(ledger, dict(order, order='B', qty='100'))
+    record_form(ledger, dict(sell, order='A', at='2026-12-16 11:02:00', deal='003'))
+    state = ledger.dispatch('{"op":"read"}')['state']
+    assert state['positions'] == {symbol:100} and state['orders']['A']['remaining'] == 100
+    assert personal_funds(state, '2026-12-16T11:02:01')['sellable'] == {symbol:0}
+    record_form(ledger, dict(kind='cancel', at='2026-12-16 11:03:00', order='A'))
+    assert ledger.dispatch('{"op":"read"}')['state']['sellable'] == {symbol:100}
+
+
+def test_future_personal_event_cannot_block_desk_readback(tmp_path):
+    ledger = st.Ledger(tmp_path, personal_data=tmp_path)
+    record_form(ledger, OPEN)
+    with pytest.raises(ValueError, match='北京时间'):
+        record_form(ledger, dict(kind='mark', at='2099-01-01 09:30:00', values=''))
+    assert ledger.dispatch('{"op":"read"}')['state']['version'] == 1
+
+
+def test_paused_late_fill_uses_execution_time_and_isolates_sample(tmp_path):
+    personal = st.Ledger(tmp_path, personal_data=tmp_path)
+    sample = st.Ledger(tmp_path)
+    record_form(sample, dict(OPEN, cash='30000'))
+    record_form(sample, dict(BUY, kind='statement', qty='200'))
+    baseline = sample.dispatch('{"op":"read"}')
+    record_form(personal, OPEN)
+    record_form(personal, dict(kind='pause', at='2026-12-16 11:00:00'))
+    preview = record_form(personal, BUY)
+    assert '10:00:00' in preview['note'] and '11:00:00' in preview['note']
+    snap = st.Ledger(tmp_path, personal_data=tmp_path).dispatch('{"op":"read"}')
+    state, fill = snap['state'], snap['events'][-1]
+    assert fill['trade_at'] == '2026-12-16T10:00:00' and fill['at'] == '2026-12-16T11:00:00'
+    assert state['paused'] and state['cash'] == 1899500 and state['sellable'] == {'sh603926': 0}
+    with pytest.raises(ValueError, match='重复'):
+        record_form(personal, BUY)
+    external = dict(fill, id='receipt', order='receipt', source='statement', at=fill['trade_at'])
+    del external['trade_at']
+    assert wealth_book.confirm(tmp_path, 'personal', external) == '重复'
+    assert wealth_book.preview(snap['events'], [external])[0]['status'] == '重复'
+    assert st.compare(st.trade(BUY), st.matched(snap['events']))[0] == '重复'
+    wrong = dict(BUY, at='2026-12-16 11:00:00')
+    assert record_form(personal, wrong, '待对账')['available'] == 0
+    d = personal.dispatch('{"op":"read"}')['events'][-1]
+    assert d['reported'] == st.trade(wrong) and d['original'] == fill['id'] and '10:00:00' in d['difference']
+    with pytest.raises(ValueError, match='已冻结'):
+        record_form(personal, dict(BUY, fee='6'))
+    assert sample.dispatch('{"op":"read"}') == baseline
+
+
+def test_missing_previous_day_fill_only_freezes_and_requires_reconcile(tmp_path):
+    ledger = st.Ledger(tmp_path, personal_data=tmp_path)
+    record_form(ledger, OPEN)
+    record_form(ledger, dict(kind='mark', at='2026-12-17 09:35:00', values=''))
+    preview = record_form(ledger, BUY, '待对账')
+    assert '跨日漏记' in preview['note'] and preview['change'] == 0 and preview['available'] == 0
+    snap = ledger.dispatch('{"op":"read"}')
+    assert not snap['state']['positions'] and not snap['state']['orders'] and snap['state']['fees'] == 0
+    dispute = snap['events'][-1]
+    assert dispute['original'] is None and dispute['reported'] == st.trade(BUY) and dispute['day']=='2026-12-16'
+    with pytest.raises(ValueError, match='已冻结'):
+        record_form(ledger, BUY)
+    rec = dict(kind='reconcile', at='2026-12-17 10:00:00', cash='20000', values='')
+    assert record_form(ledger, rec)['available'] == 2000000
+
+
+@pytest.mark.parametrize('bare,free', [('603926', 0), ('159915', 0), ('518880', 100), ('123001', 100)])
+def test_order_only_receipt_cross_source_fee_and_cancel(tmp_path, bare, free):
+    ledger = st.Ledger(tmp_path, personal_data=tmp_path)
+    record_form(ledger, OPEN)
+    code = st.symbol(bare, 'personal')
+    order = dict(BUY, kind='order', order='A01', qty='300', code=bare)
+    del order['deal']
+    record_form(ledger, order)
+    raw = dict(account='personal', confirmed=True, id='local', source='statement', kind='fill',
+               order='A01', at='2026-12-16T10:01:00', deal='001', qty=100, price=10000, fee=200)
+    assert wealth_book.confirm(tmp_path, 'personal', raw) == '已确认'
+    initial = ledger.dispatch('{"op":"read"}')['state']
+    assert initial['orders']['A01']['remaining'] == 200 and initial['sellable'] == {code:free}
+    row = dict(BUY, order='A01', at=raw['at'], fee='2', code=bare)
+    with pytest.raises(ValueError, match='重复'):
+        record_form(ledger, row)
+    with pytest.raises(ValueError, match='补核成交编号'):
+        record_form(ledger, dict(row, deal='', order='A02'))
+    fixed = dict(row, fee='2.10')
+    record_form(ledger, fixed, '待对账')
+    frozen = ledger.dispatch('{"op":"read"}')
+    assert frozen['state']['disputes'] and frozen['funds']['sellable'] == {code:0}
+    with pytest.raises(ValueError, match='已冻结'):
+        record_form(ledger, dict(row, fee='2.20'))
+    assert record_form(ledger, fixed)['change'] == -10
+    assert record_form(ledger, dict(kind='cancel', at='2026-12-16 10:02:00', order='A01'))['reserved'] == 0
+    assert ledger.dispatch('{"op":"read"}')['state']['sellable'] == {code:0}
+    rec = dict(kind='reconcile', at='2026-12-16 10:03:00', cash='18997.90', values=f'{bare} 100')
+    assert record_form(ledger, rec)['available'] == 1899790
+    state = ledger.dispatch('{"op":"read"}')['state']
+    assert state['lots'][0]['cost'] == 100210 and state['fees'] == 210
+    assert state['sellable'] == {code:free} and not state['disputes']
+    assert state['orders']['A01']['filled'] == 100 and state['orders']['A01']['status'] == '已撤'
+
+
+def test_intraday_does_not_release_opening_balance_or_unlisted_bonus(tmp_path):
+    from ashare.wealth_plan import personal_funds
+
+    ledger = st.Ledger(tmp_path, personal_data=tmp_path)
+    record_form(ledger, dict(OPEN, lots='518880 200 100 1800 10'))
+    record_form(ledger, dict(kind='dividend', code='518880', amount='0', bonus='50', at='2026-12-16 09:40:00'))
+    record_form(ledger, dict(BUY, code='518880'))
+    state = ledger.dispatch('{"op":"read"}')['state']
+    assert state['positions'] == {'sh518880':350} and state['sellable'] == {'sh518880':200}
+    assert personal_funds(state, '2026-12-17T10:00:00')['sellable'] == {'sh518880':300}
+    sell = dict(BUY, code='518880', side='卖出', qty='350', at='2026-12-17 10:00:00')
+    with pytest.raises(ValueError, match='可卖'):
+        record_form(ledger, sell)
+    record_form(ledger, dict(sell, qty='300'))
+    snap = ledger.dispatch('{"op":"read"}')
+    assert snap['state']['sellable'] == {'sh518880':0} and snap['state']['positions'] == {'sh518880':50}
+    assert 'unlisted' not in snap['events'][1] and 'available' not in snap['events'][2]
+    sample = [dict(e, account=st.ACCOUNT) for e in snap['events'][:3]]
+    assert wealth_book.replay(st.ACCOUNT, sample)['sellable'] == {'sh518880':100}
+
+
+def test_personal_service_uses_shared_instrument_units(tmp_path):
+    assert st.PERSONAL_INSTRUMENTS is wealth_book.PERSONAL_INSTRUMENTS
+    (tmp_path/'office.json').write_text(json.dumps(dict(cards=[dict(account='sample-office')],
+                                                        media=[], summary={}, gaps=0, unanswered=0)))
+    with wealth_service.local_server(tmp_path, tmp_path/'state.json', private=True, personal_data=tmp_path) as server:
+        units = server.office.data['units']
+        assert units['123001'] == '张' and units['159915'] == units['518880'] == '份'
+
+
 def test_same_fill_two_clients(tmp_path):
     (tmp_path/'office.json').write_text(json.dumps(dict(cards=[dict(account='sample-office')],
                                                         media=[],summary={},gaps=0,unanswered=0)))

@@ -9,7 +9,7 @@ from . import exchange_calendar
 from .daily_picks import MIN_NIGHTS, TEXTS
 from .web import _doc, _e, _section, _sign, nav
 
-TOC = (('k-now', '今晚'), ('k-near', '分数排行'), ('k-track', '对账'), ('k-rule', '怎么选的'))
+TOC = (('k-now', '最近一期'), ('k-near', '分数排行'), ('k-track', '对账'), ('k-rule', '怎么选的'))
 CSS = """
 .pk-now{padding:22px 24px}
 .pk-now .k{color:var(--text3);font-size:12px}
@@ -80,7 +80,7 @@ def _now(record):
         big, text = f'选出 {n} 只', f'{target or "下一交易日（日历待核）"} 开盘买，开盘涨停就买不进，第 2 天收盘卖。'
     else:
         best = max((r[-1] for r in data['candidates'] if r[-1] is not None), default=None)
-        big = '今晚空仓'
+        big = '当晚没有股票入选'
         text = (f'分数最高的只有 {_score(best)}，没过 {limit:g}% 的线。' if best is not None else '四张名单里没有能打分的股票。')
     cards = ''.join(_card(i, item, facts[item['code']]) for i, item in enumerate(answer['picks'], 1))
     return _section('k-now', f"{data['date']} 收盘后", (
@@ -165,7 +165,7 @@ def page(records, nights, bad, model):
     if records:
         body += [_now(records[-1]), _near(records[-1]), _track(records, nights)]
     else:
-        body.append(_section('k-now', '今晚', '<div class="panel pk-now"><strong>还没有精选</strong><p>收盘资料出齐后自动生成第一份。</p></div>'))
+        body.append(_section('k-now', '最近一期', '<div class="panel pk-now"><strong>还没有精选</strong><p>收盘资料出齐后自动生成第一份。</p></div>'))
     body.append(_rule(model))
     shown = ''.join(body)
     toc = [t for t in TOC if f'id="{t[0]}"' in shown]

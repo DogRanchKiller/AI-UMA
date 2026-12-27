@@ -182,7 +182,10 @@ REBUILD = OFFLINE + '''
 from ashare import cloud, paths, web
 if paths.PUSH_ENABLED or not paths.private_jobs() or paths.copy_dir():
     raise RuntimeError('运行目录隔离失效')
-cloud.rebuild()
+if hasattr(cloud, '_rebuild'):
+    cloud._rebuild(archive=True)
+else:
+    cloud.rebuild()  # 兼容已有的封存基准
 for _, page in web.PAGES:
     if not (paths.REPORTS/page).stat().st_size:
         raise ValueError(page)
@@ -212,7 +215,39 @@ def version(app):
     return key({'app/'+n:h for n,h in files(app).items()})
 
 
-def audit(app, state, day, log):
+MINUTE_OUTPUTS = ('check.json', 'detail.csv', 'radar.json')
+
+
+def _minute_evidence(baseline, state, day, checks, log):
+    # 旧回执只有摘要。用已验过清单的原程序在另一份原档上重建逐股、逐档和轮巡结果。
+    with tempfile.TemporaryDirectory(dir=log.parent) as tmp:
+        original = Path(tmp)/'state'
+        shutil.copytree(baseline/'state',original)
+        isolated(original)
+        (original/'private_jobs_enabled').touch()
+        child(baseline/'app',original,OFFLINE + '''
+from datetime import date
+from ashare import minute, paths
+for plan in sorted(paths.DATA.glob('minute/????-??-??/plan.json')):
+    if plan.parent.name <= ''' + repr(day) + ''':
+        if not minute.check(date.fromisoformat(plan.parent.name)):
+            raise ValueError('基准分钟原档无法核对')
+''',log.with_suffix('.minutes.log'))
+        folder = Path('data/minute')/day
+        expected = {n:digest(original/folder/n) for n in MINUTE_OUTPUTS}
+    actual = {n:digest(state/folder/n) for n in MINUTE_OUTPUTS}
+    fields = {'分钟采样与核对':'，不可比较 ', '名单外轮巡':'，缺点轮次不作连续比较。'}
+    write(log.with_suffix('.minutes.json'),dict(day=day,baseline=expected,candidate=actual,
+                                               raw={n:checks.get(n) for n in fields}))
+    if expected != actual:
+        raise ValueError('分钟或轮巡明细与封存基准不符：'+'、'.join(n for n in expected if expected[n]!=actual[n]))
+    # 仅在三件重建结果逐字节相同后，按旧回执字段比较。保留状态、全部计数和原始说明。
+    for name, marker in fields.items():
+        if name in checks:
+            checks[name] = dict(checks[name],detail=checks[name]['detail'].partition(marker)[0])
+
+
+def audit(app, state, day, log, *, baseline=None):
     isolated(state)
     (state/'private_jobs_enabled').touch()
     child(app, state, REBUILD, log)
@@ -223,6 +258,8 @@ def audit(app, state, day, log):
     bad = [k for k in critical if not checks.get(k,{}).get('ok')]
     if bad or doc['day'] != day:
         raise ValueError(f'重建日期或关键项不通过：{doc["day"]} {bad}')
+    if baseline is not None and (baseline/'state/data/minute'/day/'plan.json').is_file():
+        _minute_evidence(baseline,state,day,checks,log)
     print('离线重建', day, sum(v['ok'] for v in checks.values()), '/', len(checks),
           '未过', [k for k,v in checks.items() if not v['ok']], flush=True)
     return checks
@@ -257,7 +294,7 @@ def initialize(store, snapshot, sha):
         shutil.copytree(path/'state', dest/'state')
         if version(folder/'app') != v:
             raise ValueError('基准复制期间发生变化')
-        checks = audit(folder/'app', dest/'state', doc['day'], store.parent/'release-init.log')
+        checks = audit(folder/'app', dest/'state', doc['day'], store.parent/'release-init.log',baseline=path)
         write(folder/'receipt.json', dict(source='封存基准', tests='原包核验和离线重建', checks=checks,
                                           time=datetime.now().isoformat(timespec='seconds')))
         write(dest/'channel.json', channel)
@@ -295,12 +332,15 @@ def build(store, source):
         print('测试封存候选', v, flush=True)
         test = work/'test'
         shutil.copytree(app, test)
-        child(test, None, OFFLINE + "\nimport pytest\nsys.exit(pytest.main(['-q','tests']))", logdir/'pytest.log', 1800)
+        # Windows 下扫描凭证的目录与文件名各带一段摘要，测试临时目录须短且独占。
+        with tempfile.TemporaryDirectory(dir=store.parent, prefix='') as scratch:
+            args = ['-q', '-rs', '--basetemp', str(Path(scratch)/'t'), 'tests']
+            child(test, None, OFFLINE + f"\nimport pytest\nsys.exit(pytest.main({args!r}))", logdir/'pytest.log', 1800)
         summary = (logdir/'pytest.log').read_text(encoding='utf-8').strip().splitlines()[-1]
         print(summary, flush=True)
         state = work/'state'
         shutil.copytree(path/'state', state)
-        checks = audit(app, state, channel['day'], logdir/'audit.log')
+        checks = audit(app, state, channel['day'], logdir/'audit.log',baseline=path)
         regressions = compare(base['checks'], checks)
         changes = [k for k,val in checks.items() if base['checks'].get(k) != val]
         write(logdir/'comparison.json', dict(changed=changes, failed=regressions, checks=checks))

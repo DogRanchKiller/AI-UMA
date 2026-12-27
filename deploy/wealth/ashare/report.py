@@ -32,6 +32,8 @@ def _yi(v):
 
 
 def _amt(v):
+    if pd.notna(v) and 0 < v < 5e6:
+        return f'{v / 1e4:.2f}万' if v >= 1e4 else f'{v:g}元'
     return '—' if v is None or pd.isna(v) else f'{v / 1e8:.1f}亿'
 
 

@@ -31,11 +31,11 @@ def test_overlap_replay_and_stress_never_promote():
 
 
 def test_history_separates_version_task_and_retry():
-    row = dict(task='复核',returned='a',version='1',start=1,ms=300,cost=1,packet='first',quality=1)
+    row = dict(task='复核',returned='a',actual_model='a',version='1',start=1,ms=300,cost=1,packet='first',quality=1)
     hist = [row,dict(row,start=2),dict(row,task='问答',packet='next'),dict(row,version='0',packet='next')]
     assert not models.rank(hist,'复核',{'a':'1'},2)['order']
-    hist.extend([dict(row,packet='next'),dict(row,returned='b',ms=1,quality=.8),
-                 dict(row,returned='b',packet='next',ms=1)])
+    hist.extend([dict(row,packet='next'),dict(row,returned='b',actual_model='b',ms=1,quality=.8),
+                 dict(row,returned='b',actual_model='b',packet='next',ms=1)])
     assert models.rank(hist,'复核',{'a':'1','b':'1'},2)['order']==['a']
 
 
@@ -46,7 +46,7 @@ def test_trial_rollback(fault,reason):
     calls = []
     def ask(model,packet):
         calls.append(model)
-        r = dict(returned=model,task='核算',packet=packet,version='1',cost=2,answer={'net':0})
+        r = dict(returned=model,actual_model=model,task='核算',packet=packet,version='1',cost=2,answer={'net':0})
         if model=='b':
             if fault=='超时':raise TimeoutError
             if fault=='分歧':r['answer']['net']=False

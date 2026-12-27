@@ -74,8 +74,31 @@ def test_pack_then_verify_from_extracted_app(trial, monkeypatch):
     assert result.returncode == 0, result.stdout + result.stderr
     assert (state / 'inbox').is_dir() and not (target / 'app/data').exists()
     assert str(TODAY) in history.read_text('utf-8') and str(TODAY) in live.read_text('utf-8')
+    for name, title in (('今天', '今天'), ('持仓', '标记的股票'), ('机会', '机会'), ('成绩', '成绩')):
+        page = (state / '复盘' / f'{name}.html').read_text('utf-8')
+        assert f'<title>{title} ·' in page
+        if name == '持仓':
+            assert '<h1>标记的股票</h1>' in page and '不是真实账本' in page
     monkeypatch.setattr(paths, 'REPORTS', history.parent)
     assert automation._embedded(live.read_text('utf-8'), 'page-data')['pages_v'] == daily._live_payload()[0]['pages_v']
+
+
+def test_research_pack_excludes_personal_events_and_execution(trial):
+    include = {'data/scout/2026-12-14/v1/scan.json', 'data/research-evidence/2026-12-14/notice/raw/123.PDF',
+               'data/scout-reviews/2026-12-14/sh600000-20261215-010203-123456.json',
+               'data/supplement-close/2026-12-18-sources/market.candidate.csv',
+               '复盘/AI研究.html', '复盘/2026-12-18-事后复盘.html',
+               'data/overseas/.N225.csv', 'data/overseas/us-intraday.json'}
+    exclude = {'data/scout/2026-12-14/v1/event-user.json', 'data/scout-execution/confirmed.json',
+               'data/scout-eligibility/plans/2026-12-14/v1/test.json', 'data/minute/watch.txt',
+               'data/user_picks/receipts.jsonl', 'data/overseas/private.csv'}
+    for rel in include | exclude:
+        (trial/rel).parent.mkdir(parents=True, exist_ok=True)
+        (trial/rel).touch()
+    assert cloud.main(['pack', '--with-research']) == 0
+    with tarfile.open(next((paths.DATA/'cloud').glob('*.tar.gz'))) as bundle:
+        packed = {name.removeprefix('state/') for name in bundle.getnames()}
+    assert include <= packed and not exclude & packed
 
 
 def test_private_study_is_opt_in_and_personal_cohorts_block_migration(trial):

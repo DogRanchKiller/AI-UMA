@@ -293,7 +293,8 @@ def test_noon_repair_updates_automatic_note_and_checks_page(local,monkeypatch):
         calls.append(cmd)
         if cmd == 'midday':
             daily._write_text(csv+'sz000001,平安银行,-2,5000,-200',folder/'midday.csv')
-            daily._write_text(sources.SINA_SOURCE,folder/'midday_source.txt')
+            daily._write_snapshot(daily._read_csv(folder/'midday.csv'),folder/'midday.csv',
+                                  folder/'midday_source.txt',sources.SINA_SOURCE)
         else:
             daily.add_note(args[0],(local/'automation'/args[1]).read_text('utf8'),datetime.fromisoformat(day+' 12:15'))
     monkeypatch.setattr(auto,'_call',command)
@@ -315,6 +316,7 @@ def test_noon_repair_updates_automatic_note_and_checks_page(local,monkeypatch):
     auto._note(day,'noon')
     assert '合计 +1.0 亿元' in daily._notes()['items'][0]['text']
     daily._write_text(csv+'sz000001,平安银行,-2,5000,-9000',folder/'midday.csv')
+    daily._write_snapshot(daily._read_csv(folder/'midday.csv'),folder/'midday.csv',folder/'midday_source.txt','东财')
     assert '合计未核实' in auto._text(day,'noon')
 
 
@@ -414,13 +416,15 @@ def test_window_only_repairs_missing_artifacts(local,monkeypatch):
             daily._write_text('list,code,name,pct,amount,ratio,label,at_limit',folder/'auction_picks.csv')
             daily._write_text(f'<section id="auction" class="auction" data-day="{day}">',paths.REPORTS/'最新.html')
         elif cmd=='midday':
-            daily._write_text('东财',folder/'midday_source.txt')
+            daily._write_snapshot(daily._read_csv(folder/'midday.csv'),folder/'midday.csv',folder/'midday_source.txt','东财')
         elif cmd=='close':
             daily._write_text('已发布',folder/'published.txt')
             daily._write_text(json.dumps(dict(day=day)),folder/'summary.json')
             daily._write_text('trade_date,code,name,pct,close,amount\n'+day+',sh600000,浦发银行,1,10,5000',folder/'market.csv')
     monkeypatch.setattr(auto,'_call',repair)
     daily._write_text('code,name,pct,amount,net_main\nsh600000,浦发银行,1,5000,0',folder/'midday.csv')
+    daily._write_text('东财',folder/'midday_source.txt')
+    assert flow_audit.batch(folder,True,1).issue=='午间档无日期凭据'
     assert not auto.inspect_day(day)['午间']['ok']
     for when in ('09:28','09:33','11:43','12:15','15:55','18:05'):
         auto.run('window',datetime.fromisoformat(day+' '+when))

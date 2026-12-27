@@ -58,6 +58,19 @@ def test_price_groups_peers_and_fixed_horizon_net(universe):
     assert '延迟' in ''.join(report['notes']) and '不可核' in ''.join(report['notes'])
 
 
+def test_research_only_nomination_tracks_original_cohort_and_absent_day(universe):
+    universe[C]['research_themes']=['低波稳步走强','提前跟踪']
+    _market(D1, (C,10,10,10.3))
+    _market(D2, (C,10.3,10.3,10.5))
+    report=scout_track.track(DAY,universe,TODAY,missed=[C])
+    research=report['research']
+    assert research['全部提名']==research['明确错过']==research['四榜外提名']==research['低波稳步走强']
+    assert research['提前跟踪']['D+1']['close']==dict(n=1,median_pct=3)
+    assert research['全部提名']['D+2']['net']==dict(n=1,median_pct=4.7)
+    assert research['全部提名']['D+3']['net']==dict(n=0,median_pct=None)
+    assert report['groups']['全部候选']['D+1']['total']==3
+
+
 def test_strategy_uses_only_unselected_sector_peers_and_separates_missing_exits(universe):
     _market(D1, (A, 10, 10, 10), (B, 10, 10, 10), (C, 10, 10, 10), (D, 10, 10, 10))
     _market(D2, (A, 10, 10, 9.8), (B, 10, 10, 10.8), (C, 10, 10, 9.5), (D, 10, 10, 10.2))

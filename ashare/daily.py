@@ -930,9 +930,10 @@ def refresh_local_pages(day, log, *, after_discover=False) -> bool:
         if (after_discover and not reports_only.get() and marker.is_file()
                 and marker.read_text(encoding='utf-8') == '等盘中页'):
             return ok
-        payload, _ = _live_payload()
+        payload, pages = _live_payload()
         if payload['day'] != day or not payload['brief']['cover']['total']:
             raise Skip('复盘与个股分析缺少同日有效数据，保留原简报')
+        _write_hubs(payload, pages)
         write_local_live(payload, record=False)
     except Exception as exc:
         log(f'{day} 本机简报更新失败：{type(exc).__name__}: {exc}')
@@ -1098,7 +1099,8 @@ def write_local_live(data: dict, *, record=True) -> None:
                     if 0 < r.low <= r.close < math.inf and r.volume > 0
                     and isinstance(r.name, str) and board.tradable_name(r.name)}
     research = paths.enabled('research_pages') and (paths.REPORTS / 'AI研究.html').is_file()
-    _write_text(live.page({**data, 'watchBase': base, 'planReview': plans}, research=research), paths.REPORTS / '盘中.html')
+    local = {k:v for k,v in data.items() if k not in ('entry','channels')}
+    _write_text(live.page({**local, 'watchBase': base, 'planReview': plans}, research=research), paths.REPORTS / '盘中.html')
 
 
 class MissingResearch(Skip):
@@ -1110,7 +1112,18 @@ def _live_payload(*, core_only=False):
     batch = _live_batch()
     pages = _pages()
     recovered = sorted(paths.REPORTS.glob('????-??-??-事后复盘.html'))
-    if not core_only and paths.enabled('research_pages') and batch[0] and (recovered or paths.HOME != paths.ROOT):
+    if paths.core_only() and paths.enabled('research_pages') and batch[0]:
+        for key in online.RESEARCH_CHANNELS:
+            if key == '事后复盘' and not recovered:
+                continue
+            page = recovered[-1] if key == '事后复盘' else paths.REPORTS/f'{key}.html'
+            try:
+                text = page.read_text(encoding='utf-8')
+            except (OSError, UnicodeError):
+                continue
+            if text.strip():
+                pages[key] = text
+    elif not core_only and paths.enabled('research_pages') and batch[0] and (recovered or paths.HOME != paths.ROOT):
         if not recovered:
             raise MissingResearch('缺少手机研究栏目：事后复盘')
         # 本次批准的三页一起发布，缺页时不把半套导航发到手机。
@@ -1125,7 +1138,8 @@ def _live_payload(*, core_only=False):
                 raise MissingResearch(f'手机研究栏目为空：{key}')
     data = live_data(pages)
     if '事后复盘' in pages:
-        data['recoveredDay'] = day
+        data['recoveredDay'] = recovered[-1].name[:10]
+    if 'AI研究' in pages:
         data['ranking'] = _home_ranking(pages['AI研究'], data['day'], data['lists'])
     if batch[0]:
         plain = (paths.REPORTS/f'{batch[0]}.html').read_text(encoding='utf-8')
@@ -1147,9 +1161,26 @@ def _live_payload(*, core_only=False):
             extra_html = ''
         if not any(same_batch(a) for a in (relay.insert_html(plain, extra_html), plain)):
             raise Skip('名单与最新复盘不属同一批，暂缓打包')
+    if batch[0]:
+        from . import web_hubs
+        pages.update(web_hubs.build(data, pages, _summaries(batch[0], 3)))
+        data.update(entry='今天', channels=list(pages), pages_v=_pages_version(pages))
     if batch != _live_batch() or data['day'] != batch[0]:
         raise Skip('打包期间复盘已更新，暂缓打包')
     return data, pages
+
+
+def _pages_version(pages):
+    payload = json.dumps(pages, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(payload).hexdigest()[:16] if pages else ''
+
+
+def _write_hubs(data, pages):
+    from . import web_hubs
+    if not data['day']:
+        pages = web_hubs.build(data, pages, [])
+    for name in web.HUBS:
+        _write_text(pages[name], paths.REPORTS/f'{name}.html')
 
 
 def _home_ranking(page, day, lists):
@@ -1175,6 +1206,19 @@ def _home_ranking(page, day, lists):
         return None
 
 
+def refresh_night(day: str, mode='refresh') -> bool:
+    """只重出聚合页，复用收盘批次；不重写历史页时间、收盘标记或简报封存。"""
+    if not (paths.core_only() and paths.private_jobs() and paths.enabled('publish')) or paths.paused(day):
+        return False
+    if mode == 'pending':
+        return online.retry_committed(day, log)
+    data, pages = _live_payload()
+    if data['day'] != day:
+        raise Skip('夜间同步缺当日复盘，保留已发布批次')
+    _write_hubs(data, pages)
+    return online.publish(data, log, pages=pages, only_changed=True)
+
+
 def refresh_live() -> bool:
     """本地状态已就绪，再打包栏目；线上推送结果只能留待下一包展示。"""
     try:
@@ -1193,6 +1237,7 @@ def refresh_live() -> bool:
     except (Skip, ValueError, KeyError) as exc:
         log(str(exc))
         return False
+    _write_hubs(data, pages)
     write_local_live(data)
     if datetime.now().hour >= 15:
         try:
@@ -1269,9 +1314,7 @@ def live_data(pages=None) -> dict:
                                'top' if item['list']=='ladder' and item['boards']==summary.get('top_boards') else 0)
         if extra:
             item['trigger'] = extra
-    payload = json.dumps(pages, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
-    version = hashlib.sha256(payload).hexdigest()[:16] if pages else ''
-    return {'day': day, 'pages_v': version, 'made': f'{datetime.fromtimestamp(f.stat().st_mtime):%m-%d %H:%M}' if picks is not None else '',
+    return {'day': day, 'pages_v': _pages_version(pages), 'made': f'{datetime.fromtimestamp(f.stat().st_mtime):%m-%d %H:%M}' if picks is not None else '',
             'brief': brief.build(day, lists, summary, pages.get('个股分析', ''), complete=picks is not None),
             'turnover': [[d, _plain(report.market_amount(s))] for d, s in zip(done, days)],
             'lists': lists, 'days': [{k: _plain(s.get(k)) for k in LIVE_SUMMARY} for s in days[-2:]], 'notes': _notes()}
@@ -1306,6 +1349,8 @@ def add_note(slot: str, text: str, now: datetime | None = None) -> None:
     if slot == 'close' and summary.is_file():
         # 写收盘点评时看到的复盘数：18:00 重做以后数变了，盘中页在这条点评旁边标出来
         s = json.loads(summary.read_text(encoding='utf-8'))
+        if s.get('day') != day or (summary.parent/'rebuild_snapshot.pending').exists():
+            raise Skip('复盘摘要日期或重算待核，不写收盘点评')
         item['seen'] = {k: _plain(s.get(k)) for k in LIVE_SUMMARY if k != 'day'}
     items.append(item)
     items.sort(key=lambda it: it['at'], reverse=True)    # 新的在上面

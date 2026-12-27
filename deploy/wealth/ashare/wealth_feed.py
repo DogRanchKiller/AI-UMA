@@ -29,8 +29,14 @@ def gap_review(report):
         batch = summary[channel]
         if batch['expected']-batch['valid'] != counts[channel]:
             raise ValueError('缺档明细与分母不符')
-    return dict(gaps=len(seen), alert=bool(report['issues']) or any(not summary[k]['expected'] for k in ('slots','radar')),
-                gapDetail=dict(focus=counts['slots'], rotation=counts['radar'], reasons=dict(reasons)))
+    service = report.get('quote_service')
+    incomplete = bool(service) and (not report.get('group_snapshot') or any(
+        group['unplanned'] or group.get('status') in ('无档','待核') for group in service.values()))
+    return dict(gaps=len(seen), alert=bool(report['issues']) or incomplete or any(not summary[k]['expected'] for k in ('slots','radar')),
+                gapDetail=dict(focus=counts['slots'], rotation=counts['radar'], reasons=dict(reasons),
+                               quoteSource=report.get('source'), quoteService=service,
+                               frozenAt=(report.get('group_snapshot') or {}).get('frozen_at'),
+                               heldActiveOverlap=report.get('held_active_overlap')))
 
 
 def inputs(folder, archives=None):
@@ -67,7 +73,12 @@ def _inputs(folder, archives):
                 or path.name!=f"{report['stage']}-{digest}.json.gz" or not report['receipt']):
             raise ValueError('行情封存日期、来源或摘要不符')
         events['gap'] = f"{report['day']} {report['stage']} {digest[:12]}"
-        data.update(gap_review(report))
+        review = gap_review(report)
+        # 通用输入也用于非私人页面，只给通道合计；账户统计留在私有封存中。
+        if 'gapDetail' in review:
+            review['gapDetail'].pop('quoteService')
+            review['gapDetail'].pop('heldActiveOverlap')
+        data.update(review)
 
     root = archives.parents[3]
     lab = root/'research/model-lab/latest.json'

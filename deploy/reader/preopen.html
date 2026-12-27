@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>盘前简报 · 主板复盘</title>
+<title>微信简报 · 主板复盘</title>
 <style>
 :root{color-scheme:light dark;--bg:#f3f4f9;--card:#fff;--ink:#171933;--sub:#64697e;--line:#1a17301a;--accent:#5752c6;--button:#5752c6;--on:#fff}
 @media(prefers-color-scheme:dark){:root{--bg:#0d101a;--card:#161a28;--ink:#f5f5fc;--sub:#a2a9be;--line:#ffffff1f;--accent:#b7baff;--button:#b7baff;--on:#171933}}
@@ -17,10 +17,10 @@ section+section{border-top:1px solid var(--line);padding-top:16px;margin-top:16p
 section:first-child p{font-size:19px;font-weight:600}a{display:inline-block;color:var(--accent);padding:10px 0}
 </style>
 <main>
-<h1>盘前简报</h1>
+<h1>微信简报</h1>
 <small id="date"></small>
 <form hidden><label>复盘网站密码<input type="password" required autocomplete="current-password" aria-describedby="status"></label><button>查看全文</button></form>
-<p id="status" role="status">请从微信盘前消息打开完整链接。</p>
+<p id="status" role="status">请从微信消息打开完整链接。</p>
 <article hidden></article>
 <a href="./">打开主板复盘</a>
 </main>
@@ -39,7 +39,11 @@ async function openBrief(){
     const stream=new Blob([plain]).stream().pipeThrough(new DecompressionStream('gzip'));
     const [day,source,rows]=await new Response(stream).json();
     const today=new Date(Date.now()+28800000).toISOString().slice(0,10);
-    document.querySelector('#date').textContent=day+(day<today?' · 历史简报':'')+' · 行情截至 '+source;
+    const daily=rows[0][0]==='总状态',preopen=rows.some(([heading])=>heading==='开盘确认');
+    const title=daily?'日终报告':preopen?'盘前简报':'微信简报';
+    document.title=title+' · 主板复盘';
+    document.querySelector('h1').textContent=title;
+    document.querySelector('#date').textContent=day+(day<today?' · 历史简报':'')+(daily?' · 成绩截至 ':preopen?' · 行情截至 ':' · 数据截至 ')+source;
     for(const [heading,text] of rows){
       const section=document.createElement('section'),h=document.createElement('h2'),p=document.createElement('p');
       h.textContent=heading;p.textContent=text;section.append(h,p);article.append(section);

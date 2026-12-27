@@ -37,7 +37,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(dp.daily, 'load_info', lambda: pd.DataFrame(columns=['code', 'name', 'industry']))
     monkeypatch.setattr(dp.pick_rank, 'score', lambda day, bars, special: scores)
     ask = Mock(return_value=reply())
-    monkeypatch.setattr(dp.ai_relay, 'ask', ask)
+    monkeypatch.setattr(dp.ai_relay, '_ask', ask)
     return Mock(ask=ask, clock=clock, scores=scores)
 
 
@@ -66,6 +66,8 @@ def test_packet_merges_lists_and_keeps_missing(home):
 def test_first_record_is_final(home):
     assert dp.pick(DAY) == '已封存 1 只'
     before = dp._file(DAY).read_bytes()
+    call = paper._read(dp._file(DAY))['call']
+    assert call['model']=='test-model' and call['ms']>=0 and call['cost'] is None
     home.scores['sz000002'] = .05
     assert dp.pick(DAY) == '已有当日精选'
     assert dp._file(DAY).read_bytes() == before and home.ask.call_count == 1
@@ -81,7 +83,7 @@ def test_only_picks_before_the_outcome(home, stamp):
 
 
 def test_late_reply_is_dropped(home):
-    def slow(*args):
+    def slow(*args, **kwargs):
         home.clock.return_value = datetime.fromisoformat(DAY+'T21:40:00+08:00')
         return reply()
     home.ask.side_effect = slow
@@ -129,7 +131,8 @@ def test_empty_night_is_recorded(home):
     home.ask.return_value = dict(reply(), picks=[])
     assert dp.pick(DAY) == '已封存，今晚空仓'
     text = html()
-    assert '今晚空仓' in text and '分数最高的只有 +0.40%' in text and '另有空仓 1 晚' in text
+    assert '当晚没有股票入选' in text and '今晚空仓' not in text
+    assert '分数最高的只有 +0.40%' in text and '另有空仓 1 晚' in text
 
 
 def test_settlement_against_same_night_pool(home):

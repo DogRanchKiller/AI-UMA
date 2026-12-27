@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 
@@ -20,8 +21,69 @@ def stamp(text):
     return value
 
 
+def previous_session(day):
+    from ashare import exchange_calendar
+    previous = day - timedelta(days=1)
+    while exchange_calendar.is_session(previous) is False:
+        previous -= timedelta(days=1)
+    if exchange_calendar.is_session(previous) is not True:
+        raise ValueError('上个交易日待核')
+    return str(previous)
+
+
+def complete_report(due, slot, source, rows):
+    if not isinstance(rows,list) or not all(isinstance(row,list) and len(row)==2 and
+            all(isinstance(value,str) and value.strip() for value in row) for row in rows):
+        return False
+    labels = [row[0] for row in rows]
+    day = str(due.date())
+    if slot in ('0830','0845'):
+        if source != previous_session(due.date()):
+            return False
+        if slot == '0845':
+            if labels[:1] == ['上日收盘']:
+                return labels == ['上日收盘','主要依据','局限','今日待核','时效']
+            # 原盘前版可在首行与依据之间插入价格和资金明细。
+            return len(labels)>=6 and labels[-5:]==['主要依据','开盘确认','放弃条件','风险与局限','市场背景']
+        first = '上日收盘'
+    else:
+        if source != day + {'1135':' 11:30','1430':' 14:29','1630':''}[slot]:
+            return False
+        first = '收盘统计' if slot=='1630' else '样本变化'
+    return labels == [first,'AI 观察','局限','待核对']
+
+
 def success(key, due, data, wealth, wx):
     day = str(due.date())
+    if key in ('26', '27'):
+        name = '0845-preopen' if key == '26' else '2015-scout-local'
+        receipt = json.loads((data/'automation'/day/f'{name}.json').read_bytes())
+        at = stamp(receipt['at'])
+        if receipt['day'] != day or receipt['ready'] is not True or not due <= at < due + timedelta(minutes=1):
+            return None
+        if key == '26' and receipt['source'] != previous_session(due.date()):
+            return None
+        return at
+    if key == '28':
+        path = data/'automation'/day/'1630-million.json'
+        result = json.loads(path.read_bytes())
+        end = datetime.fromtimestamp(path.stat().st_mtime,BJ)
+        if (result['day']==day and result['issues']==[] and result['reason'].strip()
+                and due <= end < due+timedelta(minutes=10)):
+            return end
+        return None
+    if key == '29':
+        from ashare import exchange_calendar
+        target = exchange_calendar.next_session(due.date())
+        if not target:
+            return None
+        result = json.loads((data/'ai_million/research'/f'{target}.json').read_bytes())
+        if (result['day']==day and result['target']==str(target) and result['reason'].strip()
+                and result['model'] and result['model']!='隔离验证' and isinstance(result['reports'],list)
+                and result['status']==('已有预案' if result['reports'] else '主动空仓')
+                and due <= stamp(result['reviewed_at']) <= stamp(result['finished_at']) < due+timedelta(minutes=12)):
+            return stamp(result['finished_at'])
+        return None
     if key in NOTICES:
         slot = NOTICES[key]
         name = 'preopen' if slot=='0845' else 'wealth-'+slot
@@ -29,12 +91,12 @@ def success(key, due, data, wealth, wx):
         start,end = stamp(receipt['time']),stamp(receipt['finish'])
         report = 'morning' if slot=='0845' else name
         date_text,source,rows = json.loads((wx.parent/'ashare-preopen/reports'/f'{day}-{report}.json').read_bytes())
-        expected = '主要依据' if slot=='0845' else 'AI 观察'
         window = 40 if slot=='0845' else 1
-        if (date_text==day and source and any(label==expected and text for label,text in rows)
+        if (date_text==day and complete_report(due,slot,source,rows)
                 and due <= start <= end < due+timedelta(minutes=window)
                 and receipt['status']=='accepted' and receipt['http']==200 and receipt['has_msgid'] is True
-                and type(receipt['errcode']) is int and receipt['errcode']==0 and receipt['length']>0):
+                and type(receipt['errcode']) is int and receipt['errcode']==0
+                and type(receipt['length']) is int and 0 < receipt['length'] <= 2000):
             return end
         return None
     if key=='25':
@@ -84,9 +146,20 @@ def success(key, due, data, wealth, wx):
                 or not due <= start < due + timedelta(minutes=1) or end < start):
             return None
         if key == '05':
+            independent = (data.parent/'independent_enabled').is_file()
+            if independent and not (data.parent/'core_only_enabled').is_file():
+                return None
             if (data.parent/'core_only_enabled').is_file():
-                state = json.loads((data/'mainline'/day/'status.json').read_bytes())
-                return end if state.get('day') == day and state.get('status') in ('正常','部分缺失','失败') else None
+                # 首次报告原样保留，补核另写带时刻的回执。与 day_status._latest 取同一版。
+                folder = data/'mainline'/day
+                latest = max(folder.glob('status-*.json'), default=folder/'status.json')
+                state = json.loads(latest.read_bytes())
+                if state.get('day') != day or state.get('status') != '正常' or state.get('missing') != []:
+                    return None
+                checked = stamp(state['at'])
+                if independent and not (due <= checked and checked.date() == end.date() == due.date()):
+                    return None
+                return max(end, checked)
             report = json.loads((data/'automation/latest.json').read_bytes())
             if (report['day'] != day or not report['checks'] or not all(c['ok'] is True for c in report['checks'].values())):
                 return None
@@ -139,10 +212,15 @@ def collect(plan, data, wealth, wx):
 def snapshot(plan, current_home):
     try:
         home = current_home()
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        os.environ['ASHARE_HOME'] = str(home)
+        if (home/'independent_enabled').is_file():
+            from deploy import hk_schedule
+            cron = subprocess.check_output(['crontab','-l'],timeout=5)
+            if not hk_schedule.installation(home,cron)['ok']:
+                raise RuntimeError('独立任务表与开关不一致')
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
         records = {'runtime': False}
     else:
-        os.environ['ASHARE_HOME'] = str(home)
         data = home/'data'
         records = collect(plan, data, data/'acceptance/wealth/W02/hongkong', Path.home()/'.ashare-wechat')
         records['runtime'] = True

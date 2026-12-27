@@ -132,9 +132,17 @@ def test_independent_relay_submission_captures_matching_proof(batch,monkeypatch,
         assert kwargs['reviewer'] == 'Maple' and packet == paper._read(root/'challenge.json')
         return rows if '缺可复核的次日失效条件' in instruction else [dict(rows[0],check=None)]
     monkeypatch.setattr(evening.ai_relay,'_ask',reply)
+    with pytest.raises(FileNotFoundError, match='Birch.json'):
+        evening.run('Maple')
+    assert not target.exists()
+    analyst = blind.packets(root)['analyst']
+    originals = []
+    for name in ('Birch', 'Cedar'):
+        originals.extend(paper._read(root/'answers'/f'{name}.json'))
+        blind.verified(root, name, analyst, capture=True)
     assert '已核 1 题' in evening.run('Maple')
     assert '已有有效答卷' in evening.run('Maple')
-    assert blind.load(ctx) == rows
+    assert blind.load(ctx) == originals + rows
 
 
 def test_import_cannot_replace_official_results_or_seals(batch, monkeypatch, tmp_path):

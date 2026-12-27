@@ -8,7 +8,7 @@
   extra.innerHTML = '<summary>更多</summary><div class="tool-list"></div>';
   const tools = extra.lastElementChild;
   const names = {盘中:'简报', 历史:'历史', 个股分析:'个股分析', 行情问答:'行情问答', 盘中跟踪:'盘中跟踪', 消息中心:'消息中心', 自动运行:'自动运行',
-    明日:'明日候选', 决策:'投资决策', 模拟:'模拟账户', 体检:'名单体检', 规则:'规则实验', 因子:'因子研究'};
+    明日:'明日候选', 决策:'投资决策', 体检:'名单体检', 规则:'规则实验', 因子:'因子研究'};
   const wide = matchMedia('(min-width:800px)');
   const home = views.querySelector('a[data-v="盘中"]');
   if (home) views.prepend(home);
@@ -55,30 +55,42 @@
   extra.addEventListener('focusout', e => {
     if (e.relatedTarget && !extra.contains(e.relatedTarget) && !wide.matches) extra.open = false;
   });
-  const page = views.querySelector('[aria-current=page]')?.dataset.v;
+  const page = nav.querySelector('.routes [aria-current=page]')?.dataset.v || views.querySelector('[aria-current=page]')?.dataset.v;
   const main = document.querySelector('main');
   if (main) {
     const skip = document.createElement('button');
     skip.className = 'skip-content';
     skip.textContent = '跳到正文';
     skip.onclick = () => {
-      const content = main.hidden ? document.getElementById('view') : main;
+      const content = [main, document.getElementById('twilight'), document.getElementById('view')]
+        .find(el => el && !el.hidden && el.getClientRects().length);
+      if (!content) return;
       content.tabIndex = -1;
       content.focus();
     };
     nav.before(skip);
   }
   // 手机上滚过标题后，顶栏仍能辨认当前栏目，尤其是从「更多」打开的页面。
-  const brand = nav.querySelector('.brand'), phone = matchMedia('(max-width:640px)');
-  if (brand && page) {
-    const title = brand.textContent;
+  const brand = nav.querySelector('.brand');
+  if (brand && page && !nav.querySelector('.shelf')) {
     const label = () => {
       const current = views.querySelector('[aria-current=page]')?.dataset.v || page;
-      brand.textContent = phone.matches ? `${title} · ${names[current] || current}` : title;
+      const name = current === '复盘' ? '完整复盘' : names[current] || current;
+      brand.textContent = name;
     };
     label();
-    phone.addEventListener('change', label);
     new MutationObserver(label).observe(views, {subtree:true, attributes:true, attributeFilter:['aria-current']});
+  }
+  if (page === '复盘') {
+    const sectors = main.querySelector('#mood .focus-industries');
+    const tools = main.querySelector('#mood .close-tools');
+    if (sectors && tools) {
+      const details = document.createElement('details');
+      details.className = 'market-extras';
+      details.innerHTML = '<summary>行业与市场详情</summary>';
+      sectors.before(details);
+      details.append(sectors, tools);
+    }
   }
   if (!box) return;
   const secondary = {

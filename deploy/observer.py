@@ -13,13 +13,15 @@ from .hk_probe import BJ, stamp
 
 LABELS = {'00': '香港连接', 'clock': '两端时钟偏差超过两分钟', 'calendar': '交易日历待更新',
           '01': '竞价任务', '02': '午间任务', '03': '首次收盘任务', '04': '晚间收盘任务',
-          '05': '日终巡检', '06': '分钟采集任务', '07': '收盘行情日期与发布标记', '08': '分钟报价时效',
+          '05': '日终巡检及业务完整性', '06': '分钟采集任务', '07': '收盘行情日期与发布标记', '08': '分钟内至少一条有效报价',
           '09': '盘前微信受理（阅读待本人核实）', '10': '正式推送回执',
           '11': '财富早盘', '12': '财富午间', '13': '财富收盘', '14': '财富晚间',
           '15': '盘前微信缺全文链接', 'runtime': '香港运行目录或交接配置',
           '16': '分钟采样质量', '17': '匿名盲评结果', '18': '香港冷备与隔离恢复', '19': '公开站点逐文件回读',
           '20':'晨报 AI 全文受理','21':'午间 AI 全文受理','22':'尾盘 AI 全文受理',
           '23':'收盘 AI 全文受理','24':'盘前 AI 全文受理','25':'AI 收盘事前记录',
+          '26':'上日收评盘前核对','27':'本地收盘初筛',
+          '28':'百万模拟日结与日证','29':'百万模拟次日研究结果',
           'bars':'日线及复权','feed':'个股补数','trend':'趋势研究','model':'模型研究',
           'decision':'决策页批次','ai':'AI 收盘数据同步','fund':'ETF 净值与全收益',
           'flow':'资金覆盖','backup':'私库日档','quality':'数据核验','d1':'D1 连续结算',
@@ -58,6 +60,35 @@ def schedule(now, formal=False, *, core=False):
     hm = minute.strftime('%H%M')
     if '0930' <= hm <= '1130' or '1300' <= hm <= '1500':
         plan['06'] = plan['08'] = minute.isoformat()
+    return plan
+
+
+def independent_plan(now, home):
+    from ashare import paths
+    if exchange_calendar.is_session(now.date()) is not True:
+        return {}
+    slots = {'26': (845, 40)}
+    if (home/'unified_enabled').is_file():
+        from .hk_probe import STAGES, NOTICES
+        slots.update({key: SLOTS[key] for key in STAGES})
+        if (home/'notify_enabled').is_file() and (home/'relay_enabled').is_file():
+            slots.update({key: (int(hm), 2) for key, hm in NOTICES.items() if key != '24'})
+    if (home/'notify_enabled').is_file() and (home/'preopen_notify_enabled').is_file():
+        slots['24'] = (845, 40)
+    million = (home/'million_writer_enabled').is_file()
+    if million:
+        slots['28'] = (1630, 10)
+    if (home/'research_jobs_enabled').is_file() and (home/'scout_local_enabled').is_file() and not paths.paused(now.date()):
+        slots['27'] = (2015, 12)
+        if million and (home/'million_relay_enabled').is_file():
+            slots['29'] = (2015, 12)
+    if (home/'publish_enabled').is_file():
+        slots['19'] = (2325, 10)
+    plan = {}
+    for key, (hm, grace) in slots.items():
+        due = now.replace(hour=hm//100, minute=hm%100, second=0, microsecond=0)
+        if now >= due + timedelta(minutes=grace):
+            plan[key] = due.isoformat()
     return plan
 
 
@@ -101,17 +132,22 @@ def assess(now, plan, records):
     return checks
 
 
-def record(path, now, checks, *, core=False):
+def record(path, now, checks, *, core=False, extra=()):
     state = json.loads(path.read_bytes()) if path.exists() else {'open': {}, 'events': []}
     opened = state['open']
     events = []
     if core:
-        for key in sorted(opened.keys() - CORE_KEYS):
+        allowed = CORE_KEYS.union(extra)
+        for key in sorted(opened.keys() - allowed):
             del opened[key]
             events.append('已停用 '+LABELS[key])
     for key, good in checks.items():
-        if core and key not in CORE_KEYS:
+        if core and key not in allowed:
             continue
+        # 固定档和分钟抽查按日核验。次日同名任务不能证明前日已补齐，连接故障则持续跟踪。
+        if key in opened and key.isdigit() and key != '00' and opened[key][:10] < str(now.date()):
+            first = opened.pop(key)
+            state.setdefault('unverified', {}).setdefault(first[:10], {})[key] = first
         if good and key in opened:
             del opened[key]
             events.append('恢复 '+LABELS[key])
@@ -128,23 +164,41 @@ def record(path, now, checks, *, core=False):
 
 
 def send_day(pre, now, report):
+    window = None
+    if isinstance(report, dict):
+        window, report = report['window'], report['report']
     day, _, rows = report
     status = rows[0][1]
     code = {'正常':'ok','部分缺失':'partial','失败':'failed'}[status]
     key = f'mainline-{now:%Y%m%d}-{code}'
     receipt = pre.WX/f'{key}.json'
-    if pre.recorded(receipt):
+    # 恢复进程已有 8 分钟硬时限；按启动档记账，不能把迟到的补发算进下一档。
+    until = {'22:20':'22:28', '22:31':'22:39'}
+    try:
+        if pre.recorded(receipt):
+            return
+    except ValueError as exc:
+        # 日终子进程的输出进入本档 report.log 或 recovery.log。
+        print(key, str(exc), flush=True)
         return
+    except RuntimeError:
+        window = window or now.strftime('%H:%M')
+        if window not in until:
+            raise
+        pre.recorded(receipt, retry_window=window)
 
     def allowed(clock):
-        return (str(clock.date()) == day and clock.strftime('%H:%M') >= '22:15'
+        hm = clock.strftime('%H:%M')
+        return (str(clock.date()) == day and hm >= '22:15'
+                and (window is None or window in until and window <= hm < until[window])
                 and not (pre.WX/'trial-1217/confirmed').exists()
                 and all((pre.STATE/f'{flag}_enabled').is_file() for flag in ('formal','private_jobs','notify','core_only')))
 
     if not allowed(now):
         raise ValueError('未启用当日日终通知或不在时窗')
     url = pre.link(report, (pre.ROOT/'reader.bin').read_bytes())
-    pre.deliver_notice(receipt, key, f'主线{status}·{day}成绩单', url, allowed)
+    options = {'retry_window':window} if window else {}
+    pre.deliver_notice(receipt, key, f'主线{status}·{day}成绩单', url, allowed, **options)
 
 
 def send_changes(pre, now):
@@ -209,12 +263,16 @@ $app = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell
 
 
 def run(ssh, path, formal=False, instance='ashare-accept-1215/full-1218', *, core=False):
-    plan = schedule(datetime.now(BJ), formal, core=core)
+    started = datetime.now(BJ)
+    plan = schedule(started, formal, core=core)
     try:
         records = probe(ssh, plan, instance)
     except (OSError, subprocess.SubprocessError, TypeError, ValueError, KeyError, IndexError):
         records = None
     now = datetime.now(BJ)
+    if started.date() != now.date():
+        # 跨午夜返回的上一日回包只判连接、时钟和运行目录。
+        plan = {}
     checks = assess(now, plan, records)
     events = record(path, now, checks, core=core)
     for event in events:

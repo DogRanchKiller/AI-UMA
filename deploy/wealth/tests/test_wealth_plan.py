@@ -72,6 +72,42 @@ def test_overlap_limits():
     assert check(rule=dict(plan,action='分批建仓',target=100))['qty'] == 100
 
 
+def test_personal_shared_customer_chain_etf_and_single_company_budget():
+    shares = dict(assets, 甲=dict(assets['甲'], sector='上游', customers=['客户','客户'], chains=['汽车']),
+                  乙=dict(assets['乙'], sector='下游', customers=['客户'], chains=['汽车']))
+    shares['基'] = dict(assets['基'], loss=900)
+    opening = dict(holding('基',600,3400000)[0],account='personal')
+    order = dict(plan,account='personal',target=500)
+    cfg = replace(personal,first_loss=150,portfolio=500)
+    result = check(ledger=[opening], rule=order, stocks=shares, cfg=cfg)
+    assert result['before']['events']=={'共同客户·客户':600000,'产业链·汽车':600000}
+    assert result['before']['event_losses']['产业链·汽车']==60000
+    assert result['after']['names']=={'甲':800000,'乙':300000}
+    assert result['after']['weights_bp']['names']['甲']==2000
+    assert result['risk_review']['losses']['单股累计风险']==54450
+    assert result['risk_review']['losses']['组合风险']==82150
+    strict = check(ledger=[opening],rule=order,stocks=shares,cfg=replace(cfg,sector=2500))
+    assert strict['qty']==300 and strict['reason']=='共同事件穿透上限'
+    shares['基'] = dict(shares['基'],weights={'甲':5000,'乙':2000})
+    gap = check(ledger=[opening],rule=order,stocks=shares,cfg=cfg)
+    assert gap['qty']==0 and gap['before']['unknown']==180000
+    assert gap['before']['event_losses']['共同客户·客户']==60000
+
+
+def test_personal_jump_limit_and_earmarks_after_pending_orders():
+    base = dict(opening,account='personal')
+    rule = dict(plan,account='personal',stop=9800,target=900)
+    cfg = replace(personal,first_loss=150,cumulative=300)
+    card = check(ledger=[base],rule=rule,cfg=cfg)
+    assert card['qty']==300 and card['reason']=='新增跳空压力超过组合预算'
+    reserved = dict(event('reserve','10:00',amount=1500000,purpose='等公告',review_at=day+'T10:10:00'),account='personal')
+    pending = dict(order,account='personal',code='乙')
+    frozen = check(ledger=[base,reserved,pending],rule=rule,cfg=cfg)
+    assert (frozen['available'],frozen['spendable'],frozen['reserved'])==(1699500,199500,300500)
+    assert frozen['qty']==100 and frozen['reason']=='计划预留待释放'
+    assert frozen['risk_review']['adjustments'][0]['action'].startswith('先核在途买单')
+
+
 def test_breach_cannot_revive_or_replace_with_missing_quote():
     alert = check('10:00')
     breached = check('10:05', price=10.01, previous=alert)
@@ -80,6 +116,21 @@ def test_breach_cannot_revive_or_replace_with_missing_quote():
     assert gap['price'] is None and not gap['qty']
     assert recovered['qty']==0 and '失效' in recovered['reason']
     assert check('10:15', rule=dict(plan,id='replacement'), previous=recovered)['qty']==300
+
+
+@pytest.mark.parametrize('code', ['sh510300', 'sh510880', 'sz159915', 'sh513100', 'sh518880', 'sh511010', 'sz123001'])
+def test_personal_sale_fee_and_planned_loss_by_instrument(code):
+    def sale(symbol, owner):
+        ledger = [dict(holding(symbol, 200, 1800000)[0], account=owner)]
+        return check(ledger=ledger, stocks={symbol:assets['甲']}, cfg=personal if owner=='personal' else Trial(),
+                     rule=dict(plan, action='减仓', code=symbol, account=owner, low=10000, target=100))
+
+    exempt = sale(code, 'personal')
+    assert (exempt['fee'], exempt['net']) == (500, 99500)
+    assert (exempt['before']['planned'], exempt['after']['planned']) == (10700, 5600)
+    for card in (sale('sh600001', 'personal'), sale(code, account)):
+        assert (card['fee'], card['net']) == (550, 99450)
+        assert (card['before']['planned'], card['after']['planned']) == (10800, 5650)
 
 
 def test_sellable_as_of_review_and_outstanding_orders():

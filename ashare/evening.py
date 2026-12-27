@@ -318,6 +318,11 @@ def run(job):
                 blind.verified(root,job,packet,capture=True)
             return '已有有效答卷'
         return '已有隔离草稿' if preview else _submit(job,day,folder,target)
+    if not preview and day >= blind.START and review.ROLES.get(job)=='challenge':
+        analyst = blind.packets(root)['analyst']
+        for name, role in review.ROLES.items():
+            if role == 'analyst':
+                blind.verified(root, name, analyst)
     config_path = paths.HOME/'inference.json'
     if config_path.is_file():
         config = paper._read(config_path)

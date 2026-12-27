@@ -8,7 +8,7 @@ from datetime import date, datetime, timedelta
 
 import pandas as pd
 
-from . import board, exchange_calendar, flow_audit, market_read, paths, sources
+from . import board, brief_changes, exchange_calendar, flow_audit, market_read, paths, sources, value_review
 
 
 def _number(x):
@@ -66,7 +66,7 @@ def screens(day, q):
     return trend, value, report, _number(pe)
 
 
-def build(day, lists, summary, page):
+def build(day, lists, summary, page, *, complete=True):
     if not _day(day):
         return None
     following = exchange_calendar.next_session(date.fromisoformat(day))
@@ -107,9 +107,26 @@ def build(day, lists, summary, page):
                                        label=e.get('label'), pe=v['pe'], source=v.get('peSource')))
     grouped = {k: [dict(industry=name, rows=list(rows.values())) for name, rows in
                    sorted(g.items(), key=lambda item: -len(item[1]))] for k, g in groups.items()}
-    return dict(day=day, target=target, groups=grouped, cover=cover, fallback=fallback, bookDates=dates,
-                up=summary.get('up'), down=summary.get('down'), industries=industries, names={c: q['name'] for c, q in stocks.items()},
-                poolMissing=summary.get('zt') is None, auction=_auction(target, selected), risks=risks)
+    current = value_review.snapshot(day, stocks, [c for group in groups['value'].values() for c in group])
+    batch = dict(day=day, target=target, groups=grouped, cover=cover, fallback=fallback, bookDates=dates,
+                 valueReview=value_review.review(current), up=summary.get('up'), down=summary.get('down'),
+                 industries=industries, names={c: q['name'] for c, q in stocks.items()},
+                 poolMissing=summary.get('zt') is None, auction=_auction(target, selected), risks=risks)
+    # 旧存档可能只留下摘要和个股页；有涨停却没有名单时，不能据此推断上日成员全部退出。
+    if not lists and summary.get('zt'):
+        complete = False
+    batch['changes'] = brief_changes.build(batch, stocks, lists, summary, complete)
+    return batch
+
+
+def seal_value(batch, page, write, today):
+    if not batch or batch['day'] != today.isoformat() or not batch['cover']['total']:
+        return
+    stocks, _, _ = _stocks(batch['day'], page)
+    if len(stocks) != batch['cover']['total']:
+        raise ValueError('个股资料与价值简报覆盖不符')
+    selected = [r['code'] for g in batch['groups']['value'] for r in g['rows']]
+    value_review.save(value_review.snapshot(batch['day'], stocks, selected), write)
 
 
 def _close_view(summary, picks, industries):
@@ -334,7 +351,7 @@ def _snapshot(batch, market, today):
         if not path.is_file():
             break
         earlier = load(path)
-        for code in set().union(*earlier['groups'].values()):
+        for code in sorted(set().union(*earlier['groups'].values())):
             if code in prices:
                 moves.setdefault(str(day), {})[code] = round(100 * (prices[code] - 1), 4)
         if n < 3:
@@ -349,6 +366,7 @@ def record(batch, market, write, today):
         return
     path = paths.DATA/'brief'/f'{today}.json'
     current = _snapshot(batch, market, today)
+    brief_changes.save_industry(str(today), batch.get('changes', {}).get('industry'), write)
     previous = []
     if path.exists():
         old = load(path)

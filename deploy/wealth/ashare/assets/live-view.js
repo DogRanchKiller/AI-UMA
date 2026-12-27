@@ -1,6 +1,31 @@
 
 const srcKeys = () => Object.keys(LOADERS).filter(k => k !== 'quotes' || allRows().length || S.watch?.codes.length);
 
+// 首页和盘中页共用当前批次。资金、池子的接收时间不能替代名单报价时间。
+function quoteStatus() {
+  const [state, detail] = linkState('quotes', true);
+  const q = S.quotes, now = bj(Date.now()), pause = PAUSE[phase(now)];
+  const parts = [];
+  if (pause) parts.push(phase(now) === 'pre' && now.min >= 565 && q.day === now.day ? '集合竞价' : pause);
+  if (state === 'err') parts.push('报价更新失败');
+  else if (state === 'warn') parts.push('报价待核对');
+  else if (q.day && q.day < now.day) parts.push('上次行情');
+  parts.push(detail);
+  if (srcKeys().includes('quotes') && q.next > Date.now() && bj(q.next).day === now.day && !q.busy)
+    parts.push((q.error ? '再试 ' : '下次取数 ') + hms(q.next));
+  const text = parts.join(' · ');
+  const at = $('status-at');
+  if (at.textContent !== '名单行情 · ' + text) at.textContent = '名单行情 · ' + text;
+  if (CFG.online && S.view === '今天') {
+    const line = $('view-f').contentDocument?.getElementById('today-quotes');
+    if (line) {
+      const summary = (staleList() ? '名单日期待核 · ' : '') + text;
+      if (line.textContent !== summary) line.textContent = summary;
+      line.dataset.state = state;
+    }
+  }
+}
+
 function statusBox() {
   const now = bj(Date.now()), p = phase(now), trading = p === 'am' || p === 'pm', keys = srcKeys();
   const latest = keys.map(k => S[k].day).filter(Boolean).sort().pop() || '', live = latest === now.day;
@@ -27,8 +52,7 @@ function statusBox() {
   if (errs.length) errs.push('<li class="go"><a href="#links">看数据链路</a></li>');
   $('status').className = 'status ' + (errs.length ? 'bad' : live && trading ? 'live' : 'idle');
   $('status-text').textContent = text;
-  const at = Math.max(0, ...keys.map(k => S[k].at));
-  $('status-at').textContent = at ? '最近取数 ' + (bj(at).day === now.day ? hms(at) : stamp(at)) : '';
+  quoteStatus();
   $('status-errs').innerHTML = errs.join('');
   $('status-errs').hidden = !errs.length;
   linksBox(stale, late, states);
@@ -72,7 +96,7 @@ function quoteCoverage(s, opened, late) {
   const incomplete = good + (opened ? 0 : count.尚无成交) < total;
   return {state: incomplete ? 'warn' : good ? 'ok' : 'idle', detail: parts.join(' · ')};
 }
-function linkState(k) {
+function linkState(k, compact = false) {
   const s = S[k], ms = Date.now(), now = bj(ms), p = phase(now);
   if (k === 'quotes' && !allRows().length && !S.watch?.codes.length) return ['idle', '名单是空的，没有要取的股票'];
   if (s.error) return ['err', s.error + (s.at ? '；显示的是 ' + (bj(s.at).day === now.day ? '' : md(bj(s.at).day) + ' ') + hm(s.at) + ' 取到的数' : '')];
@@ -102,7 +126,7 @@ function linkState(k) {
     return ['warn', (opened ? '仍是旧数据' : '未见今日数据，休市日除外') + ' · ' + detail];
   if (state !== 'ok') return [state, detail];
   if (late(time)) return ['warn', '数据已落后 · ' + detail];
-  return ['ok', detail + ' · ' + LINK_RATE[k]];
+  return ['ok', compact ? detail : detail + ' · ' + LINK_RATE[k]];
 }
 function linksBox(stale, late, states = {}) {
   const box = $('links-3d');
@@ -521,8 +545,18 @@ function render() {
   const d = S.data;
   // 线上版另写这一版几点更新（GitHub Pages 给的 Last-Modified）：名单、点评是哪天的，和网站最近一次更新分开看
   const made = d?.brief && d.made?.startsWith(d.day.slice(5) + ' ') ? d.made.slice(6) : d?.made;
+  const published = CFG.online && S.sent > 0;
+  const sameDay = d?.brief && published && bj(S.sent).day === d.day;
   $('made').textContent = [d && d.day ? '名单 ' + md(d.day) + (made ? ' · 生成于 ' + made : '') : '',
-                           CFG.online && S.sent > 0 ? '线上这一版 ' + stamp(S.sent) + ' 更新' : ''].filter(Boolean).join(' · ');
+                           sameDay ? '更新于 ' + hm(S.sent) : published ? '线上这一版 ' + stamp(S.sent) + ' 更新' : ''].filter(Boolean).join(' · ');
+  if (CFG.online) {
+    const offline = window.navigator?.onLine === false;
+    $('sync').hidden = !S.cached && !S.dataError && !offline;
+    $('sync-state').textContent = (offline ? '当前离线' : S.dataError ? '更新失败' : '正在更新') +
+      ` · 显示 ${d?.day || ''} 保存的简报`;
+    $('sync-retry').hidden = !S.dataError && !offline;
+    if (typeof twilight !== 'undefined') twilight.sync();
+  }
   statusBox();
   briefView();
   judgeBox();

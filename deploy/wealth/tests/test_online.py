@@ -276,6 +276,69 @@ def test_pages_seal_round_trip_and_stable_ciphertext(site, remotes):
     assert _git_at(public, 'rev-parse', 'main') == head
 
 
+def test_large_brief_round_trip_and_worker_version():
+    data = {'pages_v': 'sample', 'brief': {'groups': ['行业观察'] * 1200}}
+    key = bytes(32)
+    files = online.site_files(data, {'复盘': '<p>复盘</p>'}, key, 'AAAA', 1000)
+    box = json.loads(files['data.json'])
+    shell = live.shell(files['index.html'])
+    assert box['z'] == 'gzip' and len(files['data.json']) < 4096
+    assert _open(box, key) == {**data, 'shell': shell}
+    assert shell and shell in files['brief-worker.js']
+
+
+def test_home_index_matches_full_brief_and_changes_without_page_update():
+    key = bytes(32)
+    data = dict(pages_v='same', ranking={'rows': ['甲']}, lists=[{'pct': 1}],
+                brief=dict(target='2026-12-24', up=511, down=2506, risks={'甲': [1, 2]}))
+
+    def pack():
+        files = online.site_files(data, {'复盘': '复盘'}, key, 'AAAA', 1)
+        index = _open(json.loads(files['pages-index.json']), key)
+        full = json.loads(files['data.json'])
+        home = index['home']
+        assert home['briefTag'] == full['tag']
+        assert home['brief'] == {'target': '2026-12-24', 'up': 511, 'down': 2506}
+        assert home['ranking'] == data['ranking'] and home['lists'] == data['lists']
+        assert _open(full, key)['brief'] == data['brief']
+        assert home['pages_v'] == index['v'] and home['shell'] == live.shell(files['index.html'])
+        return index
+
+    old = pack()
+    data['brief']['risks'].clear()
+    new = pack()
+    assert old['tags'] == new['tags'] and old['home']['briefTag'] != new['home']['briefTag']
+
+
+def test_market_archive_preserves_turns_and_stock_history():
+    from ashare import web_discover
+
+    key = bytes(32)
+    code = 'sh600001'
+    old = ['甲', '家电', -3, 10, 1.1, -25000, False, 21]
+    current = ['甲', '家电', 2, 10.2, 1.4, 5000, True, 22]
+    market = {'2026-12-16': {'rows': {code: old}}, '2026-12-17': {'rows': {code: current}}}
+    html = web_discover.page(dict(market=market, dates=list(market), errors=[], changes={}, candles={}))
+    files = online.site_files({'pages_v': 'v1'}, {'发现': html}, key, 'AAAA', 1)
+    tags = _open(json.loads(files['pages-index.json']), key)['tags']
+    assert _open(json.loads(files['pages.json']), key)['pages']['发现'] == html
+
+    def opened(name):
+        box = json.loads(files['page-' + name + '.json'])
+        assert box['tag'] == tags[name]
+        return _open(box, key)['pages'][name]
+
+    data = online._market_data(opened('发现'))['market']
+    assert data['2026-12-17'] == market['2026-12-17']
+    first = data['2026-12-16']
+    assert 'rows' not in first and first['trail'][code] == [-25000, False]
+    name, tag = first['archive']
+    assert tag == tags[name]
+    assert json.loads(opened(name)) == {'day': '2026-12-16', 'rows': {code: old}}
+    assert json.loads(opened('detail-1'))['past']['2026-12-16'][code] == old
+    assert json.loads(opened('directory')) == {'day':'2026-12-17','rows':{code:['甲', '家电', 2, 10.2]}}
+
+
 def test_lazy_pages_share_authenticated_details_and_keep_offline_copy():
     key = bytes(32)
     values = list(range(15))

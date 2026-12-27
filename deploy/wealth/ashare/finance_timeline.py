@@ -119,6 +119,26 @@ def timeline(code, start='2018-01-01', end=_END):
     return result
 
 
+def decision_rows(frame, as_of):
+    """单股时间线的事前截面。整行版本须已可见且已采集，不携带事后名册或对照资料。"""
+    cutoff = pd.Timestamp(as_of)
+    if cutoff.tzinfo is None:
+        raise ValueError('决策时刻须带时区')
+    local = cutoff.tz_convert('Asia/Shanghai')
+    day = local.date().isoformat()
+    # 这里是完整日线，即使上游可见时间早报，也不能在收盘前看当天高低收。
+    finished = frame.date.lt(day) | (frame.date.eq(day) & (local.hour >= 15))
+    known = (finished & frame.available_at.le(cutoff) & frame.observed_at.le(cutoff)
+             & frame.listing_status.eq('listed') & frame.identity_ok & frame.isST.eq(0)
+             & frame.trading_confirmed & frame.price_basis.eq('unadjusted')).fillna(False)
+    selected = frame.loc[known].copy()
+    selected.attrs = {}
+    # 不跳过不可见、停牌、ST 或跨源接缝日，也不把除权后的原价直接串在昨收上。
+    link = frame.link_previous & known.shift(fill_value=False) & frame.preclose.eq(frame.close.shift())
+    selected['link_previous'] = link.loc[known]
+    return selected
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('code')

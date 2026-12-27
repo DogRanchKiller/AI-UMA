@@ -55,6 +55,118 @@ def test_preview_expiry_coverage_and_missing():
     assert not sim._root().exists()
 
 
+@pytest.fixture(params=[False, True], ids=['normal', 'core'])
+def writable(request, tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, 'HOME', tmp_path)
+    (tmp_path/'private_jobs_enabled').touch()
+    if request.param:
+        (tmp_path/'core_only_enabled').touch()
+
+
+def test_weekend_cannot_backfill_and_monday_only_seals_next_session(writable, monkeypatch):
+    from ashare import decision_feed, evidence
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+
+    monkeypatch.setattr(sim, 'datetime', Clock)
+    monkeypatch.setattr(evidence, 'flows', lambda day: desk(day)['flows'])
+
+    def settle(day, when, update=True):
+        nonlocal clock
+        clock = datetime.fromisoformat(when)
+        data = dict(desk=desk(day), dates=[day], price={}, market={day:dict(lists={A:'首板'}, complete=True)})
+        return decision_feed.settle(data, update=update)['simulation']
+
+    clock = datetime.fromisoformat('2026-12-10T20:45+08:00')
+    sim.report(desk('2026-12-10'), update=True, now=clock)
+    market(FRI, 10, 10, 10)
+    friday = settle(FRI, FRI+'T16:35+08:00')
+    assert friday['account']['positions'][A]['days'] == 1
+    root = sim._root()
+    original = {p:p.read_bytes() for p in root.rglob('*.json')}
+    preview = settle(FRI, '2026-12-12T10:00+08:00', update=False)
+    assert not preview['issue'] and preview['plan'] == friday['plan'] and 'sealed' not in preview['plan']
+    assert {p:p.read_bytes() for p in root.rglob('*.json')} == original
+    for when in (FRI+'T16:00+00:00', '2026-12-12T10:00+08:00', '2026-12-13T21:00+08:00'):
+        late = settle(FRI, when)
+        assert late['issue'] == '不补录过期预案' and 'sealed' not in late['plan']
+        assert all(row['qty'] == 0 for row in late['plan']['rows'])
+        assert {p:p.read_bytes() for p in root.rglob('*.json')} == original
+
+    market(MON, 10, 10, 10)
+    monday = settle(MON, MON+'T16:35+08:00')
+    book = root/'book'/f'{MON}.json'
+    settled = json.loads(book.read_bytes())
+    assert settled['planned'] is False and settled['trades'] == []
+    assert settled['account']['positions'][A]['days'] == 2
+    assert settled['account']['cash'] == friday['account']['cash'] and settled['equity'] == friday['equity']
+    assert 'sealed' not in monday['plan']
+    original[book] = book.read_bytes()
+    target = root/'plans'/f'{TUE}.json'
+    settle(MON, MON+'T20:44+08:00')
+    settle(MON, MON+'T20:45+08:00', update=False)
+    assert not target.exists()
+    plan = settle(MON, MON+'T20:45+08:00')['plan']
+    assert plan['target'] == TUE and plan['sealed'] == MON+'T20:45:00+08:00'
+    original[target] = target.read_bytes()
+    assert settle(MON, MON+'T21:40+08:00')['plan'] == plan
+    assert {p:p.read_bytes() for p in root.rglob('*.json')} == original
+
+
+def test_normal_settle_command_catches_up_book_but_not_plan(tmp_path, monkeypatch):
+    import sys
+    from ashare import decision_feed, discover, evidence, web_decision
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromisoformat('2026-12-12T10:00+08:00').astimezone(tz)
+
+    class BeforeRender(BaseException):
+        pass
+
+    def observe(data, settled):
+        result.update(settled['simulation'])
+        raise BeforeRender
+
+    monkeypatch.setattr(paths, 'HOME', tmp_path)
+    (tmp_path/'private_jobs_enabled').touch()
+    monkeypatch.setattr(paths, 'LOG', tmp_path/'run.log')
+    run(desk('2026-12-10'), '20:45')
+    market(FRI, 10, 10, 10)
+    data = dict(desk=desk(FRI), dates=[FRI], price={}, market={FRI:dict(lists={A:'首板'}, complete=True)})
+    monkeypatch.setattr(daily, 'load_info', lambda: {})
+    monkeypatch.setattr(discover, 'build', lambda _: data)
+    monkeypatch.setattr(evidence, 'flows', lambda _: data['desk']['flows'])
+    monkeypatch.setattr(sim, 'datetime', Clock)
+    monkeypatch.setattr(decision_feed, 'datetime', Clock)
+    monkeypatch.setattr(sys, 'argv', ['decision_feed', 'settle'])
+    monkeypatch.setattr(web_decision, 'build_from_settlement', observe)
+    result = {}
+    with pytest.raises(BeforeRender):
+        decision_feed.main()
+    root = sim._root()
+    assert (root/'book'/f'{FRI}.json').is_file() and result['fills'] == 1
+    assert not (root/'plans'/f'{MON}.json').exists() and not (root/'book'/f'{MON}.json').exists()
+    assert result['issue'] == '不补录过期预案' and 'sealed' not in result['plan']
+
+
+def test_reuses_v1_sunday_seal_without_rewriting(writable):
+    d = desk(FRI)
+    plan = run(d, update=False)['plan']
+    plan.update(version=1, sealed='2026-12-13T20:45:00+08:00', dataTime=d['feed']['updated'])
+    path = sim._root()/'plans'/f'{MON}.json'
+    sim._save(path, plan)
+    original = path.read_bytes()
+    assert sim.report(d, update=True, now=datetime.fromisoformat('2026-12-13T21:00+08:00'))['plan'] == plan
+    market(MON, 10, 10, 10)
+    assert run(desk(MON), '16:35')['fills'] == 1
+    assert path.read_bytes() == original
+
+
 def test_forward_only_fills_blocked_exit_and_replay():
     d = desk(FRI)
     plan = run(d)['plan']

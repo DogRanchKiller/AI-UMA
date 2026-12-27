@@ -3,6 +3,7 @@ const sheet = document.querySelector('dialog');
 const esc = x => String(x ?? '待核').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
 const times = ['今日','近 7 日','近 1 月','近 3 月','今年','全部'];
 const labels = {home:'首页', market:'市场', ask:'AI 助手', invest:'投资', more:'更多', messages:'消息中心'};
+const aliases = {};
 const periods = ['日','周','月'];
 let data, index, originalCards, masked=false, view='', period=2, metric='gain', group='short', sector='', busy='', selected='', from='首页';
 const positions = new Map();
@@ -87,7 +88,7 @@ function budgetView(mode) {
     <div aria-live="polite">${result}<div class="entry">${limits}</div><p>${state?.history_gap?'历史账本有变，暂停新增':state?.paused?'回撤触及 7%，暂停常规新增':state?'未触及 7% 回撤暂停线':'估值待核'}</p></div>
     ${close?`<div class="entry"><b>收盘利润保护</b><p>净收益 ${money(close.profit)} · 回撤目标 ${close.active_drawdown_bp/100}%</p><p>${esc(close.reason)}</p></div>`:''}
     <small>虚构账户，按净资产 ${money(c.equity)} 计算。行业上限 ${group.sector/100}% 和费用均为样例。试算不改变已确认的委托与成交。</small><div id="exception-trial"></div>`);
-  if(data.ledger) window.wealthException(byId('exception-trial'),async payload=>{
+  if(data.ledger&&!data.marketOnly) window.wealthException(byId('exception-trial'),async payload=>{
     const result=await fetch('/exception',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     if(!result.ok) throw Error('演练状态待核，请重新打开核对。');
     return result.json();
@@ -121,7 +122,7 @@ function market() {
     const [name,industry,pct,flow]=data.summary[k];
     return `<button class="line stock" data-code="${esc(k)}"><span>${esc(name)} <small>${esc(industry)}<br>${k.slice(2)} · 净额 ${flow==null?'待核':(flow/10000).toFixed(0)+' 万'}</small></span><b class="${pct>0?'up':pct<0?'down':''}">${pct.toFixed(2)}%</b></button>`;
   }).join('');
-  return block('收盘简报',`<p>${data.marketDay} · 趋势 ${data.groups.trend.length} 只，价值 ${data.groups.value.length} 只。行业按入选数量排列。${data.industryFallback?'行业分类含回退。':''}</p><div class="filters">${select('名单',names,group)}${select('行业',options,sector)}</div><p>${rows.length} 只 · 点击个股加载量价、K 线和公告</p>${list||'暂无匹配'}`)+research();
+  return block('收盘简报',`<p>${data.marketDay} · 趋势 ${data.groups.trend.length} 只，价值 ${data.groups.value.length} 只。行业按入选数量排列。${data.industryFallback?'行业分类含回退。':''}</p><div class="filters">${select('名单',names,group)}${select('行业',options,sector)}</div><p>${rows.length} 只 · 点击个股加载量价、K 线和公告</p>${list||'暂无匹配'}`)+(data.personalBook?'':research());
 }
 function research() {
   return block('机会变化 · 12 月 15–16 日',Object.entries(data.states).map(([k,v])=>`<div class="entry"><b>${esc(k)}</b><p>首见 ${v['首见']||0} · 延续 ${v['继续观察']||0} · 失效 ${v['条件未再满足']||0}</p></div>`).join('')+
@@ -137,8 +138,8 @@ function more(c) {
 function messages(c) {
   const replay=data.messageReplay?.[data.cards===originalCards?c.version:3];
   const rows=replay?.rows??data.messages.filter(r=>r.version<=c.version);
-  return block(`当前 · 第 ${c.version} 版`,`${esc(cardLabel(c))} · ${esc(c.reason)}<br>${btn('history','当前依据')} <a href="#home">回首页</a>`)+
-    (data.media&&!masked?block('助手进展','<div id="updates" role="status">正在读取…</div>'):'')+
+  return block(`当前 · 第 ${c.version} 版`,`${esc(cardLabel(c))} · ${esc(c.reason)}<br>${btn('history','当前依据')} <a href="#home">回${labels.home}</a>`)+
+    (data.media&&!masked&&!data.personalBook?block('助手进展','<div id="updates" role="status">正在读取…</div>'):'')+
     (data.trialDelivery?block('推送演练 · 仅本机',`<div id="trial-summary" role="status">正在读取…</div>
       <div class="actions"><button id="trial-toggle" hidden></button><a href="/devices">管理设备</a><button id="trial-refresh">刷新状态</button></div>
       <div id="trial-rows"></div><small>使用虚构消息和设备，不会发送到手机。</small>`):'')+
@@ -202,32 +203,38 @@ async function pushControls(host) {
 }
 function ask(c) {
   if (data.media) return assistantPanel(c);
+  if(data.personalBook&&view==='ask'){
+    if(masked) return block('内容已隐藏','显示金额后可继续问答。');
+    return desk.code?'<div id="own" class="ws-chat-page"></div>':block('个股问答','<a href="#home">到今天选择股票 ›</a>');
+  }
   return block('本机问答',`<p>引用${esc(from)} · ${selected?esc(data.summary[selected][0])+' '+data.marketDay:`${esc(c.code)} ${clock(c)} 第 ${c.version} 版`}</p>
     <div class="actions">${btn('why','依据是什么？')}${btn('risk','还缺什么？')}</div><p id="answer" role="status"></p><small>仅查询样例与研究档案。连续对话、记忆和后台任务待接入。</small>`);
 }
 function render() {
-  window.wealthPlanChanged?.(index, Boolean(busy)||data.cards!==originalCards);
+  if(!data.marketOnly) window.wealthPlanChanged?.(index, Boolean(busy)||data.cards!==originalCards);
   const c=nowCard();
   byId('caption').textContent=`模拟账户 · ${c.at.slice(0,10)} ${clock(c)} · ${cardLabel(c)}`;
   byId('title').textContent=labels[view];
+  if(data.personalBook) document.querySelector('footer span').textContent=['home','book','results','messages'].includes(view)?'个人流水与 AI 模拟分别核算':'演练与研究资料';
   byId('mask').textContent=masked?'显示金额':'隐藏金额';
-  byId('status').textContent=[location.hash.startsWith('#notice-')&&index===9?'已打开最新状态，旧提醒仅供回看。':'',busy?`已暂停 · ${busy} 再核价`:'',data.cards!==originalCards?'未委托演练 · 本次没有成交。':index===3?'有待核成交，请先核对回报。':index===5?'价格已越界，请先核对剩余委托。':''].filter(Boolean).join(' ');
-  if(view==='book') renderBook();
+  byId('status').textContent=data.personalBook?(location.hash.startsWith('#notice-')?'旧演练仅供回看，以下为最新演练。':''):[location.hash.startsWith('#notice-')&&index===9?'已打开最新状态，旧提醒仅供回看。':'',busy?`已暂停 · ${busy} 再核价`:'',data.cards!==originalCards?'未委托演练 · 本次没有成交。':index===3?'有待核成交，请先核对回报。':index===5?'价格已越界，请先核对剩余委托。':''].filter(Boolean).join(' ');
+  if(data.personalBook) renderOwn();
+  else if(view==='book') renderBook();
   else byId('content').innerHTML=({home,invest:investment,market,more,messages,ask})[view](c);
   if (byId('updates')) taskMessages(byId('updates'));
   if (byId('push-controls')) pushControls(byId('push-controls'));
   if (byId('trial-toggle')) trialControls(byId('trial-toggle'));
-  byId('chat').hidden=view==='ask'||view==='book';
-  document.querySelectorAll('nav a').forEach(a=>a.hash==='#'+(view==='book'?'invest':view)?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'));
+  byId('chat').hidden=data.personalBook||view==='ask'||view==='book';
+  document.querySelectorAll('nav a,main>header a').forEach(a=>a.hash==='#'+(view==='book'&&!data.personalBook?'invest':view)?a.setAttribute('aria-current','page'):a.removeAttribute('aria-current'));
 }
 function route() {
-  if (!data) return;
+  if (!data||!byId('app')) return;
   if (sheet.open) sheet.close();
-  const hash=location.hash.slice(1);
+  const hash=aliases[location.hash.slice(1)]||location.hash.slice(1);
   if (view) positions.set(view,scrollY);
   if (view && view!=='ask') from=labels[view];
   if (hash.startsWith('notice-')) {data.cards=originalCards;index=data.cards.length-1; busy='';}
-  view=Object.hasOwn(labels,hash)?hash:'home';
+  view=Object.hasOwn(labels,hash)?hash:data.personalBook&&hash.startsWith('notice-')?'drill':'home';
   if (data.media) assistantRoute();
   if (view!=='ask') selected='';
   render();
@@ -290,33 +297,60 @@ function question() {
   modal('问问 AI',ask(nowCard()),true);
 }
 function watchSession(){
-  let timer, deadline;
+  let turn=0, timer, deadline;
   const leave=()=>{
+    conceal();
     document.body.replaceChildren();
     location.replace(location.hash==='#messages'?'/desk.html?messages':'/desk.html');
   };
-  async function verify(){
+  const offline=document.createElement('dialog');
+  offline.setAttribute('aria-labelledby','offline-title');
+  offline.innerHTML=`<header><h2 id="offline-title">暂时连不上</h2></header><p role="status"></p><div class="actions"><button class="primary">重试</button></div>`;
+  document.body.append(offline);
+  const hint=offline.querySelector('p'),retry=offline.querySelector('button');
+  retry.onclick=()=>{hint.textContent='正在重试…';verify()};
+  offline.oncancel=event=>event.preventDefault();
+  // 浏览器可强制关闭弹窗，资料仍隐藏时须留住重试入口。
+  offline.onclose=()=>{if(byId('app').hidden) offline.showModal()};
+  // 切后台、离开或退出后，在途核对作废；回到前台重新核对成功才显示资料。
+  const app=byId('app'),conceal=()=>{turn++;clearTimeout(timer);app.hidden=true};
+  async function verify(tick=false){
+    if(document.hidden) return conceal();
+    if(!byId('app')) return;
     clearTimeout(timer);
+    const current=++turn;
     try{
-      const result=await fetch('/session',{cache:'no-store'});
-      if(!result.ok) return leave();
+      const result=await fetch('/session',{cache:'no-store',signal:AbortSignal.timeout(30000)});
+      if(current!==turn) return;
+      if(result.status===401) return leave();
+      if(!result.ok) throw Error('session');
       const {remaining}=await result.json();
+      if(current!==turn) return;
       clearTimeout(deadline);
       deadline=setTimeout(leave,remaining*1000);
-      timer=setTimeout(verify,60000);
+      timer=setTimeout(()=>verify(true),60000);
       byId('app').hidden=false;
       const refresh=byId('trial-refresh');
       if(refresh&&!refresh.disabled) refresh.click();
-    }catch{leave()}
+      if(offline.open){offline.close();resumeBook()}
+      else if(tick&&data.personalBook&&byId('own')&&!sheet.open) renderOwn('',true,true);
+    }catch{
+      if(current!==turn) return;
+      byId('app').hidden=true;
+      hint.textContent='账户内容已隐藏，请检查网络后重试。';
+      if(!offline.open) offline.showModal();
+      timer=setTimeout(()=>verify(true),60000);
+    }
   }
   document.addEventListener('visibilitychange',()=>{
-    if(document.hidden) byId('app').hidden=true;
+    if(document.hidden) conceal();
     else verify();
   });
-  window.addEventListener('pageshow',e=>{if(e.persisted) verify()});
-  window.addEventListener('pagehide',()=>{byId('app').hidden=true});
+  window.addEventListener('pageshow',e=>{if(e.persisted) byId('app')?verify():leave()});
+  window.addEventListener('pagehide',conceal);
   byId('lock').textContent='退出';
   byId('lock').onclick=()=>{
+    conceal();
     const form=document.createElement('form');
     form.method='post';form.action='/desk.html?logout';
     document.body.replaceChildren(form);form.submit();
@@ -327,13 +361,13 @@ byId('gate').onsubmit=async event=>{
   event.preventDefault();
   const button=event.target.querySelector('button');
   button.disabled=true;
-  byId('hint').textContent='正在解锁样例…';
+  byId('hint').textContent=byId('pin').hidden?'正在打开…':'正在解锁样例…';
   try {
     const raw=await derive(byId('pin').value,trialBox.salt,trialBox.iter);
     data=await unseal(trialBox,raw);
     if (!data) {byId('hint').textContent='试用码不符，请重试。';return;}
     originalCards=data.cards;index=data.cards.length-1;
-    if(window.wealthPlanIndex) index=await window.wealthPlanIndex(index);
+    if(!data.marketOnly&&window.wealthPlanIndex) index=await window.wealthPlanIndex(index);
     byId('pin').value='';byId('hint').textContent='';
     document.body.classList.remove('locked');byId('gate').hidden=true;byId('app').hidden=false;
     route();performance.mark('desk-ready');

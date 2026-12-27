@@ -67,6 +67,146 @@ def test_groups_peers_and_split_with_date_cutoff(archive):
     assert '东财全天净流入 0.05 万元' in leader['reason']
     assert '午后净流出 0.02 万元' in leader['risk']
     assert '全天净额为零' in peer['reason']
+    assert report['lists_ok']
+    rows = {r['code']: r for r in report['research']['candidates']}
+    facts = {s['kind']: s for s in rows[LEADER]['sources']}
+    assert facts['相对趋势']['fact']['peer'] == rows[LEADER]['evidence']['相对趋势'] == 20
+    assert facts['午后净额']['stance'] == '反对' and facts['午后净额']['fact'] == -200
+    assert facts['行情']['source_id'] == facts['全天净额']['source_id'] == facts['午后净额']['source_id']
+    assert all(s['visible'] == '' for s in rows[LEADER]['sources']) and rows[LEADER]['gaps']
+    zero = {s['kind']: s for s in rows[PEER]['sources']}
+    assert zero['全天净额']['fact'] == zero['午后净额']['fact'] == 0
+    assert not rows[PEER]['flow_missing']
+
+
+def test_steady_growth_without_sector_does_not_require_four_lists(archive):
+    frame = pd.read_csv(archive/'market.csv')
+    frame.loc[2, 'name'] = '＊ＳＴ丙'
+    frame['industry'] = ''
+    frame.to_csv(archive/'market.csv', index=False)
+    (archive/'picks.csv').write_text('code,list,close\nsz000001,first,10\n', encoding='utf8')
+    bars = _bars().astype({'close':float}).sort_values('date')
+    prior = bars.date.le(DAY)
+    bars['adj'] = 1
+    a = prior & bars.code.eq(LEADER)
+    bars.loc[a, 'close'] = [14]*40 + [10+i*.1 for i in range(21)]
+    b = prior & bars.code.eq(PEER)
+    bars.loc[b, 'close'] = [10]+[12,10]*30
+    bars.to_csv(paths.DATA/'bars.csv.gz', index=False)
+    scan = scout.build(DAY)
+    assert scan['research']['coverage']['main']==2
+    assert scan['research']['coverage']['outside']==1
+    assert scan['universe'][LEADER]['groups']==[]
+    assert scan['universe'][LEADER]['research_themes']==['低波稳步走强']
+    row = next(r for r in scan['research']['candidates'] if r['code']==LEADER)
+    assert row['volatility_band']=='低波' and row['evidence']['低波趋势']['up_days']==20
+    assert '相对趋势' not in row['evidence'] and row['simulated'] and row['personal']
+    assert LEADER in scan['research']['without_flow']
+
+
+def test_conflicting_duplicate_is_not_a_complete_list(archive):
+    (archive/'picks.csv').write_text('code,list,close,boards\nsz000001,first,10,1\nsz000001,first,10,2\n', encoding='utf8')
+    scan = scout.build(DAY)
+    assert not scan['lists_ok'] and scan['universe'][LEADER]['origin'] == '四榜归属待核'
+    assert scan['universe'][PEER]['groups'] == ['首板']
+
+
+def test_sources_distinguish_visibility_collection_and_disclosure(archive):
+    market = pd.read_csv(archive/'market.csv')
+    market['available_at'] = [DAY+'T07:02:00Z', DAY+'T15:01', '', '']
+    market['flow_available_at'] = DAY+'T15:04:00+08:00'
+    market['collected_at'] = DAY+'T16:00:00+08:00'
+    market.to_csv(archive/'market.csv', index=False)
+    company = dict(period='2026-09-30', published='2026-10-28', profit=0, yoy=1, ocf=2, source='新浪')
+    feed = dict(day=DAY, updated=DAY+'T17:00+08:00', reports={LEADER: company,
+                PEER: dict(company, available_at='2026-10-28T18:00:00+08:00')}, quotes={}, news={}, funds={})
+    (paths.DATA/'decision').mkdir()
+    (paths.DATA/'decision'/f'{DAY}.json').write_text(json.dumps(feed), encoding='utf8')
+    candidates = scout.build(DAY)['research']['candidates']
+    rows = {r['code']: {s['kind']: s for s in r['sources']} for r in candidates}
+    assert rows[LEADER]['行情']['visible'] == DAY+'T15:02:00+08:00'
+    from hashlib import sha256
+    from ashare import investment
+    from datetime import datetime
+    quote = rows[LEADER]['行情']
+    assert quote['market_sha256'] == sha256((archive/'market.csv').read_bytes()).hexdigest()
+    assert quote['collected_at'] == DAY+'T16:00:00+08:00'
+    cutoff = datetime.fromisoformat(quote['collected_at'])
+    assert not investment._evidence_visible(quote, DAY, datetime.fromisoformat(DAY+'T15:59:59+08:00'))
+    assert investment._evidence_visible(quote, DAY, cutoff)
+    for flags in (dict(collected_at=None), dict(conflict=True), dict(stale=True), dict(issues=['过期报价'])):
+        assert not investment._evidence_visible(dict(quote, **flags), DAY, cutoff)
+    assert rows[LEADER]['行情']['required'] is True
+    assert rows[LEADER]['经营']['visible'] == rows[PEER]['行情']['visible'] == ''
+    for kind in ('经营', '归母利润非正'):
+        record = rows[LEADER][kind]
+        assert record['visible'] == '' and record['visible_date'] == '2026-10-28'
+        assert record['time_basis'] == '公告日早于研究日'
+        assert all(kind not in str(r['gaps']) for r in candidates)
+        assert 'visible_date' not in rows[PEER][kind]
+    assert 'visible_date' not in rows[PEER]['行情']
+    assert rows[PEER]['全天净额']['visible'] == DAY+'T15:04:00+08:00'
+    assert rows[PEER]['经营']['visible'] == '2026-10-28T18:00:00+08:00'
+    assert rows[PEER]['归母利润非正']['stance'] == '反对' and rows[PEER]['归母利润非正']['fact'] == 0
+
+
+@pytest.mark.parametrize('published,available,expected', [
+    (DAY, None, ''),
+    (DAY, DAY+'T08:03:00Z', DAY+'T16:03:00+08:00'),
+    ('2026-12-16', DAY+'T10:00:00Z', DAY+'T18:00:00+08:00'),
+    ('2026-12-16', DAY+'T16:00:00Z', ''),
+    ('2026-12-16', '2026-12-15T23:59:59+08:00', ''),
+    ('2026-12-16', '2026-12-16T18:00', ''),
+    ('2026-12-18', None, None),
+    ('2026-11-31', None, None),
+])
+def test_disclosure_never_downgrades_explicit_time_or_uses_future_date(archive, published, available, expected):
+    company = dict(published=published, available_at=available, profit=1, yoy=1, ocf=2, source='新浪')
+    feed = dict(day=DAY, updated=DAY+'T17:00+08:00', reports={PEER: company}, quotes={}, news={}, funds={})
+    (paths.DATA/'decision').mkdir()
+    (paths.DATA/'decision'/f'{DAY}.json').write_text(json.dumps(feed), encoding='utf8')
+    row = next(r for r in scout.build(DAY)['research']['candidates'] if r['code'] == PEER)
+    sources_by_kind = {s['kind']: s for s in row['sources']}
+    if expected is None:
+        assert '经营' not in sources_by_kind and '经营' not in row['evidence']
+        return
+    record = sources_by_kind['经营']
+    assert record['visible'] == expected and 'visible_date' not in record
+    assert record['required'] and ('经营' in str(row['gaps'])) == (expected == '')
+
+
+@pytest.mark.parametrize('label,provider,stamp', [
+    ('东财（腾讯补 1 只）', '', DAY+'T15:00:02+08:00'),
+    (sources.MIXED_SINA_SOURCE, '未知', DAY+'T15:00:02+08:00'),
+    ('东财', '腾讯', DAY+'T15:00:02+08:00'),
+    ('东财', '东财', '2026-12-16T15:01:00+08:00'),
+    ('东财', '东财', '2026-12-18T15:01:00+08:00'),
+    ('东财', '东财', DAY+'T14:59:59+08:00'),
+    ('东财', '东财', ''),
+])
+def test_unverified_quote_clock_is_not_given_to_candidate_or_holding(archive, label, provider, stamp):
+    frame = pd.read_csv(archive/'market.csv')
+    frame.assign(quote_source=provider, available_at=stamp, collected_at=DAY+'T16:00:00+08:00').to_csv(
+        archive/'market.csv', index=False)
+    (archive/'source.txt').write_text(label, encoding='utf8')
+    scan = scout.build(DAY)
+    assert all(not {'available_at', 'quote_source'} & scan['universe'][c].keys() for c in [LEADER, PEER])
+    row = next(r for r in scan['research']['candidates'] if r['code'] == PEER)
+    assert next(r['visible'] for r in row['sources'] if r['kind'] == '行情') == ''
+
+
+def test_same_flow_vendor_different_quote_sources_and_legacy_noon(archive):
+    noon = pd.read_csv(archive/'midday.csv').drop(columns='close')
+    noon.loc[noon.code.eq(PEER), ['pct','net_main']] = [-2, -120]
+    noon.to_csv(archive/'midday.csv', index=False)
+    (archive/'source.txt').write_text(sources.EM_SINA_SOURCE, encoding='utf8')
+    (archive/'midday_source.txt').write_text(sources.SINA_SOURCE, encoding='utf8')
+    (archive/'summary.json').write_text(json.dumps(dict(day=DAY, zt=1, flow_source='新浪')), encoding='utf8')
+    assert scout.build(DAY)['universe'][PEER]['pm'] is None
+    (archive/'source.txt').write_text(sources.SINA_SOURCE, encoding='utf8')
+    row = next(r for r in scout.build(DAY)['research']['candidates'] if r['code'] == PEER)
+    assert row['evidence']['资金与价格'] == dict(per_minute=1, share=.03, reaction=pytest.approx(1/98))
+    assert {s['source_id'] for s in row['sources']} == {'腾讯', '新浪'}
 
 
 def test_unknown_history_and_ineligible_picks(archive):

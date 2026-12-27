@@ -124,9 +124,11 @@ def _links(file, now, typical):
     with closing(sqlite3.connect(file.resolve().as_uri()+'?mode=ro', uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute('BEGIN')
+        # link_store.now 统一以北京时间整秒写入。先截断再取末批，避免晚到回执遮住历史。
+        cutoff = now.astimezone(BJ).isoformat(timespec='seconds')
         for mode in ('live', 'replay'):
-            row = db.execute('SELECT * FROM reports WHERE mode=? ORDER BY day DESC,id DESC LIMIT 1',
-                             (mode,)).fetchone()
+            row = db.execute('SELECT * FROM reports WHERE mode=? AND published<=? ORDER BY day DESC,id DESC LIMIT 1',
+                             (mode, cutoff)).fetchone()
             if row is None:
                 continue
             try:
@@ -158,8 +160,8 @@ def _links(file, now, typical):
                 result[mode] = dict(gap=f'批次或原件未通过核验（{type(exc).__name__}）')
         # 续采可能没有发出任何请求，另列各接口最后一次尝试，不能视作已发布行情。
         last = db.execute('''SELECT day,endpoint,completed,requested,received,outcome FROM attempts
-                             WHERE id IN (SELECT MAX(id) FROM attempts GROUP BY endpoint)
-                             ORDER BY endpoint''')
+                             WHERE id IN (SELECT MAX(id) FROM attempts WHERE completed<=? GROUP BY endpoint)
+                             ORDER BY endpoint''', (cutoff,))
         result['latest_attempts'] = [dict(r) for r in last if datetime.fromisoformat(r['completed']) <= now]
     result['use'] = '各模式最近交易日末批，仅核验该批范围。隔离试采及事后回放均不补正式档。'
     return result

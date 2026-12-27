@@ -73,7 +73,7 @@ class Sample:
     """已经规范化的数值字段；available_at 是此版本最早可见时间，不是行情所属时间。"""
     key: Field
     source: str
-    available_at: int
+    available_at: int | None
     value: int | float | None = None
     status: str = 'ok'
 
@@ -96,6 +96,9 @@ def select_field(target: Field, sources: Sequence[str], samples: Iterable[Sample
     for row in samples:
         k = row.key
         if row.source not in allowed or k.code != target.code or k.field != target.field:
+            continue
+        if row.available_at is None:
+            issues.setdefault(row.source, set()).add('missing_available_at')
             continue
         if type(row.available_at) is not int:
             raise ValueError('available_at 需要整数时间戳')
@@ -128,7 +131,7 @@ def select_field(target: Field, sources: Sequence[str], samples: Iterable[Sample
         status = 'ok'
         source = next(s for s in allowed if s in values)
     else:
-        priority = ('suspended', 'denied', 'stale', 'incompatible', 'invalid', 'timeout',
+        priority = ('suspended', 'denied', 'stale', 'missing_available_at', 'incompatible', 'invalid', 'timeout',
                     'rate_limited', 'error', 'missing', 'no_data')
         status = next((s for s in priority if s in reasons), 'missing')
     return {'target': asdict(target), 'sources': allowed, 'as_of': as_of, 'status': status,

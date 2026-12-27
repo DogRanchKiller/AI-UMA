@@ -86,6 +86,15 @@ def test_session_day_evidence_and_no_lookahead(archive, qq):
     assert not archive.exists() and not qq[1]
 
 
+@pytest.mark.parametrize('day,reason', [(date(2026, 10, 1), '非采集时段'), (date(2024, 12, 30), '待核')])
+def test_stale_auction_does_not_open_holiday_or_unverified_calendar(archive, qq, day, reason):
+    folder = paths.day_dir(day)
+    folder.mkdir()
+    (folder / 'auction_picks.csv').write_text(f'list,code,name\nfirst,{A},甲\n', encoding='utf8')
+    assert reason in minute.capture(clock=lambda: at('10:00', day=day))
+    assert minute.check(day) is None and not qq[1]
+
+
 def test_plan_is_frozen_and_same_minute_rerun_preserves_first_sample(archive, qq, monkeypatch):
     replies, batches, _ = qq
     picks = paths.day_dir(DAY) / 'auction_picks.csv'
@@ -141,6 +150,25 @@ def test_browser_watch_download_to_daily_plan_and_close(archive, qq, monkeypatch
     assert minute._browser_watch(archive.parent, at('09:30'))['codes'] == []
     (inbox / f'ashare-watch-{version + 3}.json').unlink()
     assert minute._browser_watch(archive.parent, at('09:30'))['codes'] == []
+
+
+@pytest.mark.parametrize('today,prior,expected', [
+    ('2026-10-08', '2026-09-30', [A]),
+    ('2026-10-09', '2026-09-30', []),
+    ('2025-01-02', '2024-12-31', []),
+    ('2024-12-31', '2024-12-30', []),
+])
+def test_published_list_requires_confirmed_adjacent_sessions(archive, today, prior, expected):
+    current = paths.day_dir(today)
+    current.mkdir()
+    (current / 'midday.csv').write_text(f'code,name\n{A},甲\n', encoding='utf8')
+    folder = paths.day_dir(prior)
+    folder.mkdir()
+    (folder / 'picks.csv').write_text(f'list,code,name\nfirst,{A},甲\n', encoding='utf8')
+    (folder / 'published.txt').write_text('已发布', encoding='utf8')
+    plan = minute._plan(date.fromisoformat(today))
+    assert plan['codes'] == expected
+    assert plan['source'] == (f'{prior} 四榜' if expected else '')
 
 
 def test_open_with_midday_and_immediately_preceding_published_list(archive, qq, monkeypatch):

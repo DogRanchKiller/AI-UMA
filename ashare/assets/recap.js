@@ -1,7 +1,7 @@
 
 // 同步副本只带部分栏目，正文快捷入口跟随当前页面实际提供的导航。
 for (const link of document.querySelectorAll('#mood [data-shortcut]')) {
-  const page = document.querySelector(`.views a[data-v="${link.dataset.shortcut}"]`);
+  const page = document.querySelector(`.site a[data-v="${link.dataset.shortcut}"]`);
   if (!page) continue;
   link.href = page.getAttribute('href') + ({决策:'#risk', 发现:'#width-panel'}[link.dataset.shortcut] || '');
   link.hidden = link.parentElement.hidden = false;

@@ -291,6 +291,33 @@ def test_broken_a2_panel_keeps_a1(site, monkeypatch):
         paper.settle(account='A2')
 
 
+def test_cli_order_and_settle_use_selected_account(market, site, monkeypatch, capfd):
+    from ashare import scorecard
+
+    monkeypatch.setattr(daily, 'refresh_live', lambda: False)
+    roots = [site/'paper', site/'paper-a2']
+    with capfd.disabled():
+        for args, order in [([], dict(draft(buy(code=A)), top5=CODES[:5])), (['--account', 'A2'], proposal())]:
+            assert cli.main(['paper', 'pack', *args]) == 0
+            file = site/'draft.json'
+            file.write_text(json.dumps(order), encoding='utf-8')
+            assert cli.main(['paper', 'order', str(file), *args]) == 0
+        clock(monkeypatch, DAYS[1])
+        a1 = snapshot(roots[0])
+        assert cli.main(['paper', 'settle', '--account', 'A2']) == 0
+        assert snapshot(roots[0]) == a1
+        a2 = snapshot(roots[1])
+        assert cli.main(['paper', 'settle', '--account', 'A1']) == 0
+        assert snapshot(roots[1]) == a2
+    ledgers = [paper._read(p/'ledger.json') for p in roots]
+    assert [l['account']['id'] for l in ledgers] == ['A1', 'A2']
+    assert [l['agent']['trades'][0]['code'] for l in ledgers] == [A, B]
+    # A 开盘涨停未成交，B 成交后按原规则扣买费。
+    rows = scorecard.comparison_accounts(site)
+    assert [r['day'] for r in rows[:2]] == [DAYS[1], DAYS[1]]
+    assert rows[0]['equity'] == 2000000 and rows[1]['equity'] < 2000000
+
+
 def test_cli_pack_and_private_push(market, site, remotes, capfd):
     with capfd.disabled():
         assert cli.main(['paper', 'pack', '--account', 'A2']) == 0

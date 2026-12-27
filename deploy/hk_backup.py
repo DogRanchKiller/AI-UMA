@@ -24,6 +24,8 @@ def business():
                     'acceptance/wealth/W02/hongkong/*/*.json*',
                      'acceptance/wealth/W02/hongkong/*/*.done','minute/????-??-??/guard.jsonl',
                      'minute/????-??-??/scout-monitor.json',
+                      'ai_million/**/*.json',
+                      'quote-groups/????-??-??.json', 'personal/'+'[0-9]'*8+'.json',
                      'minute/????-??-??/scout-eligibility.json','scout/????-??-??/*/review-*.json',
                      'scout/????-??-??/*/plan-*.json','decision/supplements/????-??-??/*.json',
                     'ai-trial/????-??-??/*.json','ai-trial/????-??-??/attempts/*/*.json',
@@ -67,9 +69,14 @@ def sources(work):
     elif (ACTIVE/'prepared').exists():
         raise ValueError('接续标记存在但缺少业务目录')
     for home in homes:
+        prefix = {OLD:'previous', PRE/'state':'preopen/state'}.get(home,home.name)
+        if home != PRE/'state':
+            from deploy.hk_book_proof import capture
+            proof = work/f'{prefix}-books.json'
+            proof.write_text(json.dumps(capture(home/'data')), encoding='utf8')
+            yield proof, prefix+'/book-proof.json'
         names = json.loads(subprocess.check_output([sys.executable,'-B',__file__,'inventory'],
                           env=dict(os.environ,ASHARE_HOME=str(home)),timeout=300))
-        prefix = {OLD:'previous', PRE/'state':'preopen/state'}.get(home,home.name)
         for name in names:
             yield home/name, prefix+'/'+name
     if (FORMAL/'data/research/evo-r21/lock.json').exists():
@@ -127,6 +134,8 @@ def sources(work):
 
 def verify_books(check, archive, digest, folder):
     # 仅在 store.restore 已核对清单和所有文件后调用。落后的账本不能使新采集的证据随临时目录消失。
+    from deploy.recover_hk import check_disabled
+    check_disabled(check)
     results = {}
     for home in ('state','previous','continuation'):
         if not (check/home).is_dir():
@@ -144,11 +153,18 @@ def verify_books(check, archive, digest, folder):
             raise
         result = json.loads(books.splitlines()[-1])
         results[home] = {name: result[name]['through'] for name in ('A1', 'A2', 'D1')}
-        if 'paused_since' in result['D1']:
+        for name in ('ai_million', 'tracking_days', 'personal', 'accounts_sha256', 'stopped_verified'):
+            if name in result:
+                results[home][name] = result[name]
+        for name in ('A1','A2'):
+            if 'proof' in result[name]:
+                results[home][name+'_proof'] = result[name]['proof']
+        if 'paused_since' in result['D1'] or result['D1'].get('pending'):
             results[home]['d1_pending'] = result['D1']['pending']
         if 'r21_files' in result:
             results[home]['r21_files'] = result['r21_files']
-        print('恢复业务核验',home,result['day'],results[home])
+            results[home]['r21_through'] = result['r21_through']
+        print('恢复业务核验',home,result['day'],list(results[home]))
     return results
 
 
@@ -193,6 +209,33 @@ def collect(work):
         rows[name] = [key, before.st_size, before.st_mode & 0o777, before.st_mtime_ns]
         origin.setdefault(key, src)
     return rows, origin, deps
+
+
+def publish(archive, target, receipt, record):
+    # 同一轮换位重跑时，直到新回执落盘都保留上次核过的清单。对象仍在同一目录。
+    folder = target.parent
+    verified = folder/'verified.json'
+    previous = json.loads(verified.read_bytes()) if verified.exists() else {}
+    saved = folder/'last-good.json'
+    proof = receipt.with_name('digest')
+    proof.write_text(f"{record['sha256']}  {target.name}\n")
+    receipt.write_text(json.dumps(record), encoding='utf8')
+    overlap = previous.get('name') == target.name
+    if overlap:
+        if target.exists() and store.digest(target) == previous['sha256']:
+            shutil.copy2(target, saved)
+        if store.digest(saved) != previous['sha256']:
+            raise ValueError('上次核验清单不符，停止轮换')
+    try:
+        archive.replace(target)
+        proof.replace(target.with_suffix('.sha256'))
+        receipt.replace(verified)
+    except OSError:
+        if overlap:
+            saved.replace(target)
+            target.with_suffix('.sha256').write_text(f"{previous['sha256']}  {target.name}\n")
+        raise
+    saved.unlink(missing_ok=True)
 
 
 def save():
@@ -245,17 +288,11 @@ with db.duckdb.connect(':memory:',config=db._CONFIG) as conn:
         raise ValueError('缺 V2 资金对照批次')
     print('恢复金融批次',len(batches))
 '''],cwd=finance,env=dict(os.environ,PYTHONPATH=str(ROOT.parent/'deps-1218')),check=True,timeout=120)
-        proof = Path(t)/'digest'
-        proof.write_text(f'{digest}  {target.name}\n')
-        archive.replace(target)
-        proof.replace(target.with_suffix('.sha256'))
         record = dict(day=str(day), name=target.name, sha256=digest, files=len(rows), books=books,
                       schedule_lines=len((check/'hongkong.cron').read_bytes().splitlines()),
-                      bytes=target.stat().st_size, mtime=target.stat().st_mtime_ns,
+                      bytes=archive.stat().st_size, mtime=archive.stat().st_mtime_ns,
                       verified=datetime.now().astimezone().isoformat())
-        receipt = Path(t)/'verified.json'
-        receipt.write_text(json.dumps(record), encoding='utf8')
-        receipt.replace(folder/receipt.name)
+        publish(archive, target, Path(t)/'verified.json', record)
         # 新备份核验通过后，才退掉同一轮换位的旧整包和没人引用的内容。
         for suffix in ('.tar.gz', '.tar.sha256'):
             (folder/(target.stem+suffix)).unlink(missing_ok=True)

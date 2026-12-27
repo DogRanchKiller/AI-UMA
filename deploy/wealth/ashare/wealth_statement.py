@@ -1,4 +1,4 @@
-"""本机虚构交割单。预览不落盘，确认时重核表单和账本版本。"""
+"""按服务端指定的账户核对交割单。预览不落盘，确认时重核表单和账本版本。"""
 import csv
 from datetime import datetime
 from decimal import Decimal
@@ -10,6 +10,8 @@ import secrets
 import threading
 
 from . import wealth_book as book
+from .wealth_book import ETF_TYPE, PERSONAL_INSTRUMENTS, STOCK_TYPE, matched
+from .minute import BJ
 
 ACCOUNT = 'sample-statement'
 HEADERS = dict(成交时间='at', 证券代码='code', 买卖方向='side', 成交数量='qty',
@@ -17,8 +19,6 @@ HEADERS = dict(成交时间='at', 证券代码='code', 买卖方向='side', 成�
 SIDES = {'买入': 'buy', '卖出': 'sell'}
 # 只认候选版已经列出的两只场内交易样例，同号段还可能有跨境等其他品种。
 SAMPLE_ETFS = {'510300': '沪深300ETF', '510880': '红利ETF'}
-ETF_TYPE = '国内普通股票型ETF'
-STOCK_TYPE = '沪深主板股票'
 
 
 def number(value, scale=0):
@@ -28,12 +28,16 @@ def number(value, scale=0):
     return int(Decimal(value)*10**scale)
 
 
-def symbol(value):
+def symbol(value, account=ACCOUNT):
     if not isinstance(value, str):
         raise ValueError('证券代码须为六位文本')
+    if account == 'personal' and value in PERSONAL_INSTRUMENTS:
+        return PERSONAL_INSTRUMENTS[value].market + value
     if value in SAMPLE_ETFS:
         return 'sh' + value
     if not re.fullmatch(r'(?:60[0135]|00[0123])[0-9]{3}', value):
+        if account == 'personal':
+            raise ValueError('请核对六位代码，个人账本尚未识别该品种')
         raise ValueError('仅支持沪深主板六位代码及样例 ETF 510300、510880')
     return ('sh' if value.startswith('6') else 'sz') + value
 
@@ -51,9 +55,9 @@ def stamp(text):
         raise ValueError('请填写北京时间，格式为 年-月-日 时:分:秒') from None
 
 
-def trade(form):
-    code = symbol(form['code'])
-    asset = ETF_TYPE if form['code'] in SAMPLE_ETFS else STOCK_TYPE
+def trade(form, account=ACCOUNT):
+    code = symbol(form['code'], account)
+    asset = book.instrument(code).asset
     if 'asset' in form and form['asset'] != asset:
         raise ValueError(f'证券类别与代码不符，{form["code"]} 的样例类别为{asset}')
     qty, price = number(form['qty']), number(form['price'], 3)
@@ -97,27 +101,18 @@ def parse(raw):
     return sorted(forms, key=lambda f: f['at'])
 
 
-def matched(events):
-    deals = {}
-    for e in events:
-        if e['kind']=='fill':
-            deals[e['at'][:10],e['deal']] = dict(e)
-        elif e['kind']=='fee':
-            deals[e['day'],e['deal']]['fee'] = e['fee']
-    return deals
-
-
 def compare(row, deals):
     day = row['at'][:10]
     if not row['deal']:
         candidates = [deal for (d,deal),old in deals.items() if day==d and
+                      (not row.get('order') or row['order']==old['order']) and
                       all(old[k]==row[k] for k in ('code','side','qty','price'))]
         return '待匹配', '同日候选 '+ '、'.join(candidates) if candidates else '请补核成交编号'
     old = deals.get((day,row['deal']))
     if not old:
         return '待确认', ''
     if any(old[k]!=row[k] for k in ('at','code','side','price','qty')) or (row['order'] and row['order']!=old['order']):
-        unit = '份' if old['code'][2:] in SAMPLE_ETFS else '股'
+        unit = _unit(old['code'])
         return '成交差异', f"原记录 {old['at']} {old['code']} {'买入' if old['side']=='buy' else '卖出'} {old['qty']} {unit} × {old['price']/1000:g} 元，委托 {old['order']}"
     if old['fee'] != row['fee']:
         return '费用差异', f"原费用 {old['fee']/100:.2f} 元 → {row['fee']/100:.2f} 元"
@@ -144,37 +139,43 @@ def statement(events, raw):
     return dict(rows=rows)
 
 
-def entries(text, scales):
+def _unit(code):
+    return book.instrument(code).unit
+
+
+def entries(text, scales, account=ACCOUNT):
     for item in text.split(';'):
         if not item.strip():
             continue
         code,*values = item.split()
         if len(values)!=len(scales):
             raise ValueError('请按示例填写代码及对应数字，多行用英文分号隔开')
-        yield symbol(code), [number(x,s) for x,s in zip(values,scales)]
+        yield symbol(code, account), [number(x,s) for x,s in zip(values,scales)]
 
 
-def prepare(form, events, state):
+def prepare(form, events, state, account=ACCOUNT):
     kind = form['kind']
     at = stamp(form['at'])
-    event = dict(id=f'e.{len(events)+1}', at=at, account=ACCOUNT, kind=kind, confirmed=True, source='manual')
+    event = dict(id=f'e.{len(events)+1}', at=at, account=account, kind=kind, confirmed=True, source='manual')
     action, note = '确认入账', ''
     if kind in ('fill','statement'):
-        row = trade(form)
+        row = trade(form, account)
         deals = matched(events)
         status, note = compare(row, deals)
         if status in ('待匹配','重复'):
             raise ValueError(status+'，'+note)
         event.update(row, kind='fill', source='statement' if kind=='statement' else 'manual')
-        if status!='待确认':
-            old = deals[at[:10],row['deal']]
-            event.update(at=max(at,events[-1]['at']), day=at[:10], original=old['id'], code=old['code'])
-            pending = [e for e in events if e['id'] in state['disputes'] and e.get('original')==old['id']]
+        old = deals.get((at[:10],row['deal']))
+        difference = ''
+        if old:
+            difference = note+'，重新核对该笔可修正费用' if status=='费用差异' else '成交信息不符，请核实原始回报。'+note
+        event = book.post_fill(events, event, original=old, difference=difference)
+        if event['kind']=='dispute':
+            pending = [e for e in events if e['kind']=='dispute' and e['id'] in state['disputes']
+                       and e.get('original')==event['original'] and (e['day'], e['deal'])==(at[:10], row['deal'])]
             if not pending:
-                difference = note+'，重新核对该笔可修正费用' if status=='费用差异' else '成交信息不符，请核实原始回报。'+note
-                event.update(kind='dispute', reported=row, difference=difference)
-                action = '登记差异并冻结'
-            elif status=='费用差异':
+                action, note = '登记差异并冻结', event['difference']
+            elif status=='费用差异' and any(e['reported']==row for e in pending):
                 event.update(kind='fee', previous_fee=old['fee'])
                 action = '确认修正费用'
             else:
@@ -187,8 +188,10 @@ def prepare(form, events, state):
             if any(o['remaining'] and o['code']==row['code'] and o['side']==row['side'] for o in state['orders'].values()):
                 raise ValueError('已有同向余单，请核对并填入委托编号')
             event['order'] = event['id']
+        if event['kind']=='fill' and 'trade_at' in event:
+            note = f"补记成交 {at}，按账本时点 {event['at']} 入账"
     elif kind=='order':
-        row = trade(form)
+        row = trade(form, account)
         event.update(row, id=identifier(row['order']))
     elif kind in ('cancel','reject'):
         event['order'] = identifier(form['order'])
@@ -196,12 +199,12 @@ def prepare(form, events, state):
             raise ValueError('未找到委托')
     elif kind=='open':
         event.update(cash=number(form['cash'],2), lots=[], prices={})
-        for code,(qty,free,cost,price) in entries(form['lots'],[0,0,2,3]):
+        for code,(qty,free,cost,price) in entries(form['lots'],[0,0,2,3], account):
             event['lots'].append(dict(code=code,qty=qty,sellable=free,cost=cost))
             event['prices'][code] = price
     elif kind in ('flow','mark','reconcile'):
         values = {}
-        for code,(n,) in entries(form['values'],[0 if kind=='reconcile' else 3]):
+        for code,(n,) in entries(form['values'],[0 if kind=='reconcile' else 3], account):
             if code in values:
                 raise ValueError('请合并相同代码')
             values[code] = n
@@ -212,7 +215,7 @@ def prepare(form, events, state):
             for code in sorted(values.keys() | state['positions'].keys()):
                 delta = values.get(code, 0) - state['positions'].get(code, 0)
                 if delta:
-                    unit = '份' if code[2:] in SAMPLE_ETFS else '股'
+                    unit = _unit(code)
                     gaps.append(f'{code} {delta:+d} {unit}')
             note = f'回报减账本，现金 {diff/100:+.2f} 元，持仓 '+('、'.join(gaps) or '相符')
             action = '登记差异并冻结' if diff or gaps else '确认余额并解除差异' if state['disputes'] else '确认对账'
@@ -220,8 +223,18 @@ def prepare(form, events, state):
             event.update(prices=values)
             if kind=='flow':
                 event['amount'] = number(form['amount'].removeprefix('-'),2)*(-1 if form['amount'].startswith('-') else 1)
+    elif account=='personal' and kind in ('reserve','release','pause','resume'):
+        if kind=='reserve':
+            amount = number(form['amount'],2)
+            if amount > state['available'] - state['earmarked']:
+                raise ValueError('预留超过当前可安排余额')
+            event.update(amount=amount, purpose=form['purpose'].strip(), review_at=stamp(form['review_at']))
+        if kind=='release':
+            if form['reserve'] not in state['reserves']:
+                raise ValueError('请核对预留编号')
+            event['reserve'] = form['reserve']
     elif kind=='dividend':
-        event.update(code=symbol(form['code']), amount=number(form['amount'],2),bonus=number(form['bonus']),available=False)
+        event.update(code=symbol(form['code'], account), amount=number(form['amount'],2),bonus=number(form['bonus']),available=False)
         if not event['bonus'] and not event['amount']:
             raise ValueError('请填写分红或送股数量')
     else:
@@ -229,21 +242,55 @@ def prepare(form, events, state):
     return event,action,note
 
 
+_PERSONAL_FIELDS = {
+    'open': 'cash lots', 'fill': 'code side qty price fee deal order',
+    'order': 'code side qty price fee order', 'cancel': 'order', 'reject': 'order',
+    'dividend': 'code amount bonus', 'flow': 'amount values', 'mark': 'values',
+    'reconcile': 'cash values', 'reserve': 'amount purpose review_at', 'release': 'reserve',
+    'pause': '', 'resume': '',
+}
+
+
+def _personal_request(req):
+    """手机只传对应业务的表单字段，交割单解析留在本机。"""
+    op = req['op']
+    if op == 'read' and len(req) == 1:
+        return
+    if op not in ('preview', 'confirm'):
+        raise ValueError('个人账本只接受本人确认的账务字段')
+    allowed = {'op', 'form'} if op == 'preview' else {'op', 'form', 'signature', 'confirmed'}
+    form = req['form']
+    fields = _PERSONAL_FIELDS.get(form['kind'])
+    if (req.keys() - allowed or fields is None or form.keys() - {'at', 'kind', *fields.split()}
+            or not all(isinstance(v, str) for v in form.values())):
+        raise ValueError('请只填写本次账务所需字段，原件保留在本机')
+
+
 class Ledger:
-    def __init__(self, root, archives=None):
-        self.root = root
+    def __init__(self, root, archives=None, *, personal_data=None):
+        self.account = 'personal' if personal_data is not None else ACCOUNT
+        self.root = personal_data if personal_data is not None else root
         self.archives = archives
         self.lock = threading.Lock()
         self.key = secrets.token_bytes(32)
 
     def dispatch(self, raw, file=False):
         with self.lock:
-            events, head = book.load(self.root, ACCOUNT)
+            account = self.account
+            events, head = book.load(self.root, account)
+            if file and account == 'personal':
+                raise ValueError('交割单原件保留在本机')
             if file:
                 return statement(events,raw)
             req = json.loads(raw)
-            state = book.replay(ACCOUNT,events) if events else dict(version=0)
+            if account == 'personal':
+                _personal_request(req)
+            state = book.replay(account,events) if events else dict(version=0)
             if req['op']=='read':
+                if account=='personal':
+                    from .wealth_policy import desk_review
+                    return dict(state=state, events=events, head=head, scenarios=False,
+                                **desk_review(self.root, state))
                 return dict(state=state, events=events, head=head, scenarios=bool(self.archives))
             if req['op']=='review':
                 from .wealth_review import read_review
@@ -268,11 +315,13 @@ class Ledger:
             if req['op']=='confirm' and (req.get('confirmed') is not True or not hmac.compare_digest(signature,req.get('signature',''))):
                 raise ValueError('账本或输入已变化，请刷新后重新核对')
             if not events and form['kind']!='open':
-                raise ValueError('请先在投资页开立样例账本')
-            event,action,note = prepare(form,events,state)
-            after = book.replay(ACCOUNT,events+[event])
+                raise ValueError('请先在投资页开立账本')
+            event,action,note = prepare(form,events,state,account)
+            if account == 'personal' and datetime.fromisoformat(event['at']) > datetime.now(BJ).replace(tzinfo=None):
+                raise ValueError('账务时间晚于当前北京时间，请核对实际发生时间')
+            after = book.replay(account,events+[event])
             if req['op']=='preview':
                 return dict(signature=signature,action=action,note=note,cash=after['cash'],reserved=after['reserved'],
                             change=after['cash']-state.get('cash',0),positions=after['positions'],available=after['available'])
-            result = book.confirm(self.root,ACCOUNT,event)
+            result = book.confirm(self.root,account,event)
             return dict(result=result,version=after['version'])

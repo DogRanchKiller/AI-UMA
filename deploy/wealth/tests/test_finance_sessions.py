@@ -25,7 +25,7 @@ def folder(tmp_path, monkeypatch):
         'industry': ['银行', None, None, '地产'], 'net_main': [50., 1200., None, -20.],
     })
     close.to_csv(path / 'market.csv', index=False)
-    close[['code', 'name', 'pct', 'amount', 'net_main']].assign(
+    close[['code', 'name', 'pct', 'amount', 'net_main', 'trade_date']].assign(
         amount=800., net_main=10.).to_csv(path / 'midday.csv', index=False)
     close[['code', 'name', 'pct', 'close', 'amount']].assign(amount=50.).to_csv(path / 'auction.csv', index=False)
     for label in ('source.txt', 'midday_source.txt'):
@@ -52,6 +52,20 @@ def test_original_columns_units_and_splits(folder):
                                       'sh600004': 'missing_net'}
     assert splits.net_am.dropna().to_dict() == {'sh600000': 10.}
     assert splits.net_pm.dropna().to_dict() == {'sh600000': 40.}
+    row = splits.loc['sh600000']
+    assert row.pm_per_minute == pytest.approx(40 / 120)
+    assert row.pm_share == pytest.approx(100 * 40 / 460)
+    assert row.pm_price_pct == 0
+
+
+def test_directory_date_is_not_an_endpoint(folder):
+    noon = folder / 'midday.csv'
+    pd.read_csv(noon).drop(columns='trade_date').to_csv(noon, index=False)
+    revision = sessions.import_sessions()[DAY]['revision']
+    split = sessions.read_splits(DAY, revision)
+    assert split.status.eq('unverified_midday_date').all()
+    assert split.drop(columns='status').isna().all().all()
+    assert sessions.read_market(DAY, revision).net_main.iloc[0] == 50
 
 
 def test_replay_source_revision_and_old_version(folder):
@@ -72,6 +86,8 @@ def test_replay_source_revision_and_old_version(folder):
 
 
 def test_wrong_midday_digest_is_a_gap_not_zero(folder):
+    noon = folder / 'midday.csv'
+    pd.read_csv(noon).drop(columns='trade_date').to_csv(noon, index=False)
     stamp = folder / 'midday.sha256'
     digest = hashlib.sha256((folder / 'midday.csv').read_bytes()).hexdigest()
     stamp.write_text(f'{DAY} {digest}', encoding='utf-8')

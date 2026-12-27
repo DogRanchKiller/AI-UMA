@@ -244,11 +244,13 @@ def _segments(row, net, gaps):
         gaps.append('午间档：' + meta['gaps']['midday'])
         return None
     noon = read_session(day, rev, 'midday').set_index('code')
-    if 'midday.sha256' not in inputs:
+    dated = 'trade_date' in noon and noon.date_basis.eq('trade_date').all()
+    if not dated and 'midday.sha256' not in inputs:
         gaps.append('午间无日期摘要，不拆分')
         return None
     stamp = f"{day} {inputs['midday.csv']}".encode()
-    if (sha256(stamp).hexdigest() != inputs['midday.sha256'] or not noon.date_basis.isin(['midday.sha256']).all()
+    if (('midday.sha256' in inputs and sha256(stamp).hexdigest() != inputs['midday.sha256'])
+            or (not dated and not noon.date_basis.eq('midday.sha256').all())
             or not noon.csv_sha256.isin([inputs['midday.csv']]).all()):
         raise ValueError('午间日期或原件摘要冲突')
     if not noon.flow_source.isin([source]).all():
@@ -268,7 +270,9 @@ def _segments(row, net, gaps):
     if (facts['dialogue'][code] != [row['close'], row['snapshot_pct'], net]
             or am != split.net_am or pm != round(float(split.net_pm), 2)):
         raise ValueError('问答、个股和时段档结果冲突')
-    return dict(revision=rev, source=source, date_basis='midday.sha256', am_yuan=am, pm_yuan=pm)
+    return dict(revision=rev, source=source, date_basis=noon.at[code, 'date_basis'], am_yuan=am, pm_yuan=pm,
+                **{k: None if pd.isna(split[k]) else float(split[k])
+                   for k in ('pm_per_minute', 'pm_share', 'pm_price_pct')})
 
 
 def lookup(code: str, day: str) -> dict:

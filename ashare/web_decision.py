@@ -69,56 +69,44 @@ def _tracking(days, codes):
 
 
 def build(data, *, update=False):
-    from . import allocation, company, decision_auto, decision_feed, decision_sim, evidence, method_study
+    """兼容直接从发现截面出页的调用方，默认只读。"""
+    from . import decision_feed
+
+    return build_from_settlement(data, decision_feed.settle(data, update=update))
+
+
+def build_from_settlement(data, settled):
+    """按同一次 D1 结果补齐展示资料，出页不再触发结算或封存。"""
+    from . import company, decision_auto, decision_feed, method_study
 
     source = data['desk']
-    day = source['day']
+    day = settled['day']
     market = data['market'][day]
-    if not source['stocks'] or day not in data['dates']:
-        raise ValueError('缺少同日主板数据')
+    stocks, extra, flows = settled['stocks'], settled['extra'], settled['flows']
     end = data['dates'].index(day) + 1
-    stocks = {}
-    for code, quote in source['stocks'].items():
-        series = data['price'].get(code, [])[:end]
-        # 仅用复权收盘算相对走势和相关性，图上折回研究日的价格。
-        stocks[code] = dict(quote, series=series, lists=market['lists'].get(code, '' if market['complete'] else None))
     archive = paths.DATA / 'recs' / f'{day}.json'
     try:
         rec = json.loads(archive.read_text(encoding='utf-8'))
         top = [item['code'] for item in rec.get('items', [])] if rec.get('day') == day else []
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
         top = []
-    feed = decision_feed.read(day)
-    candidates = list(market['lists'])
-    flows = evidence.flows(day)
-    extra = decision_sim.sealed_extra(day, candidates)
-    if extra is None:
-        extra = decision_auto.shortlist(data, flows)
-    quotes = feed.pop('quotes')
-    feed['values'] = {c: decision_feed.multiples(stocks[c]['close'], quotes.get(c, {}), feed['reports'].get(c, {}))
-                      for c in set(candidates + extra) | quotes.keys() | feed['reports'].keys() if c in stocks}
-    funds = allocation.build(day)
-    decision_feed.extend_funds(funds, feed.pop('funds'))
-    feed.update(quote=market.get('quote'), flow=market.get('flow'), complete=market['complete'])
-    summary = evidence._summary(day) or {}
-    core = paths.core_only()
+    feed = settled['feed'].copy()
+    complete = feed.pop('complete')
+    feed.update(quote=market.get('quote'), flow=market.get('flow'), complete=complete)
+    sim = settled['simulation'].copy()
     result = dict(day=day, stocks=stocks, dates=data['dates'][:end], bookDates=source['bookDates'],
-                  recap={k: summary.get(k) for k in ('mood', 'zt', 'zb', 'dt')},
-                  top=top, breadth=source['breadth'], candidates=candidates, extra=extra, feed=feed,
-                  fallback=day != data['dates'][-1], errors=data['errors'], flows=flows,
-                  company=None if core else company.build(day, stocks),
-                  study=None if core else method_study.build(day), allocation=funds)
-    result['simulation'] = decision_sim.report(dict(result, overhead=source['overhead']), update=update)
-    if core:
-        # 两项仅供展示，不让扩展资料异常挡在 D1 账页和预案之前。
-        result.update(company=company.build(day, stocks), study=method_study.build(day))
-    sim = result['simulation']
+                  recap=settled['recap'], top=top, breadth=settled['breadth'], candidates=settled['candidates'],
+                  extra=extra, feed=feed, fallback=settled['fallback'], errors=data['errors'], flows=flows,
+                  company=company.build(day, stocks), study=method_study.build(day),
+                  allocation=settled['allocation'], simulation=sim)
     if sim.get('trial'):
         # 原批对照和封存核验完成后才读补查资料，完整重筛不经过封存、结算入口。
         fresh = decision_auto.shortlist(data, flows)
         added = set(fresh) - set(extra)
         supplement = decision_feed.trial_feed(day, added)
         if supplement:
+            for key in ('reports', 'news', 'values'):
+                feed[key] = feed[key].copy()
             for c in added:
                 report = supplement['reports'][c]
                 feed['reports'][c] = report
@@ -126,11 +114,9 @@ def build(data, *, update=False):
                 feed['values'][c] = decision_feed.multiples(stocks[c]['close'], supplement['quotes'][c], report)
             full = decision_auto.decide(dict(result, extra=fresh, overhead=source['overhead']), sim['account'])
             sim['rescreen'] = dict(full, added=len(added), updated=supplement['updated'])
-    try:
-        result['autoResearch'] = strategy_review.build(result)
-    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
-        from . import daily
-        daily.log(f'自动研究记录未生成 {type(exc).__name__} {str(exc)[:120]}')
+    review = settled['autoResearch'] if 'autoResearch' in settled else decision_feed.research(data, settled)
+    if review is not None:
+        result['autoResearch'] = review
     refresh_insights(data, result)
     result['tracking'] = _tracking(source['bookDates'], stocks)
     # 在 D1 和各专项核验之后附加。海外指数可比个股档更新，只供本机观察。

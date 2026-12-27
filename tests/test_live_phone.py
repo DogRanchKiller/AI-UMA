@@ -150,6 +150,30 @@ def test_link_checks_each_requested_stock_and_its_quote_time(tmp_path):
 
 
 @node
+def test_home_uses_quote_times_even_when_pools_are_newer(tmp_path):
+    got = _run(tmp_path, '''
+      S.data = DATA; S.view = '今天'; S.ready = true;
+      $('view-f').contentDocument = document;
+      $('today-quotes').dataset = {};
+      get = async () => qq('sh600001', 10.5, 10, '20261207101958', 1e7) +
+                        qq('sh600002', 19.6, 20, '20261207101803', 1e6);
+      Object.assign(S.quotes, await loadQuotes(), {at: Date.now(), next: Date.now() + MIN});
+      tick();
+      const home = $('today-quotes'), first = home.textContent;
+      setClock('2026-12-07T10:20:05');
+      S.pools.at = Date.now(); tick();
+      const behind = home.textContent, banner = $('status-at').textContent;
+      S.quotes.error = '连接中断'; statusBox();
+      return {first, behind, banner, failed: home.textContent};
+    ''', online=True, at='2026-12-07T10:20:00')
+    assert '可用 2/2' in got['first'] and '下次取数 10:21:00' in got['first']
+    for key in ('behind', 'banner'):
+        assert '滞后 1' in got[key] and '10:18:03–10:19:58' in got[key]
+        assert '10:20:00 取到' in got[key] and '10:20:05' not in got[key]
+    assert '报价更新失败' in got['failed'] and '再试 10:21:00' in got['failed']
+
+
+@node
 def test_quotes_alone_fetch_auction_at_0925(tmp_path):
     x = _run(tmp_path, 'const TIMES = ["09:24:50", "09:25:04", "09:25:05", "09:25:59", "09:29:59", "09:30:05"];' + COUNT)
     assert x == {'open': '-', '09:24:50': '-', '09:25:04': '-', '09:25:05': 'quotes', '09:25:59': '-',
@@ -376,6 +400,24 @@ def test_online_rereads_data_every_minute_around_auction(tmp_path):
       }
       return {every, sat: dataEvery(Date.parse('2026-12-05T09:30:00+08:00')) / 60e3, seen};''', online=True)
     assert x == {'every': [5, 1, 1, 5, 5], 'sat': 5, 'seen': [0, 1, 1, 2]}
+
+
+@node
+def test_resume_checks_published_index_without_extra_quote_requests(tmp_path):
+    got = _run(tmp_path, COUNT_SETUP + '''
+      Object.assign(S, {key: 'k', dataAt: Date.now()});
+      let checks = 0;
+      reloadData = () => { checks++; S.dataAt = Date.now(); };
+      for (const source of Object.keys(LOADERS)) S[source].next = Date.now() + 2 * MIN;
+      const snapshots = [];
+      for (const [time, hidden] of [['10:00:59',false], ['10:01:01',true], ['10:01:02',false], ['10:01:04',false]]) {
+        setClock('2026-12-07T' + time); document.hidden = hidden;
+        document.visibilitychange({type:'visibilitychange'}); await flush();
+        snapshots.push([checks, calls()]);
+      }
+      return snapshots;
+    ''', online=True, at='2026-12-07T10:00:00')
+    assert got == [[0, '-'], [0, '-'], [1, '-'], [1, '-']]
 
 
 @node

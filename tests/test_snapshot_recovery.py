@@ -4,7 +4,7 @@ from datetime import date, timedelta
 import pandas as pd
 import pytest
 
-from ashare import bars, daily, paths, recap, sources, viz, web
+from ashare import bars, daily, paths, recap, scout, sources, viz, web
 from test_daily import CODES, TODAY, _at, _pool_has, _snap, _use, env
 from test_sources import qq
 
@@ -21,6 +21,43 @@ def _quote(code, at):
 def _flow(frame, values):
     return frame[['code', 'close', 'amount']].rename(columns={'close': 'flow_close', 'amount': 'flow_amount'}).assign(
         net_main=values)
+
+
+@pytest.mark.parametrize('mixed', [False, True])
+def test_close_preserves_row_quote_clock_through_archive_and_universe(env, monkeypatch, qq, mixed):
+    # 首板与非候选的报价各有自己的秒数。东财 f297 只含日期。
+    first, other, east = CODES
+    today = str(TODAY)
+    quotes = _quote(first, '150003').replace('~10~10~10~3000~', '~11~10~10~3000~').replace(
+        '~0~10~10~10/3000/', '~10~11~10~11/3000/') + _quote(other, '150009') + _quote(east, '150011')
+    qq[0].append((200, quotes))
+    em = dict(f12=east[2:], f13=1, f14='丙', f2=10, f3=0, f17=10, f15=10, f16=10, f18=10,
+              f5=3000, f6=30000000, f8=1, f10=1, f62=0, f100='银行', f297=TODAY.strftime('%Y%m%d'))
+    monkeypatch.setattr(sources, '_ulist', lambda _: [em] if mixed else [])
+    monkeypatch.setattr(sources.board, 'all_secids', lambda: ['1.600001'])
+    _pool_has(monkeypatch, TODAY, _snap())
+    if not mixed:
+        monkeypatch.setattr(sources, 'sina_flow', lambda: _flow(_snap().assign(close=[11,10,10]), [0,0,0]))
+    daily.close(now=_at(TODAY, 15, 40))
+    folder = paths.day_dir(today)
+    saved = pd.read_csv(folder/'market.csv').set_index('code')
+    assert len(qq[1]) == 1 and saved.at[first, 'available_at'] == today+'T15:00:03+08:00'
+    assert saved.at[first, 'quote_source'] == '腾讯'
+    scan = scout.build(today)
+    universe = scan['universe']
+    assert universe[other]['available_at'] == today+'T15:00:09+08:00'
+    assert universe[other]['quote_source'] == '腾讯'
+    candidates = {row['code']: row for row in scan['research']['candidates']}
+    assert other not in candidates
+    facts = {s['kind']: s for s in candidates[first]['sources']}
+    assert facts['行情']['visible'] == universe[first]['available_at'] == today+'T15:00:03+08:00'
+    assert facts['行情']['source'] == '腾讯' and facts['行情']['time_basis'] == '供应商逐股报价时刻'
+    if mixed:
+        assert saved.at[east, 'quote_source'] == '东财' and pd.isna(saved.at[east, 'available_at'])
+        assert not {'available_at','quote_source'} & universe[east].keys()
+    else:
+        assert facts['全天净额']['source'] == '新浪' and facts['全天净额']['fact'] == 0
+        assert facts['全天净额']['visible'] == ''
 
 
 @pytest.mark.parametrize('error', [{'rc': 1, 'data': None}, {'rc': 7, 'data': {'diff': []}},

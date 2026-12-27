@@ -381,7 +381,7 @@ def _trade_evidence(days):
     return traded
 
 
-def ensure_bars(through: date, log=log, *, deadline=None, repair_short=False) -> pd.DataFrame:
+def ensure_bars(through: date, log=log, *, deadline=None, repair_short=False, full_window=False) -> pd.DataFrame:
     """本地日线补到 through（含）为止缺的交易日。"""
     b = bars.load()
     if b.empty:
@@ -389,7 +389,8 @@ def ensure_bars(through: date, log=log, *, deadline=None, repair_short=False) ->
         log(f'本地日线为空，从 {paths.SEED} 起步（{start} 起）')
         b = bars.seed(start)
     deadline = deadline if deadline is not None else monotonic()+900
-    days = sources.trade_days(date.fromisoformat(b['date'].max()) - timedelta(days=40), through)
+    start = date.fromisoformat(b.date.min()) if full_window else date.fromisoformat(b.date.max()) - timedelta(days=40)
+    days = sources.trade_days(start, through)
     days = sorted(set(days) | {date.fromisoformat(p.parent.name) for p in paths.DAILY.glob('????-??-??/summary.json')
                               if str(through-timedelta(days=40)) <= p.parent.name <= str(through)})
     evidence = _trade_evidence(days)
@@ -409,11 +410,28 @@ def ensure_bars(through: date, log=log, *, deadline=None, repair_short=False) ->
     if restore:
         b = bars.upsert(b,pd.concat(restore,ignore_index=True),calendar=days,traded=evidence)
         bars.save(b)
+    halts = {}
+    if paths.HOME != paths.ROOT and paths.enabled('formal'):
+        targets = set(bars.missing_days(b, days, b.date.min()))
+        targets.update(bars.isolated_gaps(b,days))
+        packed = []
+        for day in sorted(targets, reverse=True):
+            if monotonic() >= deadline:
+                break
+            rows, pauses = bars.daypack(b,day,log)
+            if pauses or not rows.empty:
+                halts[str(day)] = pauses
+            if not rows.empty:
+                packed.append(rows)
+        if packed:
+            b = bars.upsert(b,pd.concat(packed,ignore_index=True),calendar=days,traded=evidence)
+            bars.save(b)
     miss = bars.missing_days(b, days, b['date'].min())
     for day in sorted(set(miss) | {date.fromisoformat(d) for d in pending if d <= str(through)}):
         if monotonic() >= deadline:
             break
         known = set(b.loc[b.date==str(day),'code']); completed = set(pending.get(str(day),[]))
+        completed.update(halts.get(str(day), ()))
         codes = sorted(set(b.code)-known-completed)
         log(f'补日线 {day}，剩 {len(codes)} 只')
         try:
@@ -450,16 +468,42 @@ def ensure_bars(through: date, log=log, *, deadline=None, repair_short=False) ->
         if parts:
             b = bars.upsert(b, pd.concat(parts, ignore_index=True), calendar=days,traded=evidence)
             bars.save(b)
+    # 没有快照的漏行也可能藏在覆盖正常的一天。按昨收断点小批核实，避免逐只请求东财。
+    if monotonic() < deadline:
+        inferred = {}
+        for code, start, end in bars.holes(b, days):
+            if start == end and code in halts.get(str(start), set()):
+                continue
+            if not any(str(start) <= d <= str(end) for d in pending):
+                inferred.setdefault((start, end), []).append(code)
+        for (start, end), codes in inferred.items():
+            if monotonic() >= deadline:
+                break
+            try:
+                rows = bars._baostock_days(codes, start, end, log, deadline=deadline)
+            except OSError as exc:
+                log(f'昨收断点补取暂停：{exc}')
+                break
+            if not rows.empty:
+                log(f'BaoStock 补昨收断点 {start} 至 {end}：{len(rows)} 行')
+                b = bars.upsert(b, rows, calendar=days, traded=evidence)
+                bars.save(b)
     if repair_short and monotonic()<deadline:
         extra=bars.short_history(b,load_info(),date.fromisoformat(b.date.min()),deadline,log)
         if len(extra):
             b=bars.upsert(b,extra,calendar=days,traded=evidence)
             bars.save(b)
+    repaired = bars.repair_chains(b, days, evidence, deadline, log, halts=halts)
+    if repaired is not b:
+        b = repaired
+        bars.save(b)
     b.attrs.update(calendar=days,traded=evidence)
     return b
 
 
 def _features(b: pd.DataFrame) -> pd.DataFrame:
+    # 成交证据只用于补日线和复权，分组计算时 pandas 会为每组深拷贝整份 attrs。
+    b.attrs.pop('traded', None)
     # 只用最近 120 个交易日，够算形态和名单的事后结果，也快
     keep = bars.dates(b)[-120:]
     return patterns.signals(patterns.features(b[b['date'].isin(keep)]))
@@ -862,30 +906,36 @@ def write_discover_page(log) -> bool:
             write_stock_page(data, log)
             return False
     ok = write_stock_page(data, log, study)
-    if not ok or study is None or not (paths.REPORTS/'最新.html').is_file():
+    if not ok or study is None or not paths.enabled('research_pages'):
         return ok
-    return refresh_local_pages(study['day'],log,after_discover=True)
+    if not reports_only.get() and not (paths.REPORTS / '最新.html').is_file():
+        return ok  # 单独重出发现页时允许只有行情存档
+    return refresh_local_pages(study['day'], log, after_discover=True)
 
 
-def refresh_local_pages(day, log, *, after_discover=False):
+def refresh_local_pages(day, log, *, after_discover=False) -> bool:
+    """从本批已写好的个股页重算简报，研究页只读本机存档。"""
     if not paths.enabled('research_pages') or not paths.private_jobs():
         return True
     ok = True
     try:
-        from . import web_research
-        web_research.write(studies=True, refresh_home=False)
+        if not paths.core_only():
+            from . import web_research
+            web_research.write(studies=True, refresh_home=False)
     except Exception as exc:
         log(f'{day} 本机研究页更新失败：{type(exc).__name__}: {exc}')
         ok = False
     try:
-        marker = paths.day_dir(day)/'published.txt'
+        # 收盘主流程接下来会统一打包并写盘中页，此处不抢先写一份旧版本。
+        marker = paths.day_dir(day) / 'published.txt'
         if (after_discover and not reports_only.get() and marker.is_file()
-                and marker.read_text('utf8')=='等盘中页'):
+                and marker.read_text(encoding='utf-8') == '等盘中页'):
             return ok
-        payload, _ = _live_payload()
+        payload, pages = _live_payload()
         if payload['day'] != day or not payload['brief']['cover']['total']:
             raise Skip('复盘与个股分析缺少同日有效数据，保留原简报')
-        write_local_live(payload,record=False)
+        _write_hubs(payload, pages)
+        write_local_live(payload, record=False)
     except Exception as exc:
         log(f'{day} 本机简报更新失败：{type(exc).__name__}: {exc}')
         return False
@@ -993,7 +1043,7 @@ def _pages():
     from . import web_factors, web_stock
 
     pages = {}
-    for kind, name in (('复盘', '最新'), ('历史', '历史'), ('体检', '体检'), ('规则', '规则'), ('模拟', '模拟'),
+    for kind, name in (('复盘', '最新'), ('每日精选', '每日精选'), ('历史', '历史'), ('体检', '体检'), ('规则', '规则'), ('模拟', '模拟'),
                        ('因子', '因子研究'), ('发现', '发现'), ('个股分析', '个股分析')):
         path = paths.REPORTS / f'{name}.html'
         if path.is_file():
@@ -1032,7 +1082,7 @@ def write_local_live(data: dict, *, record=True) -> None:
     base = {}
     if data['day']:
         market = sources.saved_table(paths.day_dir(data['day']) / 'market.csv', require_date=True)
-        if record and market is not None and {'preclose', 'close', 'volume'} <= set(market) and datetime.now().hour >= 15:
+        if record and not reports_only.get() and market is not None and {'preclose', 'close', 'volume'} <= set(market) and datetime.now().hour >= 15:
             try:
                 brief.record(data.get('brief'), market, _write_text, date.today())
             except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -1044,7 +1094,8 @@ def write_local_live(data: dict, *, record=True) -> None:
                     if 0 < r.low <= r.close < math.inf and r.volume > 0
                     and isinstance(r.name, str) and board.tradable_name(r.name)}
     research = paths.enabled('research_pages') and (paths.REPORTS/'AI研究.html').is_file()
-    _write_text(live.page({**data, 'watchBase': base},research=research), paths.REPORTS / '盘中.html')
+    local = {k:v for k,v in data.items() if k not in ('entry','channels')}
+    _write_text(live.page({**local, 'watchBase': base}, research=research), paths.REPORTS / '盘中.html')
 
 
 class MissingResearch(Skip):
@@ -1056,7 +1107,18 @@ def _live_payload(*, core_only=False):
     batch = _live_batch()
     pages = _pages()
     recovered = sorted(paths.REPORTS.glob('????-??-??-事后复盘.html'))
-    if not core_only and paths.enabled('research_pages') and batch[0] and (recovered or paths.HOME != paths.ROOT):
+    if paths.core_only() and paths.enabled('research_pages') and batch[0]:
+        for key in online.RESEARCH_CHANNELS:
+            if key == '事后复盘' and not recovered:
+                continue
+            page = recovered[-1] if key == '事后复盘' else paths.REPORTS/f'{key}.html'
+            try:
+                text = page.read_text(encoding='utf-8')
+            except (OSError, UnicodeError):
+                continue
+            if text.strip():
+                pages[key] = text
+    elif not core_only and paths.enabled('research_pages') and batch[0] and (recovered or paths.HOME != paths.ROOT):
         if not recovered:
             raise MissingResearch('缺少手机研究栏目：事后复盘')
         for key,file in zip(online.RESEARCH_CHANNELS,('决策.html','AI研究.html',recovered[-1].name)):
@@ -1069,6 +1131,8 @@ def _live_payload(*, core_only=False):
     data = live_data(pages)
     if '事后复盘' in pages:
         data['recoveredDay'] = date.fromisoformat(recovered[-1].name[:10]).isoformat()
+    if 'AI研究' in pages:
+        data['ranking'] = _home_ranking(pages['AI研究'], data['day'], data['lists'])
     if batch[0]:
         plain = (paths.REPORTS/f'{batch[0]}.html').read_text(encoding='utf-8')
         latest = pages.get('复盘', '')
@@ -1089,9 +1153,61 @@ def _live_payload(*, core_only=False):
             extra_html = ''
         if not any(same_batch(a) for a in (relay.insert_html(plain, extra_html), plain)):
             raise Skip('名单与最新复盘不属同一批，暂缓打包')
+        from . import web_hubs
+        pages.update(web_hubs.build(data, pages, _summaries(batch[0], 3)))
+        data.update(entry='今天', channels=list(pages), pages_v=_pages_version(pages))
     if batch != _live_batch() or data['day'] != batch[0]:
         raise Skip('打包期间复盘已更新，暂缓打包')
     return data, pages
+
+
+def _pages_version(pages):
+    payload = json.dumps(pages, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(payload).hexdigest()[:16] if pages else ''
+
+
+def _write_hubs(data, pages):
+    from . import web_hubs
+    if not data['day']:
+        pages = web_hubs.build(data, pages, [])
+    for name in web.HUBS:
+        _write_text(pages[name], paths.REPORTS/f'{name}.html')
+
+
+def _home_ranking(page, day, lists):
+    """首页沿用同一批研究页已核对的顺序，不携带历史、账户和原始回执。"""
+    try:
+        records = page.split('<script type="application/json" id="records">', 1)[1].split('</script>', 1)[0]
+        item = json.loads(records)[day]
+        scan = item['scout']
+        result = {'target': item['target'], 'scan': None, 'rows': []}
+        if scan['mode'] == 'seal':
+            plans = scan['eligibility']['plans']
+            result['scan'] = dict(mode='seal', eligibility=scan['eligibility'], invalid=scan['invalid'],
+                                  changed=scan['changed'], states={c: {'ready': scan['states'][c]['ready']} for c in plans},
+                                  candidates=[{k: r[k] for k in ('code', 'name', 'industry', 'group', 'reason', 'risk')}
+                                              for r in scan['candidates'] if r['code'] in plans])
+        watch = item.get('shortlist') or {}
+        quotes = {r['code']: (r['name'], r['close']) for r in lists}
+        if (watch.get('replay') is False and watch['count'] == len(quotes)
+                and all(quotes.get(r['code']) == (r['name'], r['close']) for r in watch['rows'])):
+            result.update(rows=watch['rows'], count=watch['count'], source=watch['source'])
+        return result
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return None
+
+
+def refresh_night(day: str, mode='refresh') -> bool:
+    """只重出聚合页，复用收盘批次；不重写历史页时间、收盘标记或简报封存。"""
+    if not (paths.core_only() and paths.private_jobs() and paths.enabled('publish')) or paths.paused(day):
+        return False
+    if mode == 'pending':
+        return online.retry_committed(day, log)
+    data, pages = _live_payload()
+    if data['day'] != day:
+        raise Skip('夜间同步缺当日复盘，保留已发布批次')
+    _write_hubs(data, pages)
+    return online.publish(data, log, pages=pages, only_changed=True)
 
 
 def refresh_live() -> bool:
@@ -1112,7 +1228,13 @@ def refresh_live() -> bool:
     except (Skip, ValueError, KeyError) as exc:
         log(str(exc))
         return False
+    _write_hubs(data, pages)
     write_local_live(data)
+    if not reports_only.get() and datetime.now().hour >= 15:
+        try:
+            brief.seal_value(data.get('brief'), pages.get('个股分析', ''), _write_text, date.today())
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            log(f'价值简报版本未保存：{exc}')
     if paths.copy_dir():
         _copy_out(*(p.name for p in paths.REPORTS.glob('????-??-??.html') if (paths.day_dir(p.stem) / 'summary.json').is_file()),
                   *(name for name in web.COPY_PAGES if (paths.REPORTS / name).is_file()))
@@ -1188,6 +1310,7 @@ def live_data(pages=None) -> dict:
     lists = [] if picks is None else [
         {'code': r.code, 'name': r.name, 'list': r.list, 'boards': int(r.boards) if r.boards == r.boards else 0,
          'close': _plain(round(float(r.close), 2)),
+         **{k: _plain(getattr(r, k, None)) for k in ('pct', 'net_am', 'net_pm', 'net_main')},
          'amount': _plain(float(getattr(r, 'amount', 'nan'))),     # 成交额（元），盘中页 9:25 算竞价成交占比
          **{k: _plain(getattr(r,k,None)) or '' for k in ('reason','top_concept','industry')}} for r in picks.itertuples()]
     spec = frozen.load()
@@ -1197,15 +1320,13 @@ def live_data(pages=None) -> dict:
                                'top' if item['list']=='ladder' and item['boards']==summary.get('top_boards') else 0)
         if extra:
             item['trigger'] = extra
-    payload = json.dumps(pages, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
-    version = hashlib.sha256(payload).hexdigest()[:16] if pages else ''
     try:
         # 只取事前公开版；个人锁定记录由各设备自己匹配。
         plans = plan_review.batch(day) if day else None
     except (OSError, ValueError, KeyError, TypeError) as exc:
         log(f'盘中计划核验缺档：{exc}')
         plans = dict(day=day, issue='原计划或行情档无法读取')
-    batch = brief.build(day, lists, summary, pages.get('个股分析', ''))
+    batch = brief.build(day, lists, summary, pages.get('个股分析', ''), complete=picks is not None)
     if batch and summary.get('day') and picks is not None:
         prior = days[-2] if len(days) > 1 and done[-2] == summary.get('previous_day') else None
         earlier = _prior_picks(done[-2]) if prior else None
@@ -1217,7 +1338,7 @@ def live_data(pages=None) -> dict:
                 batch['replay'] = brief.replay(previous, day, earlier)
             except (OSError, ValueError, KeyError, TypeError, csv.Error) as exc:
                 log(f'简报前日事件回放待核：{exc}')
-    return {'day': day, 'pages_v': version, 'made': f'{datetime.fromtimestamp(f.stat().st_mtime):%m-%d %H:%M}' if picks is not None else '',
+    return {'day': day, 'pages_v': _pages_version(pages), 'made': f'{datetime.fromtimestamp(f.stat().st_mtime):%m-%d %H:%M}' if picks is not None else '',
             'planReview': plans,
             'brief': batch,
             'turnover': [[d, _plain(report.market_amount(s))] for d, s in zip(done, days)],
@@ -1253,6 +1374,8 @@ def add_note(slot: str, text: str, now: datetime | None = None) -> None:
     if slot == 'close' and summary.is_file():
         # 写收盘点评时看到的复盘数：18:00 重做以后数变了，盘中页在这条点评旁边标出来
         s = json.loads(summary.read_text(encoding='utf-8'))
+        if s.get('day') != day or (summary.parent/'rebuild_snapshot.pending').exists():
+            raise Skip('复盘摘要日期或重算待核，不写收盘点评')
         item['seen'] = {k: _plain(s.get(k)) for k in LIVE_SUMMARY if k != 'day'}
     items.append(item)
     items.sort(key=lambda it: it['at'], reverse=True)    # 新的在上面
@@ -1429,7 +1552,8 @@ def _reprocess(days: list[date], *, deadline=None, calendar=()) -> list[date]:
 
 
 def _evening_cache(now, day, b):
-    if day != now.date() or now.hour < 18:
+    # 香港在独立的低优先级时段重建相似日，不占用收盘发布及模拟封包窗口。
+    if day != now.date() or now.hour < 18 or paths.core_only() or (paths.HOME != paths.ROOT and paths.enabled('resource_jobs')):
         return False
     try:
         if regime.stale(day, bars.dates(b)):
@@ -1475,7 +1599,10 @@ def close(force: bool = False, now: datetime | None = None) -> date:
     typical = len(load_info()) or MIN_SNAPSHOT
     complete = (_source_kind(saved_label) == '东财' and saved is not None and len(saved) >= .95*typical
                 and saved.net_main.notna().all())
-    local_only = saved is not None and _source_kind(saved_label) and (interrupted or late_theme or (not force and complete))
+    repaired = (finished and not force and paths.BARS.is_file()
+                and paths.BARS.stat().st_mtime_ns > (today/'summary.json').stat().st_mtime_ns)
+    local_only = saved is not None and _source_kind(saved_label) and (interrupted or late_theme or (not force and complete)
+                  or (repaired and not previous.get('partial_snapshot') and len(saved) >= .95*typical))
     if local_only:
         snap, src = saved, _source_kind(saved_label)
     else:
@@ -1517,8 +1644,12 @@ def close(force: bool = False, now: datetime | None = None) -> date:
                 previous = json.loads((d/'summary.json').read_text(encoding='utf-8'))
             if not _has_pools(day) or previous.get('pool_missing'):
                 reasons.append('池子没取全')
-            if interrupted or not (paths.REPORTS / f'{day}.html').is_file():
+            if interrupted or not run_status.close_archive(str(day), lambda _: True)[0]:
                 reasons.append('报告没生成')
+            if src == sources.SINA_SOURCE:
+                live = snap.loc[snap.name.fillna('').map(board.tradable_name)]
+                if previous.get('flow_count') != recap.checked_flow(live.net_main, live.amount).count():
+                    reasons.append('按成交额重核新浪净额')
             if late_theme:
                 reasons.append('当天题材刚补上')
             b = bars.load()
@@ -1526,7 +1657,9 @@ def close(force: bool = False, now: datetime | None = None) -> date:
                 reasons.append('相似日缓存已更新')
             if previous.get('frozen_error'):
                 reasons.append('冻结账没记上')
-            repairing = previous.get('missing_bar_days') or (paths.DATA/'bar_repair.json').is_file()
+            repairing = (previous.get('missing_bar_days') or (paths.DATA/'bar_repair.json').is_file()
+                         or (paths.BARS.is_file() and paths.BARS.stat().st_mtime_ns > (d/'summary.json').stat().st_mtime_ns)
+                         or b.loc[b.date == str(day), 'adj'].isna().any())
             if repairing:
                 reasons.append('补缺少的日线')
                 b = ensure_bars(day,repair_short=True)
@@ -1552,7 +1685,7 @@ def close(force: bool = False, now: datetime | None = None) -> date:
         _record_themes(day)
     deadline = monotonic()+900
     b = ensure_bars(day - timedelta(days=1),deadline=deadline,repair_short=True)
-    calendar = b.attrs['calendar']; evidence = b.attrs['traded']
+    calendar = b.attrs['calendar']; evidence = b.attrs.pop('traded')
     b = bars.upsert(b, day_bars, calendar=calendar, traded=evidence)
     bars.save(b)
     if monotonic() < deadline:

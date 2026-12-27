@@ -16,7 +16,7 @@ from .archives import disclosures, industries, read_json as _json
 def _snapshot(folder, summary, midday=False):
     file = folder / ('midday.csv' if midday else 'market.csv')
     frame = sources.saved_table(file, require_date=not midday)
-    if frame is None:
+    if frame is None or (midday and 'trade_date' not in frame and not file.with_suffix('.sha256').is_file()):
         return '', pd.DataFrame()
     try:
         kind = sources.source_kind(sources.saved_source(folder, frame, midday=midday))

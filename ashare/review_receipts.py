@@ -1,6 +1,18 @@
 """盲评调用凭证。只采信服务响应外层元数据，不从答卷、代号或本地任务号推断身份。"""
 from datetime import datetime
 from hashlib import sha256
+from time import monotonic_ns
+
+
+def ask_logged(instruction, packet, receipt):
+    """每日单路研究沿用盲评的外层响应取证，失败也保留已取得的凭证。"""
+    from . import ai_relay
+    started = monotonic_ns()
+    try:
+        return ai_relay._ask(instruction, packet, timeout=240, receipt=receipt)
+    finally:
+        receipt['ms'] = (monotonic_ns() - started) // 1_000_000
+        receipt['cost'] = receipt.get('cost_fen')
 
 
 def record_response(receipt, result, *, secret=None):
@@ -13,7 +25,8 @@ def record_response(receipt, result, *, secret=None):
             return ''
         return value.strip()
 
-    receipt.update(returned=text('model'), actual_model=text('actual_model'), version=text('model_version'))
+    receipt.update(returned=text('model'), actual_model=text('actual_model'),
+                   version=text('model_version') or text('modelVersion'))
     for field, key in (('id', 'response_id'), ('context_id', 'context_id')):
         value = text(field)
         if value:

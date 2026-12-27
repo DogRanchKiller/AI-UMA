@@ -25,3 +25,7 @@ font-size:11px;font-weight:500;line-height:1.1;-webkit-tap-highlight-color:trans
 @media (min-width:800px){
 .views a{gap:10px}
 .views a::before{content:"";flex:none;width:18px;height:18px;background:var(--accent);-webkit-mask:var(--ico) center/contain no-repeat;mask:var(--ico) center/contain no-repeat}}
+.shelf{margin-left:auto}.shelf a{display:flex;gap:7px;align-items:center;min-height:44px;padding-inline:8px}
+.shelf a:before{content:"";box-sizing:border-box;width:14px;height:11px;border:1.5px solid;border-top-width:3px;border-radius:2px}
+@media(min-width:800px){.shelf{border-top:1px solid var(--line2);margin:22px 0 0;padding-top:6px}.shelf a{color:var(--text2)}}
+.views a[data-v="今天"]{--tile:#0a84ff}.views a[data-v="持仓"]{--tile:#bf5af2}.views a[data-v="机会"]{--tile:#018578}.views a[data-v="成绩"]{--tile:#0066cc}

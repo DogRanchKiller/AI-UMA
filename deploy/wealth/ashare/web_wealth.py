@@ -27,11 +27,19 @@ def dashboard(payload):
             ('ask','AI 助手','M3 4H21V17H12L6 21V17H3ZM8 9H16M8 12H13'),
             ('invest','投资','M3 6H21V20H3ZM7 6V3H17V6M3 12H21M11 11V14H13V11'),
             ('more','更多','M4 5H20V19H4ZM8 12H9M12 12H13M16 12H17')]
+    own = payload.get('personalBook')
+    if own:
+        icons = {key: path for key, _, path in tabs}
+        tabs = [('home','今天',icons['home']), ('book','持仓',icons['invest']), ('market','机会',icons['market']),
+                ('results','成绩','M3 21H21M6 17V11M12 17V4M18 17V8')]
     nav = ''.join(f'<a href="#{key}"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="{path}"/></svg>{name}</a>'
                   for key, name, path in tabs)
     assistant = '\n'.join(text(f) for f in ('wealth-assistant.js','wealth-media.js')) if 'media' in payload else ''
     if payload.get('ledger'):
         assistant += '\n'+text('wealth-book.js')
+    if own:
+        css += '\n'+text('wealth-workspace.css')
+        assistant += '\n'+text('wealth-own.js')+'\n'+text('wealth-workspace.js')
     if payload.get('budgets') and payload.get('ledger'):
         assistant += '\n'+text('wealth-exception.js')
     if payload.get('privateGate'):
@@ -39,16 +47,18 @@ def dashboard(payload):
         assistant += "\nbyId('pin').value='1217';byId('gate').requestSubmit();"
     push = ('<link rel="manifest" href="/wealth-push.webmanifest" crossorigin="use-credentials">'
             '<script src="/wealth-push.js" defer></script>') if payload.get('pushKey') else ''
+    hide = ' hidden' if own else ''
+    lock = '<button id="lock">锁定</button>'
     return f'''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>财富助手 · 离线试用</title>{push}<style>{css}</style>
-<body class="locked"><form id="gate"><h1>财富助手</h1><p>离线试用 · 虚构账户</p>
-<label for="pin">输入公开试用码 1217</label><input id="pin" required inputmode="numeric" maxlength="4" autocomplete="off">
-<button class="primary">解锁样例</button><p role="status" id="hint"></p></form>
+<title>财富助手{'' if own else ' · 离线试用'}</title>{push}<style>{css}</style>
+<body class="locked{' workspace' if own else ''}"><form id="gate"><h1>财富助手</h1><p{hide}>离线试用 · 虚构账户</p>
+<label for="pin"{hide}>输入公开试用码 1217</label><input id="pin" required inputmode="numeric" maxlength="4" autocomplete="off"{hide}>
+<button class="primary">{'打开' if own else '解锁样例'}</button><p role="status" id="hint"></p></form>
 <div id="app" hidden><nav class="site" aria-label="主导航"><div class="site-in"><strong>财富助手</strong><div class="views">{nav}</div></div></nav>
-<main><header><h1 tabindex="-1" id="title"></h1><button id="mask">隐藏金额</button><a href="#messages">消息</a><button id="lock">锁定</button></header>
+<main><header><h1 tabindex="-1" id="title"></h1><button id="mask">隐藏金额</button><a href="#messages">消息</a>{'<a href="#ask">AI 助手</a><a href="#more">管理</a>' if own else lock}</header>
 <div id="caption"></div><div role="status" id="status"></div><div id="content"></div>
-<footer><button id="chat">问问 AI</button><span>本机样例 · 仅供演练</span></footer></main>
+<footer><button id="chat">问问 AI</button><span>{'个人账本' if own else '本机样例 · 仅供演练'}</span>{lock if own else ''}</footer></main>
 <dialog aria-labelledby="subject"><header><h2 id="subject"></h2><button id="close">返回</button></header><div id="sheet"></div></dialog></div>
 <script>{crypto}\nconst trialBox={json.dumps(box)};\n{text('wealth-desk.js')}\n{assistant}</script></body></html>'''
 

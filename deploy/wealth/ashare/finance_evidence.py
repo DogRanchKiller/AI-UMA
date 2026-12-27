@@ -53,9 +53,10 @@ def _noon(folder, typical):
     # 老午间摘录没有日期列，仅凭目录名无法排除错日。
     if not (folder / 'midday.csv').is_file():
         return flow_audit.Batch('', pd.DataFrame(), '缺午间档')
-    if not (folder / 'midday.sha256').is_file():
+    noon = flow_audit.batch(folder, midday=True, typical=typical)
+    if noon.issue == '午间档无日期凭据':
         return flow_audit.Batch('', pd.DataFrame(), '午间缺日期校验')
-    return flow_audit.batch(folder, midday=True, typical=typical)
+    return noon
 
 
 def _facts(day, rows, noon):

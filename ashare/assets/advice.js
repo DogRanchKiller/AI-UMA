@@ -159,7 +159,7 @@ function advItem(code) {
     + `<div class="adv-actions"><button type="button" class="more" data-adv-follow="${code}">${ADV_ST.watch.includes(code) ? '取消关注' : '加入关注'}</button>`
     + `<span class="seg" role="radiogroup" aria-label="${esc(name)}">${seg}</span></div></div>`
     + `<div class="adv-pos">${advPosHtml(code)}</div><div class="adv-body">${advBody(code)}</div>`
-    + (document.querySelector('.views a[data-v="决策"]') ? `<p class="note local"><a href="决策.html#risk/${code}">试算这只的仓位与组合风险</a></p>` : '') + '</article>';
+    + (document.querySelector('.site a[data-v="决策"]') ? `<p class="note local"><a href="决策.html#risk/${code}">试算这只的仓位与组合风险</a></p>` : '') + '</article>';
 }
 
 function advSub() {

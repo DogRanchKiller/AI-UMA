@@ -1,5 +1,6 @@
 """从同一份源码生成香港主站、财富金融和盘前程序。只写新目录。"""
 import argparse
+import ast
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -10,6 +11,70 @@ from scripts import release
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / 'deploy'
 FINANCE = 'state/data/wt/finance-1217'
+
+# 财富版与主站共享调用方。只有这些模块需要保留不同的实现。
+WEALTH_OVERRIDES = {
+    'ai_relay': '收盘问答历史及追问记录',
+    'automation': '竞价恢复、简报归档与问答核对',
+    'backup': '将可核的简报原档一并备份',
+    'brief': '简报对比、资金分析和事后回放',
+    'cloud': '迁移前检查跟踪覆盖及简报原档',
+    'daily': '历史四榜、简报对比及竞价恢复',
+    'dialogue': '盘中追问证据',
+    'evidence': '核对原始记录与证据的一致性',
+    'live': '财富版盘中简报和页面脚本',
+    'local_backup': '简报原件校验和恢复',
+    'minute': '记录各批次 HTTP 时钟偏差',
+    'online': '兼容旧版整包和个股估值字段',
+    'report': '名单收益归因展示',
+    'sources': '传递报价请求的服务器时刻',
+    'track': '归因权重和档案状态',
+    'web': '财富版跟踪归因和复盘筛选',
+    'web_decision': '决策页个人自选和账本脚本',
+    'web_discover': '发现页的财富版交互',
+    'web_stock': '个股对比、估值和共享页面',
+}
+
+
+def check_overrides(common, wealth):
+    def api(path):
+        result = set()
+        required = set()
+        for node in ast.parse(path.read_bytes()).body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) or node.name.startswith('_'):
+                continue
+            result.add((node.name, type(node).__name__))
+            if isinstance(node, ast.ClassDef):
+                continue
+            args = node.args
+            positional = args.posonlyargs + args.args
+            result.update((node.name, index, arg.arg) for index, arg in enumerate(positional))
+            result.update((node.name, 'keyword', arg.arg) for arg in args.args + args.kwonlyargs)
+            required.update((node.name, arg.arg) for arg in positional[:len(positional) - len(args.defaults)])
+            required.update((node.name, arg.arg) for arg, default in zip(args.kwonlyargs, args.kw_defaults)
+                            if default is None)
+            if args.vararg:
+                result.add((node.name, '*'))
+            if args.kwarg:
+                result.add((node.name, '**'))
+        return result, required
+
+    for name in sorted(common.keys() & wealth.keys()):
+        if not name.startswith('ashare/') or not name.endswith('.py') or common[name] == wealth[name]:
+            continue
+        if content(common[name]) == content(wealth[name]):
+            continue
+        if name[7:-3] not in WEALTH_OVERRIDES:
+            raise ValueError(f'未登记财富版覆盖原因：{name}')
+        public, required = api(common[name])
+        provided, mandatory = api(wealth[name])
+        missing = public - provided
+        if missing:
+            raise ValueError(f'财富版 {name} 缺少主站接口：{sorted(missing, key=str)}')
+        shared = {item[0] for item in public}
+        added = {item for item in mandatory - required if item[0] in shared}
+        if added:
+            raise ValueError(f'财富版 {name} 新增必填参数：{sorted(added)}')
 
 # 账本记录的是创建账户时的原件字节。Git 会把三份文件中的 CRLF 统一成 LF。
 SPECS = {
@@ -63,15 +128,10 @@ def build(dest):
         if 'docs/'+name not in common:
             raise ValueError(f'缺模拟规格：{name}')
     overlay = DEPLOY/'wealth'
-    # 财富程序使用自己的简报与页面协议。主站专有的页面和测试随 app 交付。
-    main_only = {'ashare/assets/brief-worker.js', 'ashare/assets/site-twilight.css',
-                 'ashare/assets/twilight.css', 'ashare/assets/twilight.js', 'ashare/assets/brief-changes.js',
-                 'ashare/daily_picks.py', 'ashare/pick_rank.py', 'ashare/web_picks.py', 'ashare/assets/pick_rank.json',
-                 'tests/test_daily_picks.py',
-                 'ashare/value_review.py', 'tests/test_brief_changes.py',
-                 'tests/test_value_review.py'}
-    wealth = {n: p for n,p in common.items() if n not in main_only}
+    # 财富版保留自己的页面入口；共用成绩单和日终核对依赖每日精选及其模型。
+    wealth = dict(common)
     wealth.update({n: overlay/n for n in release.source_files(overlay)})
+    check_overrides(common, wealth)
     # 研究页只读重放和决策页账本检查使用同一版接口，财富自选股仍用 journal-core。
     wealth['ashare/assets/journal.js'] = common['ashare/assets/journal.js']
     sources = {'app/'+n: p for n,p in common.items()}
@@ -82,9 +142,11 @@ def build(dest):
                  'hk_pages.py', 'hk_git.py', 'hk_repos.py', 'hk_schedule.py', 'install_hk.py', 'wealth/ashare/finance_db.py',
                  'test_observer.py', 'test_hk_repos.py', 'test_preopen_status.py', 'test_hk_pages.py',
                  'wechat_hk.py', 'wealth/ashare/brief.py', 'test_hk_schedule.py', 'test_recover_hk.py',
-                 'test_hk_recovery.py', 'test_wechat_hk.py'):
+                 'test_hk_recovery.py', 'test_wechat_hk.py', 'test_hk_independent.py',
+                 'hk_book_proof.py', 'test_hk_book_proof.py'):
         sources['app/deploy/'+name] = DEPLOY/name
     sources['app/docs/完整项目部署.md'] = ROOT/'docs/完整项目部署.md'
+    sources['app/docs/香港独立调度.md'] = ROOT/'docs/香港独立调度.md'
     discussion = 'docs/模拟账户完善讨论-2026-12-07.md'
     sources['preopen/app/'+discussion] = ROOT/discussion
     sources.update({p.name: p for p in DEPLOY.glob('hk_*.py') if p.name != 'hk_preopen.py'})

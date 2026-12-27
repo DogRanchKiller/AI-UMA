@@ -11,6 +11,8 @@ from ashare import backup, local_backup as local, paths
 DAY = '2026-12-14'
 SLOT = f'minute/{DAY}/slots/0930.json'
 OBSERVATIONS = (f'automation/{DAY}-noon.txt', f'automation/{DAY}-close.txt',
+                f'selection-study/{DAY}/ai/packet.json', f'selection-study/{DAY}/joint/receipt.json',
+                f'minute/{DAY}/followup/0945.json', f'minute/{DAY}/quote-followup.json',
                 'dialogue/close.json', f'dialogue/events/{DAY}.json', 'minute/radar-events.csv', f'minute/{DAY}/radar-base.json',
                 f'minute/{DAY}/radar-noon.json', f'minute/{DAY}/radar/0930.json', f'minute/{DAY}/radar.json')
 PROOF = f'daily/{DAY}/midday.sha256'
@@ -47,6 +49,30 @@ def archive(tmp_path, monkeypatch):
         put(root / name, b'{}')
     local.save(DAY)
     return root, tmp_path / 'recovered'
+
+
+def test_million_restores_locally_and_missing_receipt_keeps_last_copy(archive, monkeypatch):
+    from ashare import cloud
+
+    source, target = archive
+    monkeypatch.setattr(paths, 'SEED', source/'raw')
+    monkeypatch.setattr(paths, 'REPORTS', source.parent/'复盘')
+    (source/f'decision/D1/book/{DAY}.json').write_bytes(b'{"cohorts": [], "results": []}')
+    folder = source/'ai_million'
+    names = ('opened.json', 'account.json', 'plans/a.json', 'delivery/a.json', 'receipts/a.json',
+             'settlement/2026-12-14-sh600000.json', 'research/2026-12-14.json', 'monitor/2026-12-14.json')
+    for name in (*names, 'drafts/ignored.json'):
+        (folder/name).parent.mkdir(exist_ok=True, parents=True)
+        (folder/name).write_bytes(json.dumps(name).encode())
+    local.save(DAY)
+    assert not any(p.is_relative_to(folder) for p in cloud._state_files(False))
+    (folder/'receipts/a.json').rename(folder/'withheld')
+    with pytest.raises(ValueError, match='ai_million/receipts/a.json'):
+        local.save(DAY)
+    local.restore(DAY, target)
+    restored = target/'data/ai_million'
+    assert {p.relative_to(restored).as_posix(): json.loads(p.read_bytes()) for p in restored.rglob('*.json')} == {
+        name: name for name in names}
 
 
 def test_restore_scope_and_separate_private_list(archive):

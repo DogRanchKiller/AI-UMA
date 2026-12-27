@@ -1,5 +1,8 @@
-"""虚构账户专用的本机入口，浏览器只取候选字段和公开行情。"""
+"""样例工作台与独立登录后的个人账本。"""
 import csv
+from datetime import datetime
+import math
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -10,19 +13,57 @@ import threading
 from time import monotonic
 import webbrowser
 
-from .wealth_assistant import interpret
+from .wealth_assistant import desk_reading, interpret
 from . import wealth_push
 from .wealth_feed import inputs
 from .wealth_media import MAX_UPLOAD, upload
 from .wealth_policy import close_protection
-from .wealth_statement import Ledger, SAMPLE_ETFS
+from .wealth_statement import Ledger, PERSONAL_INSTRUMENTS, SAMPLE_ETFS
 from .wealth_tasks import Office
 from .wealth_trial import budget_comparison, message_replay
 from .web_wealth import dashboard
 
 
+def _desk_tape(root, codes, market_day, now):
+    """可见名单共读一遍分钟档，保留漏采间隔，绝不从账本估值补报价。"""
+    from . import minute, wealth_market, exchange_calendar
+    from .wealth_trial import ROUTINE
+    if (not isinstance(codes, list) or len(codes) > 12 or
+            any(not isinstance(c, str) or not re.fullmatch(r'(sh|sz|bj)[0-9]{6}', c) for c in codes)):
+        raise ValueError('请核对行情代码')
+    now = now.astimezone(minute.BJ)
+    session = exchange_calendar.is_session(now.date())
+    hm = now.strftime('%H:%M')
+    day = str(now.date()) if session and hm >= '09:30' else market_day
+    phase = ('日历待核' if session is None else '休市' if not session else '盘前' if hm < '09:30'
+             else '收盘' if hm >= '15:00' else '午间' if '11:30' <= hm < '13:00' else '盘中')
+    rows = {code: [] for code in codes}
+    last, refs = {}, {}
+    folder = root/'minute'/day
+    if rows and folder.is_dir() and day <= str(now.date()):
+        for i, slot in enumerate(minute.SLOTS):
+            at = datetime.fromisoformat(day+'T'+slot).replace(tzinfo=minute.BJ)
+            if at > now:
+                break
+            samples, _ = minute._slot(folder, slot)
+            for code in rows.keys() & samples.keys():
+                sample = samples[code]
+                prior, previous = last.get(code, (-2, None))
+                row, _ = wealth_market.quote(sample, at, previous, prior == i-1)
+                if not row or datetime.fromisoformat(row['collected_at']) > now:
+                    continue
+                last[code] = i, row
+                ref = sample.get('preclose')
+                if type(ref) in (float, int) and math.isfinite(ref) and ref > 0:
+                    refs[code] = ref
+                rows[code].append([i, slot, row['price'], row.get('delta_volume'), row['volume'], row['amount']])
+    return dict(day=day, phase=phase, routine=ROUTINE if session else {}, rows=rows, refs=refs)
+
+
 def local_server(folder, state, *, public_ai=False, archives=None, push=None, private=False,
-                 trial_transport=None):
+                 trial_transport=None, personal_data=None, market_only=False, desk_ai=False):
+    if personal_data is not None and (not private or trial_transport is not None):
+        raise ValueError('个人账本仅限独立登录入口')
     if trial_transport is not None and (not private or push is not None):
         raise ValueError('推送演练只在独立登录样例中使用虚构订阅')
     if private:
@@ -40,7 +81,17 @@ def local_server(folder, state, *, public_ai=False, archives=None, push=None, pr
     data['localHistory'] = not private
     data['publicAI'] = public_ai
     data['ledger'] = True
+    data['personalBook'] = personal_data is not None
+    def can_read_market():
+        return (desk_ai and private and not market_only and personal_data is not None and
+                all((personal_data.parent/f'{name}_enabled').is_file()
+                    for name in ('formal', 'independent', 'personal_book', 'relay')))
+    data['deskAI'] = can_read_market()
+    if market_only:
+        data['marketOnly'] = True
     data['sampleFunds'] = list(SAMPLE_ETFS)
+    if data['personalBook']:
+        data['units'] = {code: item.unit for code, item in PERSONAL_INSTRUMENTS.items()}
     if push:
         data['pushKey'], subscriptions = push
     if data.get('replay') and data.get('cards'):
@@ -55,7 +106,7 @@ def local_server(folder, state, *, public_ai=False, archives=None, push=None, pr
     if data.get('messages'):
         data['messageReplay'] = message_replay(data['cards'])
         del data['messages']
-    ledger = Ledger(state.parent, archives)
+    ledger = Ledger(state.parent, archives, personal_data=personal_data)
     def render(current):
         return dashboard({k:v for k,v in current.items() if k not in ('replay','exits','industry')}).encode()
 
@@ -128,6 +179,9 @@ def local_server(folder, state, *, public_ai=False, archives=None, push=None, pr
         def do_POST(self):
             media = self.path=='/media'
             statement = self.path=='/statement'
+            if private and (media or statement):
+                self.reject_upload(403)
+                return
             subscription = push and self.path=='/wealth-push/subscription'
             history = not private and self.path=='/memory'
             mime = self.headers.get('Content-Type')
@@ -144,6 +198,10 @@ def local_server(folder, state, *, public_ai=False, archives=None, push=None, pr
                 return
             try:
                 raw = self.rfile.read(size)
+                if market_only and (self.path,json.loads(raw).get('op')) not in {
+                        ('/book','read'), ('/office','desk-tape'), ('/office','state')}:
+                    reply = dict(error='行情只读，暂未开放写入')
+                    return self.send(json.dumps(reply, ensure_ascii=False).encode(),'application/json')
                 if history:
                     reply = office.history_request(json.loads(raw))
                 elif self.path=='/exception':
@@ -163,7 +221,24 @@ def local_server(folder, state, *, public_ai=False, archives=None, push=None, pr
                         reply = dict(error=str(exc))
                 else:
                     req = json.loads(raw)
-                    if req['op']=='interpret':
+                    if req['op']=='desk-tape' and personal_data is not None:
+                        from . import wealth_policy
+                        reply = _desk_tape(personal_data, req['codes'], office.data['marketDay'],
+                                           wealth_policy.datetime.now(wealth_policy.BJ))
+                    elif req['op']=='desk-reading':
+                        if not can_read_market():
+                            return self.send_error(403)
+                        from . import wealth_policy
+                        current = office.data
+                        if set(req) != {'op','code','topic','day','phase','marketDay'}:
+                            raise ValueError('仅接受标的、行情主题和资料时段')
+                        now = wealth_policy.datetime.now(wealth_policy.BJ)
+                        tape = _desk_tape(personal_data, [req['code']], current['marketDay'], now)
+                        if (req['day'], req['phase'], req['marketDay']) != (str(now.date()), tape['phase'], current['marketDay']):
+                            reply = dict(error='时段或收盘资料已更新，请刷新后再问。')
+                        else:
+                            reply = desk_reading(current, tape, req['code'], req['topic'], now)
+                    elif req['op']=='interpret':
                         if not public_ai:
                             self.send_error(403)
                             return

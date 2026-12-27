@@ -307,9 +307,10 @@ let pageIndex = null;
 
 function viewName() {
   const m = /^#v=([^&]+)/.exec(location.hash);
+  if (!location.hash && S.data?.entry) return S.data.entry;
   let v = '盘中';
   try { if (m) v = decodeURIComponent(m[1]); } catch (e) { /* 手改坏的网址：回到盘中 */ }
-  if (S.data?.recoveredDay && ['决策','AI研究','事后复盘'].includes(v)) return v;
+  if ((S.data?.recoveredDay || S.data?.channels?.includes(v)) && ['决策','AI研究','事后复盘'].includes(v)) return v;
   if (CFG.online && S.data?.lists?.some(r => 'pct' in r)) {
     if (!location.hash) return '总览';
     if (['总览','资产','AI助手','消息','完整复盘','完整发现','完整个股分析'].includes(v)) return v;
@@ -446,12 +447,13 @@ async function route() {
   const list = /&list=(\d{4}-\d\d-\d\d\/(?:picks|replay))$/.exec(location.hash)?.[1];
   if (f.dataset?.destination && f.dataset.destination!==v) delete f.dataset.fragment;
   if (list && ['决策','AI研究'].includes(v)) f.dataset.fragment = list;
-  const quick = CFG.online && S.data?.lists?.some(r => 'pct' in r) &&
+  const legacy = ['总览','资产','AI助手','消息'].includes(target);
+  const quick = CFG.online && (legacy || !S.data?.entry) && S.data?.lists?.some(r => 'pct' in r) &&
     ['总览','资产','复盘','AI助手','消息','发现','个股分析'].includes(target) && !(target === '个股分析' && f.dataset.stock);
   if (CFG.online) {
     if (!quick && $('tw-dialog')?.open) $('tw-dialog').close();
     $('twilight').hidden = !quick;
-    if (!quick && S.data?.lists?.some(r => 'pct' in r)) twilight.connect(document, '盘中');
+    if (!quick && !S.data?.entry && S.data?.lists?.some(r => 'pct' in r)) twilight.connect(document, '盘中');
   }
   $('main').hidden = v !== '盘中';
   view.hidden = v === '盘中';
@@ -511,9 +513,10 @@ if (CFG.online) {
   // 存档的复盘等页面可能早于新增栏目。只给嵌入页补缺少的入口和图标。
   $('view-f').addEventListener('load', () => {
     const frame = $('view-f'), doc = frame.contentDocument;
+    if (S.view === '今天') quoteStatus();
     const nav = doc.querySelector('.site .views');
     if (!nav) return;
-    if (S.data?.recoveredDay && ['决策','AI研究','事后复盘','复盘'].includes(S.view)) {
+    if ((S.data?.recoveredDay || S.data?.entry) && ['决策','AI研究','事后复盘','复盘'].includes(S.view)) {
       const routes = {最新:'完整复盘',决策:'决策',AI研究:'AI研究',个股分析:'个股分析',发现:'完整发现',历史:'历史',盘中:'盘中',模拟:'模拟',
         [S.data.recoveredDay+'-事后复盘']:'事后复盘'};
       // srcdoc 中普通相对链接会在子框里重新打开站点。页内路由只改子框的 hash。
@@ -548,6 +551,13 @@ if (CFG.online) {
       if (['事后复盘','复盘'].includes(S.view)) doc.getElementById(hash)?.scrollIntoView();
       else frame.contentWindow.location.hash = hash;
     }
+    if (S.data?.entry) {
+      if (!nav.querySelector('[data-v="今天"]')) {
+        nav.replaceChildren(...viewLinks.filter(a=>a.closest('.views')).map(a=>a.cloneNode(true)));
+        nav.after(document.querySelector('.site .shelf').cloneNode(true));
+      }
+      return;
+    }
     if (S.data?.lists?.some(r => 'pct' in r)) twilight.connect(nav.ownerDocument, S.view);
     for (const a of viewLinks) {
       if (nav.querySelector(`[data-v="${a.dataset.v}"]`)) continue;
@@ -580,7 +590,6 @@ if (CFG.online) {
   });
   // 刚打开、刚切回这一页的时刻：交易时间里只在这之后 1 分钟内换新版（upgrade）
   S.shownAt = Date.now();
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) S.shownAt = Date.now(); });
 }
 
 async function boot() {

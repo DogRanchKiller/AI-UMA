@@ -59,7 +59,9 @@ def test_pinned_public_lists(tmp_path, monkeypatch):
     assert total['groups'] == {'short': 780, 'pull': 411}
     assert total['close'] == {'matched': 2176, 'missing_original': 1}
     assert total['net'] == {'no_snapshot': 1327, 'ok': 849, 'exceeds_amount': 1}
-    assert total['segments']['ok'] == 395 and total['original_only_segments'] == 33
+    # 12-07、08、11 原榜有分段，午间档却没有日期凭据，仅保留在原报。
+    assert total['segments']['ok'] == 46 and total['original_only_segments'] == 382
+    assert total['segments']['unverified_midday_date'] == 382
     assert total['segments']['source_conflict'] == 160 and total['segments']['missing_midday'] == 260
     assert {d: r['rebuilt_from'] for d, r in days.items() if r['rebuilt']} == {
         '2026-11-27': '2026-11-30', '2026-11-30': '2026-12-01'}

@@ -101,3 +101,18 @@ def test_readonly_trial_sample_replay_and_damaged_evidence(tmp_path, monkeypatch
         with db:
             db.execute('DELETE FROM objects WHERE digest=?', (rec.events[0]['digest'],))
     assert 'gap' in health.build(links_db=file)['links']['live']
+
+
+def test_later_publication_cannot_hide_last_visible_report_or_attempt(tmp_path, monkeypatch):
+    folder = tmp_path/'trial'
+    with link_store.database(folder) as db:
+        for minute, count in [(10, 2), (20, 1)]:
+            monkeypatch.setattr(link_store, 'now', lambda: f'2026-12-18T15:{minute}:00+08:00')
+            rec = link_store.Recorder(db, DAY)
+            quotes = {c: dict(quote_time='15:00:00') for c in ('sh600000', 'sz000001')[:count]}
+            rec.call('quote/tencent', lambda: list(quotes), requested=count, measure=len)
+            snapshot = dict(expected=count, received=count, quotes=quotes, missing=[], conflicts=[])
+            link_store.publish(db, dict(day=DAY, mode='live', slot='close', snapshot=snapshot,
+                                        evidence=rec.evidence, events=rec.events, issues=[]))
+    past = health._links(folder/'links.sqlite', datetime.fromisoformat('2026-12-18T07:10:00Z'), 3)
+    assert past['live']['received'] == past['latest_attempts'][0]['received'] == 2

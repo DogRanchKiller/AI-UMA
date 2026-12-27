@@ -57,8 +57,7 @@ def _sources(day, target, *, market=False):
     files = [folder / f for f in ('summary.json', 'market.csv', 'midday.csv', 'midday.sha256', 'picks.csv',
                                     'zt.csv', 'zt.empty', 'source.txt', 'midday_source.txt', 'rebuild_snapshot.pending')]
     files.extend([paths.DATA / 'brief' / f'{day}.json', paths.DATA / 'decision/D1/plans' / f'{target}.json'])
-    if market:
-        files.append(paths.DATA / 'decision' / f'{day}.json')
+    files.append(paths.DATA / 'decision' / f'{day}.json')
     return {p.relative_to(paths.DATA).as_posix(): _digest(p.read_bytes()) for p in files if p.is_file()}
 
 

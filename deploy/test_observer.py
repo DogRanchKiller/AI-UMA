@@ -2,6 +2,7 @@ from datetime import date, datetime, timedelta
 import hashlib
 import json
 import os
+import shlex
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -41,6 +42,25 @@ def test_sender_receipt_read_by_probe(tmp_path, monkeypatch, reply, status):
     raw = (tmp_path/'analysis-20261218-preopen.json').read_bytes()
     assert json.loads(raw)['status']==status and b'private-id' not in raw and b'recipient' not in raw
     assert hk_probe.success('09',clock,tmp_path,tmp_path,tmp_path)==(clock if status=='accepted' else None)
+
+
+def test_core_report_uses_last_business_result(tmp_path):
+    due = NOW.replace(hour=22, minute=15)
+    data = tmp_path/'data'
+    (tmp_path/'core_only_enabled').touch()
+    job = data/'automation/2026-12-18/2215-report.json'
+    job.parent.mkdir(parents=True)
+    job.write_text(json.dumps(dict(job='report',start=due.isoformat(),end=due.isoformat(),code=0)))
+    folder = data/'mainline/2026-12-18'
+    folder.mkdir(parents=True)
+    plan = {'05':due.isoformat()}
+    for hm,status,missing in [(15,'正常',[]),(20,'失败',['结算']),(31,'部分缺失',['封存']),(32,'正常',[])]:
+        at = due.replace(minute=hm).isoformat()
+        path = folder/('status.json' if hm==15 else f'status-22{hm}00000000.json')
+        path.write_text(json.dumps(dict(day='2026-12-18',at=at,status=status,missing=missing)))
+        assert hk_probe.collect(plan,data,tmp_path,tmp_path)['05'][1] == (None if missing else at)
+    (folder/'status-223300000000.json').write_text('{')
+    assert hk_probe.collect(plan,data,tmp_path,tmp_path)['05'][1] is None
 
 
 def test_report_requires_current_checks(tmp_path):
@@ -403,6 +423,7 @@ def test_backup_keeps_stopped_continuation_and_source(tmp_path,monkeypatch):
         monkeypatch.setattr(runtime,name,value)
     monkeypatch.setitem(sys.modules,'hk_runtime',runtime)
     from deploy import hk_backup
+    monkeypatch.setattr(hk_backup,'handover',runtime.handover)
     for key in ('ROOT','ACTIVE','FORMAL','PRE'):
         monkeypatch.setattr(hk_backup,key,getattr(runtime,key))
     for home in (old,active,runtime.FORMAL,runtime.PRE/'state'):
@@ -418,7 +439,16 @@ def test_backup_keeps_stopped_continuation_and_source(tmp_path,monkeypatch):
     monkeypatch.setattr(hk_backup.subprocess,'check_output',lambda *a,**kw:b'["data/picks.csv"]')
     work = tmp_path/'work'
     work.mkdir()
+    receipt = runtime.FORMAL/'data/paper/orders/2026-12-17.receipt.json'
+    receipt.parent.mkdir(parents=True)
+    receipt.write_bytes(b'{"pushed":false}')
+    page = runtime.FORMAL/'data/personal/00000001.json'
+    page.parent.mkdir()
+    page.write_bytes(b'page')
     files = {name:path for path,name in hk_backup.sources(work)}
+    proof = json.loads(files['state/book-proof.json'].read_bytes())
+    assert proof['A1'] == {'2026-12-17':hashlib.sha256(receipt.read_bytes()).hexdigest()}
+    assert proof['personal'] == dict(expected_pages=1, expected_head=hashlib.sha256(b'page').hexdigest())
     assert files.get('continuation/data/picks.csv') == active/'data/picks.csv'
     assert files.get('previous/data/picks.csv') == old/'data/picks.csv'
     assert files['previous-source/trial-ended'] == old.parent/'trial-ended'
@@ -462,6 +492,13 @@ def test_cold_inventory_and_migration_include_only_mainline_files(hk_instance,mo
     assert inventories()==(base|wanted,base|wanted)
     (home/'core_only_enabled').touch()
     assert inventories()==(base|wanted,base|wanted)
+    groups = 'data/quote-groups/2026-12-17.json'
+    private = 'data/personal/00000001.json'
+    for name in (groups, private, 'data/personal/statement.csv', 'data/personal/photo.png',
+                 'data/personal/private.json', 'data/quote-groups/debug.json'):
+        (home/name).parent.mkdir(parents=True,exist_ok=True)
+        (home/name).touch()
+    assert inventories()==(base|wanted,base|wanted|{groups, private})
 
 
 def test_backup_uses_only_installed_project_jobs(hk_instance, monkeypatch):
@@ -593,6 +630,75 @@ def test_failed_transport_then_reconnect(tmp_path, monkeypatch):
     assert observer.run(offline, path) == ['首报 香港连接']
     assert observer.run(offline, path) == []
     assert observer.record(path, NOW, observer.assess(NOW, {}, sample({}, tmp_path))) == ['恢复 香港连接']
+
+
+def test_independent_watcher_across_weekend(tmp_path, monkeypatch):
+    local, watcher = tmp_path/'laptop.json', tmp_path/'sentinel.json'
+    now = NOW.replace(hour=12, minute=10)
+    mode = 'ready'
+
+    def transport(argv, **kwargs):
+        if mode == 'offline':
+            raise observer.subprocess.TimeoutExpired(argv, 100)
+        plan = json.loads(shlex.split(argv[-1])[-1])
+        result = sample(plan if mode == 'ready' else {}, tmp_path, now)
+        result['runtime'] = mode == 'ready'
+        return SimpleNamespace(stdout=json.dumps(result))
+
+    monkeypatch.setattr(observer.subprocess, 'run', transport)
+    monkeypatch.setattr(observer, 'datetime', SimpleNamespace(now=lambda tz: now))
+
+    def tick(path=watcher):
+        return observer.run(['fixture'], path, formal=True, core=True)
+
+    def job(hm, name):
+        folder = tmp_path/'automation'/str(now.date())
+        folder.mkdir(parents=True, exist_ok=True)
+        due = now.replace(hour=hm//100, minute=hm%100).isoformat()
+        (folder/f'{hm:04d}-{name}.json').write_text(json.dumps(dict(job=name, start=due, end=due, code=0)))
+
+    job(926, 'auction')
+    job(1135, 'midday')
+    assert tick(local) == tick() == []
+    last_local = local.read_bytes()
+    now = now.replace(hour=16, minute=25)
+    assert tick() == ['首报 首次收盘任务']
+    mode = 'offline'
+    now += timedelta(minutes=5)
+    assert tick() == ['首报 香港连接']
+    now += timedelta(days=1)
+    assert tick() == []
+    mode = 'stopped'
+    now += timedelta(minutes=5)
+    assert tick() == ['恢复 香港连接', '首报 香港运行目录或交接配置']
+    assert tick() == []
+    mode = 'ready'
+    now += timedelta(minutes=5)
+    assert tick() == ['恢复 香港运行目录或交接配置']
+    assert '03' in json.loads(watcher.read_bytes())['open']
+    assert local.read_bytes() == last_local and tick(local) == []
+    now += timedelta(days=2)
+    job(926, 'auction')
+    job(1135, 'midday')
+    assert tick() == ['首报 首次收盘任务']
+    assert tick() == []
+    state = json.loads(watcher.read_bytes())
+    assert state['unverified'] == {'2026-12-18': {'03': '2026-12-18T16:25:00+08:00'}}
+    assert state['open'] == {'03': now.isoformat()}
+
+
+def test_midnight_reply_does_not_relabel_yesterdays_jobs(tmp_path, monkeypatch):
+    start = NOW.replace(hour=23, minute=59, second=50)
+    end = start + timedelta(seconds=20)
+    times = iter([start, end])
+    monkeypatch.setattr(observer, 'datetime', SimpleNamespace(now=lambda tz: next(times)))
+    def reply(ssh, plan, instance):
+        assert '05' in plan and '18' in plan
+        return {'00': [end.isoformat()]*2, 'runtime': True, **{k:[due, due] for k,due in plan.items()}}
+    monkeypatch.setattr(observer, 'probe', reply)
+    path = tmp_path/'midnight.json'
+    assert observer.run([], path, formal=True, core=True) == []
+    assert json.loads(path.read_bytes())['checked'] == end.isoformat()
 
 
 def test_runtime_unavailable_keeps_business_alerts(tmp_path):

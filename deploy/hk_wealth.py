@@ -2,7 +2,6 @@
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
-import csv
 import fcntl
 import gzip
 import json
@@ -160,8 +159,12 @@ def market(data, office, day, dest, *, final_batch=False):
             raise ValueError('简报日期不符')
         groups = saved['groups']
     else:
-        with (folder/'picks.csv').open(encoding='utf-8-sig',newline='') as f:
-            batch = brief.build(day,list(csv.DictReader(f)),summary,page)
+        from ashare import daily
+        picks = daily._read_csv(folder/'picks.csv')
+        if picks is None:
+            raise FileNotFoundError(folder/'picks.csv')
+        rows = picks.astype(object).where(picks.notna(),None).to_dict('records')
+        batch = brief.build(day,rows,summary,page)
         groups = {key:[row['code'] for group in entries for row in group['rows']]
                   for key,entries in batch['groups'].items()}
     codes = sorted(set().union(*groups.values()))
@@ -246,7 +249,10 @@ def archive(data, dest, day, stage, stamp, mode):
     minutes, daily = reports['minutes'], reports['daily']
     if not daily['files'] or not minutes['files']:
         raise ValueError(f'缺金融原档 {day} {stage} {issues}')
-    result = wealth_market.audit(data/'minute'/day, until)
+    frozen = wealth_market.frozen_groups(data, day)
+    if frozen is None:
+        issues.append('GROUP_SNAPSHOT_MISSING')
+    result = wealth_market.audit(data/'minute'/day, until, frozen=frozen)
     if {day+'/'+k:v for k,v in result['files'].items() if k.startswith(('slots/', 'radar/'))} != minutes['files']:
         raise ValueError('财富核对与金融原档摘要不一致')
     for channel, values in result['summary'].items():
@@ -254,11 +260,13 @@ def archive(data, dest, day, stage, stamp, mode):
         if values['valid'] != check['valid'] or values['touched'] != check['valid_symbols']:
             raise ValueError('有效报价数不符 '+channel)
     inputs = {f'{base}/{k}':v for base,part in [('minute',minutes),('daily',daily)] for k,v in part['files'].items()}
+    inputs.update({f'minute/{day}/{k}':v for k,v in result['files'].items() if k in ('plan.json','radar-base.json')})
     for name, digest in inputs.items():
         if sha256((data/name).read_bytes()).hexdigest() != digest:
             raise ValueError('核对期间原档变化 '+name)
     folder.mkdir(parents=True,exist_ok=True)
-    receipt = json.dumps(dict(day=day,stage=stage,checked_at=stamp,issues=issues,**reports),sort_keys=True).encode()
+    receipt = json.dumps(dict(day=day,stage=stage,checked_at=stamp,issues=issues,
+                              group_snapshot=result['group_snapshot'],**reports),sort_keys=True).encode()
     revision = sha256(receipt).hexdigest()
     result.update(mode=mode,stage=stage,checked_at=stamp,receipt=revision,issues=issues,inputs=inputs,
                   daily=daily,forward_eligible=False)
@@ -282,7 +290,11 @@ def live(now, data, dest, office):
     stage = due[-1]
     done = dest/day/(stage+'.done')
     with (office/'wealth.lock').open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(now.isoformat(),stage,'财富任务执行中，本次跳过，完成以封存回执为准',flush=True)
+            return
         if done.is_file():
             return
         try:
@@ -312,6 +324,9 @@ if __name__ == '__main__':
             notify(sys.argv[2])
         except Exception as exc:
             raise SystemExit('wealth_notify_failed_'+type(exc).__name__) from None
+    elif mode == 'freeze':
+        from ashare import wealth_market
+        wealth_market.freeze()
     elif mode == 'replay':
         archive(ROOT/'state/data',ROOT/'replay','2026-12-17','final',now.isoformat(),mode)
     elif mode == 'market':

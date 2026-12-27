@@ -152,15 +152,108 @@ def _returns(buy, sell, basis, pnl, flags):
                 return_reason='除权待核' if ex else '')
 
 
-def _paper(source, inputs):
-    root = paths.DATA/('paper' if source == 'A1' else 'paper-a2')
-    account, ledger = _json(root/'account.json'), _json(root/'ledger.json')
-    agent = ledger['agent']
-    curve = dict(zip(ledger['days'], agent['equity'], strict=True))
+def _paper_curve(root, ledger):
+    curve = dict(zip(ledger['days'], ledger['agent']['equity'], strict=True))
     if (root/'settled.csv').exists():
         curve.update((r['day'], float(r['equity'])) for r in _csv(root/'settled.csv'))
     if (root/'corrections.csv').exists():
         curve.update((r['day'], float(r['now'])) for r in _csv(root/'corrections.csv'))
+    return curve
+
+
+def _paper_balance(root, source, row):
+    ledger = _json(root/'ledger.json')
+    account = ledger.get('account') or _json(root/'account.json')
+    if account.get('id', source) != source:
+        row['reason'] = '账本账户与目录不符'
+        return
+    if not ledger['days']:
+        row.update(status='未结算', reason='尚无结算日')
+        return
+    day = ledger['days'][-1]
+    curve = _paper_curve(root, ledger)
+    if (date.fromisoformat(day).isoformat() != day or ledger.get('last_settled', day) != day
+            or max(curve) != day):
+        row['reason'] = '结算日期与权益记录不符'
+        return
+    row['day'] = day
+    if ledger.get('blocked') or ledger.get('code_changed'):
+        row['reason'] = '结算中断' if ledger.get('blocked') else '原规则指纹有变化'
+        return
+    if ledger['agent'].get('undetermined') or curve[day] is None:
+        row['reason'] = '持仓估值待核'
+        return
+    # 两本 paper 源账按元计，沿用其分位舍入规则。
+    return int(paper._money(curve[day])*100), int(paper._money(account['capital'])*100)
+
+
+def _d1_balance(root, row):
+    from . import sim_review
+
+    books = {p.stem: p for p in (root/'book').glob(DAY+'.json')}
+    plans = {p.stem: p for p in (root/'plans').glob(DAY+'.json')}
+    now = datetime.now(BJ)
+    missing = min((d for d in plans.keys() - books.keys() if _time(d+'T15:00') <= now), default=None)
+    if missing:
+        row.update(day=missing, status='未结算', reason='到期预案缺账页')
+        return
+    if not books:
+        row.update(status='未结算', reason='已有预案，尚未结算' if plans else '暂无预案和账页')
+        return
+    day = max(books)
+    book = _json(books[day])
+    if date.fromisoformat(day).isoformat() != day or book['day'] != day:
+        row['reason'] = '账页日期与文件名不符'
+        return
+    row['day'] = day
+    if book.get('paused'):
+        row.update(status='停采', reason='停采日没有新估值')
+        return
+    if book.get('planned') or book.get('trades') or day in plans:
+        if day not in plans:
+            row['reason'] = '缺原封存预案'
+            return
+        plan = _json(plans[day])
+        if not sim_review.seal_ok(plan, plan['day'], date.fromisoformat(day)):
+            row['reason'] = '预案目标日、封存时窗或版本不符'
+            return
+        orders = [(r['code'], r['action'], r['qty']) for r in plan['rows'] if r['qty']]
+        if orders != [(t['code'], t['action'], t['qty']) for t in book['trades']]:
+            row['reason'] = '预案与账页指令不符'
+            return
+    if not sim_review.balanced(book, day) or type(book['equity']) is not int:
+        row['reason'] = '账页余额或持仓估值待核'
+        return
+    return book['equity'], decision_auto.CAPITAL
+
+
+def comparison_accounts(root: Path) -> list[dict]:
+    """从指定 data 目录只读各模拟原账。权益为分，累计收益率为小数，日期按账分列。"""
+    rows = []
+    for source, folder in zip(ACCOUNTS, ('paper', 'paper-a2', 'decision/D1'), strict=True):
+        row = dict(account=source, day=None, equity=None, total_return=None, status='待核', reason='')
+        rows.append(row)
+        try:
+            balance = (_d1_balance(root/folder, row) if source == 'D1'
+                       else _paper_balance(root/folder, source, row))
+            if balance is None:
+                continue
+            equity, capital = balance
+            if equity < 0 or capital <= 0:
+                raise ValueError('金额异常')
+            row.update(status='已结算', equity=equity, total_return=(equity-capital)/capital)
+        except FileNotFoundError:
+            row['reason'] = '缺账本或账户资料'
+        except BAD_INPUT + (ArithmeticError,):
+            row['reason'] = '账本或预案格式异常'
+    return rows
+
+
+def _paper(source, inputs):
+    root = paths.DATA/('paper' if source == 'A1' else 'paper-a2')
+    account, ledger = _json(root/'account.json'), _json(root/'ledger.json')
+    agent = ledger['agent']
+    curve = _paper_curve(root, ledger)
     positions = {p['code']: p['last_close'] for p in agent['positions']}
     by_id = {t['leg_id']: t for t in agent['trades']}
     nights, trades = {}, []
@@ -533,14 +626,19 @@ def _verdict(rows):
 
 
 def _answers(data):
+    from . import scorecard_pairs
     comparisons = []
     for source in (*ACCOUNTS, *LISTS):
         for control in (('主板随机', '同批候选', '规则名单') if source in ('A1', 'A2') else ('主板随机',)):
             rows = [r for r in data['pairs'] if r['source'] == source and r['control'] == control]
             paired = [r for r in rows if r['diff'] is not None]
             comparisons.append(dict(source=source, control=control, **_verdict(rows),
+                                    paired_study=scorecard_pairs.compare(rows, _verdict),
                                     left=fmean(r['left']['mean'] for r in paired) if paired else None,
                                     right=fmean(r['right']['mean'] for r in paired) if paired else None))
+    for row in comparisons:
+        row['legacy_conclusion'] = row['conclusion']
+        row['conclusion'] = row['paired_study']['conclusion']
     data['comparisons'] = comparisons
     answers = []
     for question, control in [('选股是否好过同日随机', '主板随机'), ('同批候选加入 AI 是否好过只用规则', '规则名单')]:
@@ -665,19 +763,60 @@ def _money(value):
     return '—' if value is None else f'{value:,.2f}'
 
 
-def _markdown(d):
+def equity_text(account, through) -> tuple[bool, str]:
+    """当期权益可否直接列入表格，以及对应金额或有日期的待核说明。"""
+    if not account:
+        return False, '—（账户待核）'
+    if 'equity' not in account and account.get('reason'):
+        return False, f"—（{account['reason']}，账户待核）"
+    curve = account.get('curve')
+    if not curve or not through:
+        return False, '—（估值日期待核）'
+    if account.get('equity') is not None and curve.get(through) == account['equity'] and max(curve) == through:
+        return True, _money(account['equity'])
+    # D1 停采日不入曲线，末日未估值则可能有日期但值为 null。
+    last = max((day for day, value in curve.items() if day < through and value is not None), default=None)
+    if last:
+        return False, f'旧值 {_money(curve[last])}（截至 {last}，当期待核）'
+    return False, '—（估值待核）'
+
+
+def is_simple_card(d):
+    """旧通知简表只有三个账户，无逐日曲线；金额也须能由 Markdown 印证。"""
+    accounts = d['accounts']
+    if 'version' in d or set(accounts) != set(ACCOUNTS):
+        return False
+    try:
+        if date.fromisoformat(d['through']).isoformat() != d['through']:
+            return False
+    except (TypeError, ValueError):
+        return False
+    fields = {'equity', 'max_drawdown', 'cumulative', 'filled', 'held', 'blocked'}
+    return all(isinstance(a, dict) and fields <= a.keys() and 'curve' not in a
+               and type(a['equity']) in (int, float) and math.isfinite(a['equity']) for a in accounts.values())
+
+
+def _markdown(d, *, legacy=False):
+    from . import scorecard_pairs
+    simple = is_simple_card(d)
     lines = [f"# 统一成绩单 · 截至 {d['through'] or '日期待核'}", '']
     for i, a in enumerate(d['answers'], 1):
         lines.append(f"{i}. {a['question']}？{a['text']}")
+    lines += scorecard_pairs.summary(d['comparisons'], _pct)
     lines += ['', '## 模拟账户', '', '|账户|期末权益（元）|累计|最大回撤|成交|在持|买不进|',
               '|---|---:|---:|---:|---:|---:|---:|']
     for source in ACCOUNTS:
-        a = d['accounts'][source]
-        if 'equity' not in a:
-            lines.append(f"|{source}|—（{a['reason']}）|—|—|—|—|—|")
+        a = d['accounts'].get(source) or {}
+        if legacy or simple:
+            current = 'equity' in a
+            text = _money(a['equity']) if current else f"—（{a['reason']}）"
+        else:
+            current, text = equity_text(a, d['through'])
+        if not current:
+            lines.append(f"|{source}|{text}|—|—|—|—|—|")
             continue
         label = '（估值待核）' if a['max_drawdown'] is None else ''
-        lines.append(f"|{source}{label}|{_money(a['equity'])}|{_pct(a['cumulative'])}|{_pct(a['max_drawdown'])}|"
+        lines.append(f"|{source}{label}|{text}|{_pct(a['cumulative'])}|{_pct(a['max_drawdown'])}|"
                      f"{a['filled']}|{a['held']}|{a['blocked']}|")
     lines += ['', 'A1、A2 按买入委托计成交；D1 按买卖指令计成交。权益沿用原账，D1 停采日不新增净值。',
               '', '## 同日对照', '', '次日开盘买、按规则卖。批内股票等权，批间等权。仅主板随机在已有次日行情、'
@@ -690,7 +829,7 @@ def _markdown(d):
             if r['source'] != source:
                 continue
             interval = ' ～ '.join(map(_pct, r['interval'])) if r['interval'] else '—（不足 20 批）'
-            conclusion = '，'.join(filter(None, (r['conclusion'], r['warning'])))
+            conclusion = '，'.join(filter(None, (r.get('legacy_conclusion', r['conclusion']), r['warning'])))
             lines.append(f"|{r['control']}|{r['batches']}|{_pct(r['left'])}|{_pct(r['right'])}|{_pct(r['raw'])}|"
                          f"{_pct(r['mean'])}|{interval}|{conclusion}|")
         lines.append('')

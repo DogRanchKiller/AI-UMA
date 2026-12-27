@@ -1,7 +1,45 @@
 """逐方法复核。只读受信任的登记、审批和账本，保留风险信息，不写账户。"""
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from unicodedata import normalize
 
 from . import board, wealth_book, wealth_study, wealth_trial
+
+
+# 具体品种需本人另行核准，研究登记、资料核验和方法批准均不扩充此名单。
+PERSONAL_ETFS = frozenset()
+
+
+def personal_main(code, name):
+    return (isinstance(code, str) and code.isascii() and board.is_main(code) and isinstance(name, str)
+            and board.tradable_name(normalize('NFKC', name)))
+
+
+def personal_eligible(code, asset):
+    if 'weights' in asset or asset.get('type', '').endswith('ETF'):
+        return (code in PERSONAL_ETFS and asset.get('type') == '国内股票型ETF'
+                and asset.get('verified') is True and bool(asset.get('weights')))
+    return personal_main(code, asset.get('name'))
+
+
+def strategy_grade(record, code, action, at, ledger):
+    """仅消费内部封存的逐方法准入回执。模型给出的等级、命中数或模拟盈利不算批准。"""
+    if not isinstance(record, dict):
+        return None
+    zone = timezone(timedelta(hours=8))
+    try:
+        stamps = [datetime.fromisoformat(t) for t in (record['at'], at, record['expires'])]
+        checked, opened, expires = [t.astimezone(zone) if t.tzinfo else t.replace(tzinfo=zone) for t in stamps]
+    except (KeyError, TypeError, ValueError):
+        return None
+    key = record.get('key')
+    if (not isinstance(key, list) or len(key)!=4 or not all(key) or key[2:]!=['personal',code]
+            or record.get('status')!='限定使用' or record.get('reasons')!=[] or not record.get('approval')
+            or record.get('ledger')!=ledger or record.get('action')!=action
+            or checked.date()!=opened.date() or not checked<=opened<expires
+            or record.get('grade') not in ('偏弱','中性','有利') or type(record.get('budget')) is not int
+            or record['budget']<=0 or type(record.get('qty')) is not int or record['qty']<=0):
+        return None
+    return record['grade']
 
 
 def catalog():
@@ -70,7 +108,20 @@ def assess(rule, at, *, grant=None, checks=None, samples=(), batch=None, card=No
         reasons.append('原登记或独立期限前向记录待核')
     if rule.get('codes') is not None and code not in rule['codes']:
         reasons.append('超出登记品种')
-    if rule['asset']=='主板非ST' and not (code and board.is_main(code) and board.tradable_name(checks.get('name',''))):
+    personal = account == 'personal'
+    increasing = card.get('action') in ('首选', '分批建仓', '买入', '加仓')
+    if personal and increasing:
+        if rule['asset']=='主板非ST':
+            if not personal_main(code, checks.get('name')):
+                reasons.append('主板身份不符')
+        elif (rule['asset']!='国内股票型ETF' or code not in PERSONAL_ETFS
+              or checks.get('verified') is not True or card.get('after', {}).get('unknown')!=0):
+            reasons.append('个人参与品种未核准')
+        if card.get('risk_state', {}).get('paused'):
+            reasons.append('本人已暂停新增风险')
+        if card.get('risk_state', {}).get('history_gap') or card.get('gaps'):
+            reasons.append('个人风险资料待核')
+    elif not personal and rule['asset']=='主板非ST' and not (code and board.is_main(code) and board.tradable_name(checks.get('name',''))):
         reasons.append('主板身份不符')
     if rule['asset'] not in ('主板非ST','国内股票型ETF','黄金ETF'):
         reasons.append('保留研究')
@@ -91,9 +142,10 @@ def assess(rule, at, *, grant=None, checks=None, samples=(), batch=None, card=No
     if rule['version']=='delay-cap-v1' and not (card.get('qty')==100 and '11:00'<=at[11:16]<='11:15'
             and checks.get('anchor',0)>0 and 0<card.get('high',0)*10000<=checks['anchor']*10050):
         reasons.append('超出一手限价试验范围')
+    maximum = card.get('valuation', {}).get('maximum')
     if not (card.get('at')==at and card.get('day')==day and card.get('ledger') and at<card.get('until','')
             and card.get('qty',0)>0 and card.get('action') in rule['actions']
-            and card.get('valuation',{}).get('maximum',1)<.10):
+            and maximum is not None and (personal or maximum < .10) and not card.get('research_only')):
         reasons.append('计划无效或回撤触限')
     revoked = {r['approval'] for r in previous if r['status']=='停用' and r['approval']}
     if approval in revoked:
@@ -104,6 +156,8 @@ def assess(rule, at, *, grant=None, checks=None, samples=(), batch=None, card=No
     stopped = rule.get('stop') or approval in revoked or (old and old['status']=='限定使用' and reasons)
     status = '停用' if stopped else ('观察' if reasons else '限定使用')
     return dict(key=key, at=at, status=status, reasons=reasons, forward=forward,
+                ledger=card.get('ledger'), action=card.get('action'), plan_id=card.get('plan_id'),
+                grade=checks.get('grade') if status=='限定使用' else None,
                 approval=old['approval'] if stopped and old and old['status']=='限定使用' else approval,
                 budget=cap, expires=grant.get('until'), previous_version=grant.get('previous_version'),
                 qty=card['qty'] if status=='限定使用' else 0,

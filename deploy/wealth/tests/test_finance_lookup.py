@@ -29,6 +29,9 @@ def test_strict_join():
     assert result['flow'] == dict(source='sina', status='ok', net_yuan=41683949.82)
     assert (result['split']['am_yuan'], result['split']['pm_yuan']) == (11506752.74, 30177197.08)
     assert result['split']['date_basis'] == 'midday.sha256'
+    assert result['split']['pm_per_minute'] == pytest.approx(30177197.08 / 120)
+    assert result['split']['pm_share'] == pytest.approx(30177197.08 / 255972843 * 100)
+    assert result['split']['pm_price_pct'] == pytest.approx(100 * (100.78 / 100.19 - 1))
     other = result['comparison']
     assert other['direction'] == 'opposite' and other['tencent_rank_yuan'] == -5451900
     assert other['requested_at'].startswith('2026-12-17')

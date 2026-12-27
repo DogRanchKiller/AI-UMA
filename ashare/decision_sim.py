@@ -388,14 +388,16 @@ def report(d, *, update=False, now=None):
         plan = sealed
         if target < today or (target == today and now.time() >= time(9, 25)):
             status = '开盘已过，原预案待结算'
-    elif issue or d['fallback'] or not target or target <= today or not closed:
+    # 跨日仍可结算、复用原件和只读预览，但不能补封新预案。
+    elif (issue or d['fallback'] or not target or target <= today or not closed
+          or (update and day != today)):
         if not closed:
             issue = '尚未收盘，暂停执行'
         issue = issue or ('行情或交易日待核，已停用预案' if not target or d['fallback'] else '不补录过期预案')
         for row in plan['rows']:
             row.update(action='待核', qty=0, reason=issue)
         plan.update(counts={'待核':len(plan['rows'])}, risk={}, single=None)
-    elif update and (today > day or now.time() >= time(20, 45)):
+    elif update and now.time() >= time(20, 45):
         plan.update(sealed=now.isoformat(timespec='seconds'), dataTime=d['feed'].get('updated'))
         _save(path, plan)
     stats = defaultdict(list)

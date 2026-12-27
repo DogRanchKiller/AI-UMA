@@ -1,4 +1,5 @@
 from datetime import datetime
+from hashlib import sha256
 import json
 import os
 import sys
@@ -19,6 +20,7 @@ def endpoint(tmp_path, monkeypatch):
     client = Mock()
     monkeypatch.setattr(relay.http.client, 'HTTPSConnection', client)
     client.return_value.getresponse.return_value.status = 200
+    client.return_value.getresponse.return_value.getheaders.return_value = []
     return client
 
 
@@ -48,6 +50,22 @@ def test_setup_saves_before_network_and_can_replace(endpoint, monkeypatch, capsy
         relay._key(dict(config, relay='other.example'))
     output = capsys.readouterr()
     assert 'fixture-' not in output.out+output.err and '推理通过' in output.out
+
+
+def test_relay_trace_preserves_both_request_ids_without_claiming_model_identity(endpoint):
+    relay._save('fixture-key', relay.settings())
+    reply = endpoint.return_value.getresponse.return_value
+    reply.getheaders.return_value = [('X-Request-Id', 'gateway'), ('x-request-id', 'upstream'),
+                                     ('Set-Cookie', 'private')]
+    raw = b'{"model":"test-model","id":"response","choices":[{"finish_reason":"stop","message":{"content":"{}"}}]}'
+    reply.read.return_value = raw
+    proof = dict(model='test-model', reviewer='Birch')
+    relay._ask('独立研究', {'x': 1}, reviewer='Birch', receipt=proof, timeout=20)
+    payload = endpoint.return_value.request.call_args.args[2]
+    assert proof['trace'] == dict(request_sha256=sha256(payload).hexdigest(), response_sha256=sha256(raw).hexdigest(),
+                                  request_ids=[sha256(v).hexdigest() for v in (b'gateway', b'upstream')])
+    assert proof['response_id'] == sha256(b'response').hexdigest()
+    assert not proof['actual_model'] and not proof['version'] and not proof.get('context_id')
 
 
 def test_review_uses_requested_relay_and_records_only_public_settings(endpoint, tmp_path, monkeypatch):
@@ -127,6 +145,7 @@ def test_bad_response_is_not_accepted_or_logged(endpoint,status,body,expected):
 
 def test_close_keeps_original_and_only_checks_exact_next_session(endpoint, tmp_path, monkeypatch):
     from ashare import automation
+    monkeypatch.setattr(paths, 'NOTES', tmp_path/'notes.json')
     day = '2026-12-16'
     monkeypatch.setattr(paths,'DATA',tmp_path)
     monkeypatch.setattr(paths,'DAILY',tmp_path/'daily')
@@ -145,6 +164,9 @@ def test_close_keeps_original_and_only_checks_exact_next_session(endpoint, tmp_p
     file, = (tmp_path/'ai-runs'/day).glob('close-*.json')
     doc = paper._read(file)
     assert doc['prospective'] and doc['answer']==answer and '900' in doc['packet']['facts']
+    assert doc['packet'] == {'date': day, 'facts': '上涨 900 家，下跌 2000 家'}
+    assert '只描述盘面' in doc['instruction'] and '不给买卖建议' in doc['instruction']
+    assert not paths.NOTES.exists()
     assert b'fixture-credential' not in file.read_bytes()
     now = datetime.fromisoformat('2026-12-18T16:05:00+08:00')
     relay._close()

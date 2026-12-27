@@ -133,7 +133,8 @@ def record(batch, market, write, today):
         earlier = json.loads(path.read_text(encoding='utf8'))
         if earlier['day'] != str(day):
             break
-        for code in set().union(*earlier['groups'].values()):
+        # 扫描封存绑定简报的原始字节，跨进程重算不能受集合迭代顺序影响。
+        for code in sorted(set().union(*earlier['groups'].values())):
             if code in prices:
                 moves.setdefault(str(day), {})[code] = round(100 * (prices[code] - 1), 4)
         if n < 3:

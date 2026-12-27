@@ -29,7 +29,7 @@ def market(tmp_path, monkeypatch):
         row.update(changes)
         frame = pd.DataFrame([row, dict(row, code='sz000001')])
         frame.to_csv(folder / 'market.csv', index=False)
-        frame[['code', 'name', 'pct']].assign(amount=40000., net_main=-1000.).to_csv(folder / 'midday.csv', index=False)
+        frame[['code', 'name', 'pct', 'trade_date']].assign(amount=40000., net_main=-1000.).to_csv(folder / 'midday.csv', index=False)
         item = sessions.import_sessions()[DAY]
         return risk.read_risk(DAY, item['revision'])
 

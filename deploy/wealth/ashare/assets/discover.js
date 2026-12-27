@@ -1,6 +1,13 @@
 (() => {
   const $ = id => document.getElementById(id);
-  const R = research({...JSON.parse($('discover-data').textContent), changes:{}});
+  const input = JSON.parse($('discover-data').textContent);
+  for (const m of Object.values(input.market)) {
+    if (!m.trail) continue;
+    m.rows = {};
+    for (const [code, pair] of Object.entries(m.trail)) m.rows[code] = Array(5).concat(pair);
+    delete m.trail;
+  }
+  const R = research({...input, changes:{}});
   $('discover-data').textContent = '';
   const {market, days, dates, changes} = R;
   const detailIndex = $('detail-index') && JSON.parse($('detail-index').textContent);
@@ -176,7 +183,7 @@
     $('found').innerHTML = stats(opportunity ? [['符合条件', enough ? yes.length : '—'], ['其中明显上行', enough ? yes.filter(r => r.rising).length : '—'],
       ['多类重叠', enough ? yes.filter(r => r.hits.length > 1).length : '—'], ['资料不足', missing.length]] :
       [['符合条件', yes.length], ['近五日均未上榜', count], ['当日上榜', market[day].complete ? yes.filter(r => r.list).length : '—'], ['缺少条件数据', missing.length]]) +
-      (info.length ? `<p class="note">${info.join(opportunity ? '' : ' · ')}</p>` : '');
+      (info.length ? `<details class="screen-notes" ${enough ? '' : 'open'}><summary>筛选说明与数据缺口</summary><p class="note">${info.join(opportunity ? '' : ' · ')}</p></details>` : '');
     $('save').disabled = !yes.length;
     renderRows();
     tracking();
@@ -440,6 +447,9 @@
     const part = await stockDetail(group, detailIndex.tags, host, stock);
     if (!part) return;
     for (const [date, quotes] of Object.entries(part.changes)) Object.assign(changes[date] ??= {}, quotes);
+    for (const [date, quotes] of Object.entries(part.past || {})) {
+      if (market[date]?.archive) Object.assign(market[date].rows, quotes);
+    }
     Object.assign(R.candles ??= {}, part.candles);
     loaded.add(group);
     // 切换研究日或股票时，旧请求只补缓存，不覆盖当前内容。
@@ -550,9 +560,43 @@
       $('contrast').querySelector('button').focus({preventScroll: true});
     }
   }
-  $('review').onchange = () => { caseLimit = 30; reverse(); };
-  $('day').onchange = () => { setDay($('day').value); switchTo(mode); };
-  document.querySelector('.modes').onchange = e => { back = null; switchTo(e.target.value); };
+  // 切换日期前保留上次完整结果，避免把仅供跨日计算的摘要当成全量行情。
+  let request = 0;
+  function study(view, date = day) {
+    const stamp = ++request, start = $('start').value;
+    const needed = view === 'review' ? [start] : view === 'rotation' ?
+      dates.slice(Math.max(0, dates.indexOf(date) - 4), dates.indexOf(date) + 1) : [date];
+    const missing = needed.filter(d => market[d]?.archive);
+    const finish = () => {
+      back = null;
+      if (day !== date) setDay(date);
+      if (view === 'review') caseLimit = 30;
+      switchTo(view);
+    };
+    if (!missing.length) return finish();
+    $('coverage').textContent = `正在读取 ${missing.length} 个研究日…`;
+    $('day').value = day;
+    document.querySelector(`[name=view][value="${mode}"]`).checked = true;
+    Promise.all(missing.map(async d => {
+      const m = market[d], [name, tag] = m.archive;
+      const part = JSON.parse((await parent.getPages(name, tag))[name]);
+      if (part.day !== d || !part.rows) throw Error('old');
+      m.rows = part.rows;
+      delete m.archive;
+    })).then(() => {
+      if (stamp === request) finish();
+    }).catch(() => {
+      if (stamp !== request) return;
+      $('coverage').textContent = '研究日加载失败，仍显示上次结果。';
+      const b = document.createElement('button');
+      b.className = 'more'; b.textContent = '重新加载';
+      b.onclick = () => study(view, date);
+      $('coverage').append(b);
+    });
+  }
+  $('review').onchange = () => study('review');
+  $('day').onchange = () => study(mode, $('day').value);
+  document.querySelector('.modes').onchange = e => study(e.target.value);
   document.querySelector('.discover').addEventListener('click', e => {
     const b = e.target.closest('button');
     if (!b) return;

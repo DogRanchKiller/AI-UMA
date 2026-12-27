@@ -21,7 +21,7 @@ WX = Path.home()/'.ashare-wechat'
 BJ = timezone(timedelta(hours=8))
 URL = 'https://dogranchkiller.github.io/ashare-live/preopen.html#'
 sys.path[:0] = [str(ROOT/'app'), str(WX)]
-from ashare import ai_relay, exchange_calendar as calendar
+from ashare import ai_relay, evo_store, exchange_calendar as calendar
 import wechat_hk as wx
 
 
@@ -172,27 +172,45 @@ def link(report, material):
     return url
 
 
-def recorded(receipt):
+def recorded(receipt, *, retry_window=None):
     if not receipt.exists():
         return False
-    state = read(receipt)
+    try:
+        state = read(receipt)
+        if not isinstance(state,dict) or not isinstance(state.get('status'),str) or not isinstance(state.get('window',''),str):
+            raise ValueError
+    except (OSError, ValueError):
+        raise ValueError('微信回执损坏或无法读取，提交结果未知，保留原件待核，禁止重发') from None
     if state['status']=='accepted':
         print('already_recorded','accepted')
         return True
+    if retry_window and state['status'] in ('authorizing','blocked','rejected'):
+        if state.get('window','') >= retry_window:
+            raise RuntimeError(f'微信 {retry_window} 已补发，保留原件')
+        return False
     raise RuntimeError(f"微信回执待核 {state['status']} errcode={state.get('errcode')}，保留原件")
 
 
-def deliver_notice(receipt, message_id, text, url, allowed, *, retry_rejection=False):
-    if recorded(receipt):
+def deliver_notice(receipt, message_id, text, url, allowed, *, retry_rejection=False, retry_window=None):
+    temporary = (-1,40001,40014,42001)
+    if recorded(receipt, retry_window=retry_window):
         return
+    previous = read(receipt) if retry_window and receipt.exists() else None
+    if previous and previous['status']=='rejected' and previous.get('errcode') not in temporary:
+        raise RuntimeError(f"微信拒绝不补发 errcode={previous.get('errcode')}，保留原件")
     if not allowed(now()):
         raise ValueError('outside_window')
     if not text or len(text)>20 or not text.isprintable() or '://' in text:
         raise ValueError('invalid_notice')
     record = dict(time=now().isoformat(), status='authorizing', length=len(url),
-                  sha256=hashlib.sha256(url.encode()).hexdigest(), retry=False)
-    with receipt.open('x') as f:
-        json.dump(record,f)
+                  sha256=hashlib.sha256(url.encode()).hexdigest(), retry=previous is not None)
+    if retry_window:
+        record['window'] = retry_window
+    if previous is None:
+        evo_store.seal(receipt,record)
+    else:
+        record['previous'] = previous
+        dump(receipt,record)
     while True:
         try:
             token, user, template = wx.authorize(wx.unlock())
@@ -212,8 +230,8 @@ def deliver_notice(receipt, message_id, text, url, allowed, *, retry_rejection=F
         submit(receipt,record,token,payload)
         if record['status']=='accepted':
             return
-        if (retry_rejection and not record['retry'] and record['status']=='rejected'
-                and record['errcode'] in (-1,40001,40014,42001) and allowed(now())):
+        if (retry_rejection and not retry_window and not record['retry'] and record['status']=='rejected'
+                and record['errcode'] in temporary and allowed(now())):
             record = dict(time=now().isoformat(),status='authorizing',length=len(url),
                           sha256=record['sha256'],retry=True,previous=record)
             continue
@@ -247,6 +265,11 @@ def submit(receipt, record, token, payload):
     print(status,record['finish'],record['http'],record['errcode'],'link',bool(record['length']))
 
 
+def independent_notify():
+    return all((STATE/f'{flag}_enabled').is_file() for flag in
+               ('formal','private_jobs','core_only','independent','notify','preopen_notify'))
+
+
 def send(today, text, url):
     if not (STATE/'notify_enabled').is_file():
         raise ValueError('盘前未启用通知')
@@ -257,13 +280,45 @@ def send(today, text, url):
         raise ValueError('invalid_brief_link')
     def allowed(clock):
         return (clock.date()==today and '08:45'<=clock.strftime('%H:%M')<'09:25'
-                and (STATE/'notify_enabled').is_file())
+                and (STATE/'notify_enabled').is_file()
+                and (os.environ.get('UMA_SCHEDULE') != 'independent' or independent_notify()))
     deliver_notice(WX/f'analysis-{key}-preopen.json',f'ai-preopen-{key}-once',text,url,
                    allowed,retry_rejection=True)
 
 
 def self_test_once():
     deliver_notice(WX/'self-test-once.json','uma-self-test-once','本人测试·请核对锁屏提醒','',lambda clock: True)
+
+
+def independent_morning(clock, *, deliver):
+    today = clock.date()
+    if calendar.is_session(today) is not True or clock.strftime('%H:%M') != '08:45':
+        return
+    folder = DATA/'automation'/str(today)
+    folder.mkdir(parents=True, exist_ok=True)
+    receipt = folder/'0845-preopen.json'
+    # 主线没有趋势页更新。仅核上个交易日事前收盘记录，不重跑研究，也不补 D1。
+    if receipt.exists():
+        return
+    source, rows = None, []
+    try:
+        record = close_record(DATA,today,previous=True)
+        source = record['packet']['date']
+        answer = record['answer']
+        rows = [['上日收盘',answer['summary'].strip()],['主要依据',record['packet']['facts'].strip()],
+                ['局限',answer['counter'].strip()],['今日待核',answer['verify'].strip()]]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    ready = bool(rows) and all(text for _,text in rows)
+    dump(receipt,dict(day=str(today),at=clock.isoformat(),source=source,ready=ready))
+    if not ready:
+        raise ValueError('上个交易日收盘分析待核')
+    if not independent_notify() or now().date()!=today or recorded(WX/f'analysis-{today:%Y%m%d}-preopen.json'):
+        return
+    rows.append(['时效',f'复用 {source} 收盘分析，未含隔夜、今日竞价或盘中信息。'])
+    report = [str(today),source,rows]
+    dump(ROOT/'reports'/f'{today}-morning.json',report)
+    deliver(today,f'{today:%m/%d}盘前·上日收盘回看',link(report,(ROOT/'reader.bin').read_bytes()))
 
 
 def main(job, deliver=None):

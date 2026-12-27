@@ -4,6 +4,16 @@ from ashare import checkup, paths, patterns, rules
 from helpers import make_bars
 
 
+def test_gap_days_count_only_settled_buys_and_no_pair_is_not_zero():
+    trades = pd.DataFrame([('01', 'first', 1, 0.), ('02', 'first', 0, None),
+                           ('03', 'first', 1, None), ('03', 'all', 1, .02)],
+                          columns=['date', 'list', 'buy', 'rule'])
+    trades = trades.assign(year='2026', gap_label=checkup.track.GAP_ORDER[1], exit='收盘', day1=0., d2=0., d3=0.)
+    text = checkup.render(trades, pd.Timestamp('2026-12-17'))
+    assert '| 首板次日 | 0 | — | — | — |' in text
+    assert '+0.00% / 0%（1笔，1天）' in text
+
+
 def test_archive_positions_survive_missing_rows_blocked_entries_and_empty_list(tmp_path, monkeypatch):
     days = ['2026-11-30','2026-12-01','2026-12-02','2026-12-03','2026-12-04']
     monkeypatch.setattr(paths, 'DAILY', tmp_path)

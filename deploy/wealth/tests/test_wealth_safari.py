@@ -3,6 +3,8 @@ from io import BytesIO
 import json
 from pathlib import Path
 import secrets
+import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
@@ -10,6 +12,44 @@ from urllib.parse import urlencode, urlsplit
 
 from ashare import wealth_service
 from ashare.wealth_safari import SafariGate, password_record, private_app
+
+
+DEVICE_DOM = r"""
+const assert = require('node:assert/strict');
+const main = {hidden:false}, note = {}, again = {focus(){this.focused = true}}, on = {}, live = new Map(), asked = [], left = [];
+const panel = {hidden:false, querySelector:s => s==='p' ? note : again};
+const document = {hidden:false, body:{append(){}}, querySelector:() => main, createElement:() => panel,
+  addEventListener:(name, fn) => on[name] = fn};
+const addEventListener = document.addEventListener, location = {replace:url => left.push(url)};
+let id = 0;
+globalThis.setTimeout = (fn, ms) => (live.set(++id, [fn, ms]), id);
+globalThis.clearTimeout = key => live.delete(key);
+globalThis.fetch = () => new Promise((yes, no) => asked.push({yes, no}));
+"""
+DEVICE_CHECK = r"""
+const settle = () => new Promise(setImmediate);
+const good = {ok:true, status:200, json:async () => ({remaining:600})};
+const answer = async fn => {fn(asked.at(-1)); await settle()};
+const tick = () => [...live.values()][0][0]();
+const back = hidden => {document.hidden = hidden; on.visibilitychange()};
+const seen = () => [main.hidden, panel.hidden, live.size, left.length];
+(async () => {
+  on.pageshow(); await answer(r => r.yes(good)); assert.deepEqual(seen(), [false, true, 1, 0]);
+  for (const fail of [r => r.no(TypeError('offline')), r => r.yes({ok:false, status:502})]) {
+    again.focused = false; tick(); await answer(fail);
+    assert.deepEqual(seen(), [true, false, 1, 0]);
+    assert.ok(again.focused); assert.match(note.textContent, /已隐藏.*重试/);
+    again.onclick(); await answer(r => r.yes(good)); assert.deepEqual(seen(), [false, true, 1, 0]);
+  }
+  tick(); const late = asked.at(-1); back(true); assert.deepEqual(seen(), [true, true, 0, 0]);
+  back(false); late.yes(good); await settle(); assert.equal(main.hidden, true);
+  await answer(r => r.yes(good)); assert.equal(main.hidden, false);
+  tick(); const lost = asked.at(-1); on.pagehide(); lost.no(TypeError('aborted')); await settle();
+  assert.deepEqual(seen(), [true, true, 0, 0]);
+  on.pageshow(); await answer(r => r.yes({ok:false, status:401}));
+  assert.equal(main.hidden, true); assert.deepEqual(left, ['/desk.html']);
+})().catch(e => {console.error(e); process.exit(1)});
+"""
 
 
 class SafariTest(unittest.TestCase):
@@ -103,6 +143,14 @@ class SafariTest(unittest.TestCase):
         self.assertEqual(self.request('/book', first, post=True)[0], 401)
         self.assertEqual(json.loads(self.request('/session', second)[2]), {'remaining':43200})
 
+    @unittest.skipUnless(shutil.which('node'), '需要 Node 运行设备页脚本')
+    def test_device_page_offline_and_background(self):
+        page = self.request('/devices', self.login())[2].decode()
+        script = page.split('<script>')[1].split('</script>')[0]
+        done = subprocess.run([shutil.which('node'), '-'], input=DEVICE_DOM + script + DEVICE_CHECK,
+                              capture_output=True, encoding='utf8')
+        self.assertFalse(done.returncode, done.stderr[-1500:])
+
     def test_rotation_and_absolute_expiry(self):
         first = self.login()
         second = self.login(first)
@@ -138,6 +186,67 @@ class SafariTest(unittest.TestCase):
         self.assertEqual(self.request('/desk.html?login', post=True, raw=b'password=a&password=b')[0], 400)
         self.assertEqual(self.request('/office', cookie + '; ' + cookie, post=True)[0], 400)
         self.assertFalse(self.calls)
+
+    def test_originals_rejected_before_read_or_forward(self):
+        cookie = self.login()
+        for path, mime in (('/media', 'image/png'), ('/statement', 'text/csv')):
+            with self.subTest(path=path):
+                raw = b'local file'
+                stream = BytesIO(raw)
+                status, _, _ = self.request(path, cookie, post=True, raw=raw,
+                                            CONTENT_TYPE=mime, **{'wsgi.input': stream})
+                self.assertEqual(status, 404)
+                self.assertEqual(stream.tell(), 0)
+                self.assertFalse(self.calls)
+        self.assertEqual(self.request('/book', cookie, post=True, raw=b'{"op":"read"}',
+                                      CONTENT_TYPE='application/json')[0], 200)
+        self.assertEqual(self.calls, ['/book'])
+
+    def test_personal_book_through_private_gate(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root/'office.json').write_text(json.dumps(dict(cards=[dict(account='sample-office')],
+                media=[], summary={}, gaps=0, unanswered=0)))
+            with wealth_service.local_server(root, root/'state.json', private=True, personal_data=root/'data') as server:
+                thread = Thread(target=server.serve_forever, args=(0.02,))
+                thread.start()
+                try:
+                    self.gate = private_app(server, '192.0.2.8', self.record, clock=lambda: self.now)
+                    cookie = self.login()
+                    for path, expected in [('/media', 404), ('/statement', 404), ('/book', 415)]:
+                        stream = BytesIO(b'local only')
+                        status, _, _ = self.request(path, cookie, post=True, raw=stream.getvalue(),
+                            CONTENT_TYPE='text/csv', **{'wsgi.input': stream})
+                        self.assertEqual((status, stream.tell()), (expected, 0))
+
+                    def post(op, **args):
+                        status, _, body = self.request('/book', cookie, post=True, CONTENT_TYPE='application/json',
+                            raw=json.dumps(dict(op=op, **args)).encode())
+                        self.assertEqual(status, 200)
+                        return json.loads(body)
+
+                    opening = dict(kind='open', at='2026-12-16 09:30:00', cash='15000', lots='')
+                    fill = dict(kind='fill', at='2026-12-16 10:01:00', code='600000', side='买入',
+                                qty='100', price='10', fee='5', deal='trade01', order='')
+                    self.assertIn('error', post('preview', form=dict(opening, attachment='local only')))
+                    self.assertIn('error', post('preview', form=opening, screenshot='local only'))
+                    for form in (opening, fill):
+                        signature = post('preview', form=form)['signature']
+                        args = dict(form=form, signature=signature, confirmed=True)
+                        self.assertIn('error', post('confirm', **dict(args, confirmed=False)))
+                        self.assertEqual(post('confirm', **args)['result'], '已确认')
+                        self.assertIn('error', post('confirm', **args))
+                    cookie = self.login(cookie)
+                    self.assertIn('重复', post('preview', form=fill)['error'])
+                    reply = post('read')
+                    state = reply['state']
+                    self.assertEqual((state['version'], state['cash'], state['positions'], state['lots'][0]['cost']),
+                                     (2, 1399500, {'sh600000': 100}, 100500))
+                    self.assertIsNone(reply['simulation'])
+                    self.assertFalse((root/'private-trial/sample-statement').exists())
+                finally:
+                    server.shutdown()
+                    thread.join()
 
     def test_private_service(self):
         with TemporaryDirectory() as folder:

@@ -9,7 +9,7 @@ from statistics import median
 
 import pandas as pd
 
-from . import assets, brief, decision_auto, decision_feed, evidence, paths, stock_file, themes, web
+from . import assets, brief, decision_auto, decision_feed, evidence, exchange_calendar, paths, stock_file, themes, web
 
 
 def disclosure_version(feed):
@@ -33,12 +33,15 @@ def _disclosures(day, feed):
     return feed['reports'], _events(day, feed), feed.get('quotes', {}), at.strftime('%H:%M')
 
 
-def _earnings(day, reports):
-    result, quality = {}, {}
+def _earnings(day, reports, *, quality=None):
+    """quality 传入字典时，另填公司页口径的财务质量。"""
+    result = {}
     cutoff = str(date.fromisoformat(day) - timedelta(days=185))
     archive = paths.DATA / 'research/factor-study/quality/visible.csv.gz'
     if archive.is_file():
         try:
+            # 历史长表可能含后续修订，文件晚于观察日时不能用于当时的估算。
+            available = date.fromtimestamp(archive.stat().st_mtime).isoformat() <= day
             fields = ('net_profit', 'roe', 'eps_ttm', 'gross_margin', 'net_margin', 'cfo_to_profit', 'debt_ratio')
             frame = pd.read_csv(archive, usecols=lambda c: c in ('code', 'period', 'published', *fields))
             for key in ('period', 'published'):
@@ -52,7 +55,8 @@ def _earnings(day, reports):
             visible = frame.sort_values(['period', 'published']).drop_duplicates(['code', 'period'], keep='last')
             latest = visible.drop_duplicates('code', keep='last')
             latest = latest[latest.period >= cutoff].set_index('code').drop(columns='net_profit')
-            quality = latest.astype(object).where(latest.notna(), None).to_dict('index')
+            if quality is not None:
+                quality.update(latest.astype(object).where(latest.notna(), None).to_dict('index'))
             profits = visible.dropna(subset=['net_profit'])
             lookup = profits.set_index(['code', 'period']).net_profit
             for r in profits.sort_values('period').drop_duplicates('code', keep='last').itertuples():
@@ -62,6 +66,10 @@ def _earnings(day, reports):
                 result[r.code] = dict(period=r.period, published=r.published, profit=r.net_profit,
                                       roe=roe * 100 if pd.notna(roe) else None,
                                       yoy=yoy, source='BaoStock 存档', label='净利润')
+                eps = getattr(r, 'eps_ttm', None)
+                if (available and r.published < day and isinstance(eps, (int, float))
+                        and math.isfinite(eps) and eps != 0):
+                    result[r.code]['epsTtm'] = eps
         except (OSError, ValueError, KeyError, TypeError):
             logging.getLogger(__name__).exception('个股分析：财报存档未读全')
     for code, r in reports.items():
@@ -81,11 +89,13 @@ def _earnings(day, reports):
                 continue
             if other.get('period') == r['period']:
                 summary['consolidated'] = dict(profit=other['profit'], published=other['published'])
+                if 'epsTtm' in other and other['published'] == r['published']:
+                    summary['epsTtm'] = other['epsTtm']
             result[code] = summary
     for r in result.values():
         if r['period'] < cutoff:
             r['stale'] = True
-    return result, quality
+    return result
 
 
 def _events(day, feed):
@@ -172,7 +182,8 @@ def build(data, study=None):
     if feed is None or 'values' in feed or study.get('simulation', {}).get('trial'):
         feed = decision_feed.read(day, previous_funds=False)
     reports, events, quotes, updated = _disclosures(day, feed)
-    earnings, quality = _earnings(day, reports)
+    quality = {}
+    earnings = _earnings(day, reports, quality=quality)
     concepts = _themes(days)
     flows = study['flows'] if study else evidence.flows(day)
     industries = defaultdict(list)
@@ -205,6 +216,8 @@ def build(data, study=None):
         e = earnings.get(code)
         basis = reports[code] if e and e['label'] == '归母净利润' and not e.get('stale') else {}
         valuation = decision_feed.multiples(q['close'], quotes.get(code, {}), basis)
+        if e and not e.get('stale') and e.get('epsTtm'):
+            valuation['rollingPe'] = round(q['close'] / e['epsTtm'], 2)
         archive = quality.get(code)
         if archive and (archive.get('eps_ttm') or 0) > 0:
             archive['pe'] = q['close'] / archive['eps_ttm']
@@ -244,6 +257,13 @@ def page(data, study=None, *, report=None):
     if report is None:
         report = build(data, study)
     day = report['day']
+    # 账本重放只用未复权收盘价。问答和研究输入不需要这段历史。
+    desk = data['desk']
+    session = exchange_calendar.next_session(date.fromisoformat(day))
+    from . import supplement_close
+    report = dict(report, bookDates=desk['bookDates'], nextSession=session and session.isoformat(),
+                  supplement=supplement_close.build(day,desk['stocks']),
+                  prices={c: q.get('rawCents', []) for c, q in desk['stocks'].items()})
     note = ' · 最新快照缺失，已回退' if report['fallback'] else ''
     body = f'''<main class="wrap discover stock-page">
     <header class="top"><div><h1>个股分析</h1><p>{day} 收盘 · 沪深主板 {len(report['stocks']):,} 只{note}</p></div>
@@ -254,8 +274,9 @@ def page(data, study=None, *, report=None):
     <footer class="note">仅含当日有有效成交的沪深主板股票，排除 ST、退市整理和 N/C 新股。行业缺失时使用本机归类。行情随盘后复盘更新。</footer>
     </main><script type="application/json" id="stock-data">{web._json(report)}</script>'''
     body += LOCAL_RECORD + web._json(stock_file.shortlist(day)) + '</script>'
-    scripts = ('daily-change', 'journal-core', 'personal-stocks', 'discover-chart', 'stock-compare', 'trade-cost', 'stock-entry',
+    scripts = ('daily-change', 'journal-core', 'personal-stocks', 'discover-chart', 'stock-compare', 'trade-cost', 'stock-entry', 'stock-account',
                'plan-review', 'stock-file', 'stock')
-    script = '\n;\n'.join(assets.text(f'{name}.js') for name in scripts)
+    script = ('window.desk = {readOnlyJournal:true, bookDates:[], read:(_, fallback)=>fallback};\n'
+              + assets.text('journal.js') + '\n;\n' + '\n;\n'.join(assets.text(f'{name}.js') for name in scripts))
     css = assets.text('discover.css') + assets.text('stock.css')
     return web._doc('个股分析 · 沪深主板', web.nav('个股分析') + body, script, css)

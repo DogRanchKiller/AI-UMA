@@ -13,7 +13,7 @@ import math
 import re
 import time
 from contextvars import ContextVar
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import requests
@@ -80,6 +80,9 @@ def snapshot(secids: list[str] | None = None) -> pd.DataFrame:
     df['name'] = df['name'].map(_name)
     df['industry'] = df['industry'].replace('-', '')
     df['trade_date'] = pd.to_datetime(df['trade_date'].astype(str), format='%Y%m%d', errors='coerce').dt.date
+    # f297 只有交易日。保留两列供同批腾讯补行按东财列名对齐。
+    df['quote_source'] = '东财'
+    df['available_at'] = ''
     df = df[df['code'].map(board.is_main) & (df['close'] > 0) & (df['volume'] > 0)]
     out = df.drop(columns=['num', 'market']).drop_duplicates().drop_duplicates(['code', 'trade_date'], keep=False).reset_index(drop=True)
     if first_exc is not None:
@@ -114,11 +117,15 @@ def saved_table(path, *, require_date=False, log=None):
     if not path.is_file():
         return None
     try:
+        from io import BytesIO
+        raw = path.read_bytes()
         if path.name == 'midday.csv' and path.with_suffix('.sha256').is_file():
             stamp = path.with_suffix('.sha256').read_text(encoding='utf-8').strip()
-            if stamp != f'{path.parent.name} {hashlib.sha256(path.read_bytes()).hexdigest()}':
+            if stamp != f'{path.parent.name} {hashlib.sha256(raw).hexdigest()}':
                 raise ValueError('午间日期或文件校验不符')
-        frame = pd.read_csv(path, dtype={'code': str}, encoding='utf-8-sig')
+        frame = pd.read_csv(BytesIO(raw), dtype={'code': str}, encoding='utf-8-sig')
+        if path.name == 'market.csv':
+            frame.attrs['market_sha256'] = hashlib.sha256(raw).hexdigest()
         if 'code' not in frame or not frame.code.is_unique or not frame.code.fillna('').map(board.is_main).all():
             raise ValueError('代码无效或重复')
         if require_date or 'trade_date' in frame:
@@ -287,7 +294,10 @@ def _qq(codes: list[str], window: tuple[str, str] | None = None, *, timed=False)
     """window：('092500', '093000') 这样的时分秒区间，只要报价时刻落在里面的行（竞价用：9:25 前是虚拟价，9:30 后混进连续竞价）。"""
     lines = qq_lines(codes)
     _, as_of = snapshot_request.get()
-    latest = (as_of or datetime.now()).strftime('%Y%m%d%H%M%S')
+    bj = timezone(timedelta(hours=8))
+    received = datetime.now(bj)
+    cutoff = as_of or received
+    latest = (cutoff.astimezone(bj) if cutoff.tzinfo else cutoff).strftime('%Y%m%d%H%M%S')
     rows, wanted = [], set(codes)
     for code, v in lines:
         if len(v) < 50 or not v[2]:
@@ -308,6 +318,7 @@ def _qq(codes: list[str], window: tuple[str, str] | None = None, *, timed=False)
                      'trade_date': stamp[:8]})
         if timed:
             rows[-1]['quote_time'] = f'{stamp[8:10]}:{stamp[10:12]}:{stamp[12:]}'
+            rows[-1]['collected_at'] = received.isoformat()
     return rows
 
 
@@ -319,7 +330,7 @@ def snapshot_qq(codes: list[str], window: tuple[str, str] | None = None) -> pd.D
     for part in batches:
         for attempt in range(3):
             try:
-                rows += _qq(part, window)
+                rows += _qq(part, window or ('000000', '240000'), timed=True)
                 break
             except (requests.RequestException, ValueError) as exc:
                 if attempt < 2:
@@ -335,7 +346,7 @@ def snapshot_qq(codes: list[str], window: tuple[str, str] | None = None) -> pd.D
         missing = [c for c in codes if c not in received]
         for i in range(0, len(missing), 60):
             try:
-                rows.extend(_qq(missing[i:i+60], window))
+                rows.extend(_qq(missing[i:i+60], window, timed=True))
             except (requests.RequestException, ValueError) as exc:
                 first_exc = first_exc or exc
                 break
@@ -351,6 +362,10 @@ def snapshot_qq(codes: list[str], window: tuple[str, str] | None = None) -> pd.D
     df['industry'] = ''
     df['name'] = df['name'].map(board.clean_name)
     df['trade_date'] = pd.to_datetime(df['trade_date'], format='%Y%m%d', errors='coerce').dt.date
+    # v[30] 只证明该行行情的报价时刻，不能给同批补入的资金或其他资料定时。
+    stamp = df.trade_date.astype(str) + 'T' + df.pop('quote_time') + '+08:00'
+    df['quote_source'] = '腾讯'
+    df['available_at'] = stamp.where(df.trade_date.notna(), '')
     df = df[df['code'].map(board.is_main) & (df['close'] > 0) & (df['volume'] > 0)]
     out = df.drop_duplicates().drop_duplicates(['code', 'trade_date'], keep=False).reset_index(drop=True)
     if first_exc is not None:

@@ -6,13 +6,14 @@ from ashare import wealth_assistant as assistant, wealth_models as models
 @pytest.mark.parametrize('fault', ['正常','复核失败','重复模型','费用未知','缺答','错引','冲突','改版','超限','预算不足'])
 def test_separate_submission_then_review(fault):
     versions = dict.fromkeys('ABC','v1')
-    rows = [dict(returned=m,version='v1',ms=ms,task='核算',start=1,cost=1,quality=1,packet='旧题')
+    rows = [dict(returned=m,actual_model=m,version='v1',ms=ms,task='核算',start=1,cost=1,quality=1,packet='旧题')
             for m,ms in zip('AB',[200,100])]
     calls = []
 
     def submit(model,task,digest,evidence):
         calls.append(model)
-        result = dict(returned=model,version='v1',task=task,packet=digest,cost=2)
+        result = dict(returned=model,actual_model=model,version='v1',task=task,packet=digest,cost=2,
+                      response_id='id'+model,context_id='ctx'+model)
         if model=='C':
             assert calls==['B','A','C'] and task=='反方复核'
             assert evidence['evidence']=={'a':10} and len(evidence['answers'])==2
@@ -46,9 +47,39 @@ def test_separate_submission_then_review(fault):
 
 def test_invalid_receipt_cannot_promote():
     bad = models.score({'result':1,'limit':123},{'result':1})
-    row = dict(task='t',returned='a',version='v1',packet='p',start=0,ms=1,cost=0,**bad)
-    for item in (row,dict(row,exact=True,cost=-1),dict(row,exact=True,cost=False)):
+    row = dict(task='t',returned='a',actual_model='a',version='v1',packet='p',start=0,ms=1,cost=0,**bad)
+    for item in (row,dict(row,exact=True,cost=-1),dict(row,exact=True,cost=False),
+                 dict(row,exact=True,ms=-1),dict(row,exact=True,actual_model='other')):
         assert not models.rank([item],'t',{'a':'v1'},1)['order']
+
+
+@pytest.mark.parametrize('fault', ['正常','同源转载','共享上下文','反方冒名','响应重复','分析冒名','答卷不全','来源不明'])
+def test_panel_requires_separate_sources_and_call_proofs(fault):
+    history = [dict(task='t',packet='old',start=0,ms=10,cost=1,quality=1,actual_model=m,returned=m,version='v')
+               for m in 'AB']
+    evidence = [dict(source='甲',source_id='原文'),dict(source='乙',origin='原文' if fault=='同源转载' else '公告')]
+    if fault=='来源不明':
+        evidence = [{}]
+    calls = []
+    def send(model,task,digest,packet):
+        calls.append(model)
+        r = dict(returned=model,actual_model=model,version='v',packet=digest,task=task,answer={'x':1},
+                 cost=1,response_id='r'+model,context_id='c'+model)
+        if model=='B':
+            if fault=='共享上下文':r['context_id']='cA'
+            if fault=='分析冒名':r['actual_model']='A'
+            if fault=='答卷不全':r['answer']={}
+        if model=='C':
+            if fault=='反方冒名':r['actual_model']='B'
+            if fault=='响应重复':r['response_id']='rA'
+        return r
+    trial = models.panel(history,['old'],dict.fromkeys('ABC','v'),1,'t',evidence,{'x':1},3,
+                         dict.fromkeys('ABC',1),send,'C',{'x':1})
+    assert trial['order']==(['A','B'] if fault=='正常' else ['old'])
+    if fault=='同源转载':
+        assert trial['independence']['source_status']=='同源'
+    if fault in ('共享上下文','分析冒名','答卷不全'):
+        assert calls==['A','B']
 
 
 def test_exit_scope_and_cutoff():

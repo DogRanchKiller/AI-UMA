@@ -198,15 +198,22 @@ def run(now):
             return
     previous_steps = {key for item in prior for key in item.get('steps',{})}
     recheck = any(item.get('end') for item in prior)
-    if prior and 'report_pending' in prior[-1]:
+    if not core and prior and 'report_pending' in prior[-1]:
         receipt['report_pending'] = prior[-1]['report_pending']
 
     def save():
         daily._write_text(json.dumps(receipt, ensure_ascii=False), target)
 
-    def attempt(key, fn, *args, **kw):
-        if datetime.now(now.tzinfo).date() != now.date():
+    def same_day_now():
+        current = datetime.now(now.tzinfo)
+        if current.date() != now.date():
+            receipt['stopped'] = '跨日停止恢复'
+            save()
             raise ValueError('跨日停止恢复')
+        return current
+
+    def attempt(key, fn, *args, **kw):
+        same_day_now()
         # 前档超时也保留已发起的补数和发布记录。后档只接续未做的步骤，行情可单独重建。
         if not core and key in previous_steps and key not in ('wealth','decision','report'):
             return
@@ -225,7 +232,11 @@ def run(now):
 
     def report():
         # 核对只读原始业务档，保留 22:15 当时的退出码和回执。
-        receipt['report_pending'] = automation._audit(day,False)
+        if core:
+            state = day_status.run('report', now)
+            receipt['report_pending'] = state['missing']
+        else:
+            receipt['report_pending'] = automation._audit(day,False)
 
     def command(*args):
         subprocess.run([sys.executable, '-B', '-m', *args], cwd=paths.ROOT, check=True)
@@ -254,10 +265,12 @@ def run(now):
             if paths.enabled('backup') and not checks['backup'][0] and day_status.close_check(day)[0]:
                 attempt('backup', backup.sync, daily.log, now.date())
             if following:
-                attempt('report', day_status.run, 'report', now)
+                attempt('report', report)
             receipt['after'] = inspect_day(day)
             receipt['pending'] = [key for key,(ok,_) in receipt['after'].items() if not ok]
-            receipt['end'] = datetime.now(now.tzinfo).isoformat()
+            if following and receipt.get('report_pending') != []:
+                receipt['pending'].append('report')
+            receipt['end'] = same_day_now().isoformat()
             save()
             return
         if not recheck and not checks['bars'][0] and automation._ready(day):
@@ -304,7 +317,7 @@ def run(now):
                           or receipt['steps'].keys() - {'comment','wealth'}):
             attempt('report',report)
         receipt['after'] = inspect_day(day) if receipt['steps'] else checks
-        receipt['end'] = datetime.now(now.tzinfo).isoformat()
+        receipt['end'] = same_day_now().isoformat()
         receipt['pending'] = [key for key,(ok,_) in receipt['after'].items() if not ok]
         if receipt.get('report_pending') or ('report' in receipt['steps'] and 'report_pending' not in receipt):
             receipt['pending'].append('report')

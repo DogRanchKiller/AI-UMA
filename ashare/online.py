@@ -20,15 +20,16 @@ import re
 import secrets
 import socket
 import subprocess
+from contextlib import contextmanager
 from datetime import datetime
 from time import monotonic
 
-from . import assets, live, paths, run_status
+from . import assets, live, paths, run_status, web
 
 REPO = 'https://github.com/DogRanchKiller/ashare-live.git'   # 可用环境变量 ASHARE_SITE_REPO 换一个
 ITER = 600_000
 MIN_LEN = 8
-CHANNELS = ('复盘', '每日精选', '历史', '体检', '规则', '模拟', '因子', '发现', '个股分析')
+CHANNELS = ('复盘', '每日精选', '历史', '体检', '规则', '模拟', '因子', '发现', '个股分析') + web.HUBS
 RESEARCH_CHANNELS = ('决策', 'AI研究', '事后复盘')
 DETAIL_GROUPS = 32
 DETAIL_START = '<script type="application/json" id="detail-changes" data-split>'
@@ -301,10 +302,16 @@ def site_files(data: dict, pages: dict | None, key: bytes, salt: str, iterations
             tags[name] = part['tag']
 
         channels = dict(pages)
+        routes = dict(web.PAGES)
+        available = {routes.get(k, k+'.html') for k in channels} | {'盘中.html'}
+        if data.get('recoveredDay') and '事后复盘' in channels:
+            available.add(data['recoveredDay']+'-事后复盘.html')
         for name in CHANNELS + RESEARCH_CHANNELS:
             if name not in channels:
                 continue
             content = channels[name]
+            if name in web.HUBS:
+                content = web.shared_hub(content, available)
             if name == '发现' and DETAIL_START in content:
                 head, tail, summaries, groups = _discover_parts(content)
                 market = _market_data(head)
@@ -383,6 +390,9 @@ def check_receipt(day, feed):
         proof = json.loads((paths.DATA/'online_receipt.json').read_bytes())
         data, pages = daily._live_payload()
         channels = CHANNELS + (RESEARCH_CHANNELS if data.get('recoveredDay') else ())
+        if paths.core_only():
+            channels = tuple(k for k in CHANNELS + RESEARCH_CHANNELS
+                             if k in pages or k not in ('因子','发现','AI研究','事后复盘','决策'))
         if set(pages) != set(channels):
             return False, '公开栏目不齐'
         current = _inputs(data,pages)
@@ -397,7 +407,7 @@ def check_receipt(day, feed):
         if proof['pages'] == current['pages'] and proof['pages_v'] != data['pages_v']:
             return False, '栏目版本不符'
         files = {'.nojekyll','index.html','brief-worker.js','data.json','pages-index.json',*(f'page-{k}.json' for k in channels)}
-        if DETAIL_START in pages['发现']:
+        if DETAIL_START in pages.get('发现', ''):
             files.update(f'page-detail-{i}.json' for i in range(DETAIL_GROUPS))
             days = _market_days(_market_data(pages['发现']))
             if days:
@@ -425,7 +435,72 @@ def check_receipt(day, feed):
         return False, '缺可核对的推送回执或批次文件'
 
 
-def publish(data: dict, log, pages: dict | None = None) -> bool:
+@contextmanager
+def _site_writer():
+    # 业务锁忙不等于站点在发布。只与正在打包或更新回执的发布者互斥，不等待业务锁。
+    if not paths.core_only():
+        yield
+        return
+    with (paths.HOME/'site-publish.lock').open('a+b') as lock:
+        if os.name == 'nt':
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def _delivered(local, *, resuming):
+    tracked = 'refs/remotes/origin/main'
+    remote = _git('rev-parse', '--verify', '--quiet', tracked, check=False).stdout.strip()
+    if resuming and local != remote:
+        # 上次可能在远端接收后、更新跟踪分支前中断。先核实，再决定是否补推原提交。
+        _git('fetch', '-q', 'origin')
+        remote = _git('rev-parse', '--verify', '--quiet', tracked, check=False).stdout.strip()
+    return local == remote
+
+
+def retry_committed(day, log):
+    """业务不可读时仅核对已提交的密文，不读工作树或暂存区，也不变基。"""
+    from .daily import _write_text
+    if not paths.PUSH_ENABLED or not paths.SITE_KEY.is_file():
+        return False
+    pending = paths.DATA/'online_repack.pending'
+    try:
+        with _site_writer():
+            stamp = pending.stat()
+            proof = json.loads(pending.read_bytes())
+            if proof['day'] != day or not proof['pages_v'] or not proof['pages']:
+                raise ValueError('待推批次非当日完整页面')
+            if not paths.enabled('research_pages') and set(RESEARCH_CHANNELS).intersection(proof['pages']):
+                raise ValueError('待推批次包含已关闭的研究栏目')
+            files = proof['files']
+            required = {'.nojekyll','index.html','brief-worker.js','data.json','pages-index.json',
+                        *(f'page-{name}.json' for name in proof['pages'])}
+            if not required.issubset(files):
+                raise ValueError('待推批次文件不齐')
+            _check_remote(_git, _remote())
+            commit = _git('rev-parse', 'refs/heads/main').stdout.strip()
+            if proof.get('commit', commit) != commit:
+                raise ValueError('待推版本与本地提交不符')
+            _verify_files(commit, files)
+            if not _delivered(commit, resuming=True):
+                # 通用 _push 遇到分叉会变基，恢复档只允许推核对过的对象。
+                _git('push', '--porcelain', '-q', 'origin', f'{commit}:refs/heads/main')
+            latest = pending.stat()
+            if not os.path.samestat(latest, stamp) or latest.st_mtime_ns != stamp.st_mtime_ns:
+                raise ValueError('补推期间待推批次已更新')
+            proof.update(commit=commit, at=datetime.now().isoformat(timespec='seconds'))
+            _write_text(json.dumps(proof,ensure_ascii=False), paths.DATA/'online_receipt.json')
+            pending.unlink()
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        return _finished(log, 'error', f'线上页已提交批次补推失败：{exc}')
+    return _finished(log, 'ok', '线上页已提交批次已核对送达')
+
+
+def publish(data: dict, log, pages: dict | None = None, *, only_changed=False) -> bool:
     """加密写进仓库副本，提交并推送。没设密码就不发；出错只记日志，不抛出。返回是否推送成功。
 
     pages：栏目名 → 整页 HTML，同一把钥匙加密分栏和索引。
@@ -435,7 +510,16 @@ def publish(data: dict, log, pages: dict | None = None) -> bool:
     if not paths.SITE_KEY.exists():
         return _finished(log, 'skip', '线上页没设密码，没有更新（设密码：python -m ashare password）')
     try:
+        with _site_writer():
+            return _publish(data, log, pages, only_changed)
+    except OSError as exc:
+        return _finished(log, 'error', f'线上页发布锁未取得：{exc}')
+
+
+def _publish(data, log, pages, only_changed):
+    try:
         pending = paths.DATA/'online_repack.pending'
+        resuming = only_changed and pending.is_file()
         pending.touch()
         k = json.loads(paths.SITE_KEY.read_text(encoding='utf-8'))
         key = base64.b64decode(k['key'])
@@ -454,17 +538,35 @@ def publish(data: dict, log, pages: dict | None = None) -> bool:
             _git('rm','--ignore-unmatch','--',*retired)
         _git('add', '--', *files)
         _check_index(_git, set(files).union(retired))
-        if _git('diff', '--cached', '--quiet', check=False).returncode:
+        changed = _git('diff', '--cached', '--quiet', check=False).returncode
+        if changed:
             _git('commit', '-q', '-m', f'更新 {datetime.now():%m-%d %H:%M}')
         from .daily import _write_text
         proof = _inputs(data,pages or {})
         proof['files'] = {name:_digest(body) for name,body in files.items()}
+        if only_changed:
+            proof['commit'] = _git('rev-parse', 'refs/heads/main').stdout.strip()
         _write_text(json.dumps(proof,ensure_ascii=False),pending)
-        commit = _push(receipt=True)
+        commit = None
+        if only_changed and not changed and _delivered(proof['commit'], resuming=resuming):
+            commit = proof['commit']
+        reused = commit is not None
+        if not reused:
+            commit = _push(receipt=True)
         _verify_files(commit,proof['files'])
-        proof.update(commit=commit,at=datetime.now().isoformat(timespec='seconds'))
-        _write_text(json.dumps(proof,ensure_ascii=False),paths.DATA/'online_receipt.json')
+        receipt = paths.DATA/'online_receipt.json'
+        proof['commit'] = commit
+        if reused and receipt.is_file():
+            from .automation import _read
+            previous = _read(receipt)
+            if all(previous.get(k) == v for k,v in proof.items()):
+                pending.unlink(missing_ok=True)
+                return True
+        proof['at'] = datetime.now().isoformat(timespec='seconds')
+        _write_text(json.dumps(proof,ensure_ascii=False),receipt)
         pending.unlink(missing_ok=True)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         return _finished(log, 'error', f'线上页没更新成功：{exc}')
+    if reused:
+        return _finished(log, 'ok', '线上页内容未变，已核对提交，无需推送')
     return _finished(log, 'ok', '线上页已推送' + (f'：{url()}' if url() else ''))

@@ -99,6 +99,16 @@ def test_industry_is_point_in_time_and_excludes_self(tmp_path):
     assert (sealed['days'], sealed['hits'], sealed['known']) == (1, 3, 4)
 
 
+def test_unverified_noon_keeps_only_daily_strength(tmp_path):
+    ctx = _ctx(tmp_path)
+    folder = _daily(tmp_path, DAYS[0], [60] * 6)
+    noon = folder / 'midday.csv'
+    pd.read_csv(noon).drop(columns='trade_date').to_csv(noon, index=False)
+    daily = run(ctx)['daily']
+    assert daily['东财·两段流入'][DAYS[0]]['known'] == 0
+    assert daily['东财·强度'][DAYS[0]]['hits'] == 6
+
+
 def test_invalid_segment_amount_is_not_a_direction(tmp_path):
     ctx = _ctx(tmp_path)
     _daily(tmp_path, DAYS[-1], [511, 0, 505, 1001, -500, 0])

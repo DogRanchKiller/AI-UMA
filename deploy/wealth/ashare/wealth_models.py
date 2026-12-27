@@ -53,7 +53,9 @@ def rank(history, task, versions, minimum):
     groups = defaultdict(list)
     for r in history:
         model = r.get('returned')
-        if r['task']==task and model and r.get('version') and versions.get(model)==r['version']:
+        if (r['task']==task and model and r.get('version') and versions.get(model)==r['version']
+                and r.get('requested', model)==model and r.get('actual_model')==model
+                and type(r.get('ms')) is int and r['ms']>=0 and r.get('packet') and not r.get('invalid')):
             groups[model].append(r)
     metrics = []
     for model,rows in groups.items():
@@ -101,18 +103,23 @@ def route(previous, order, versions, packet, task, budget, ceiling, request, exp
             break
         actual = r.get('returned')
         result = score(r.get('answer'),expected)
-        receipts.append({**record,**r,**result})
+        row = {**record, **r, **result, 'requested':model, 'start':start, 'ms':record['ms']}
+        receipts.append(row)
+        before = len(reasons)
         if type(r.get('cost')) is not int or not 0<=r['cost']<=limit:
             reasons.append('费用异常')
+            row['invalid'] = True
             spent += r['cost'] if type(r.get('cost')) is int and r['cost']>limit else limit
             break
         spent += r['cost']
         if actual and actual in seen:
             reasons.append('模型重复')
-        if not actual or actual!=model or not r.get('version') or r['version']!=versions.get(model):
+        if (not actual or actual!=model or r.get('actual_model')!=model
+                or not r.get('version') or r['version']!=versions.get(model)):
             reasons.append('模型或版本待核')
         if r.get('packet')!=packet or r.get('task')!=task:
             reasons.append('题包或任务不符')
+        row['invalid'] = len(reasons)!=before
         if r.get('error') or r.get('abstain'):
             reasons.append('故障或弃评')
         elif not result['exact']:
@@ -136,9 +143,28 @@ def panel(history, previous, versions, minimum, task, evidence, expected, budget
     trial = route(previous,analysts,versions,packet,task,budget,ceiling,send,expected)
     trial.update(task=task,packet=packet,ranking=ranking,expected=expected)
     rows = trial['receipts']
-    if len(rows)!=len(analysts) or len(rows)<2 or any(r.get('error') or r.get('abstain') or
+    identities = {r['actual_model'].strip().casefold() for r in rows if isinstance(r.get('actual_model'), str)}
+    sources = set()
+    if isinstance(evidence, list):
+        for item in evidence:
+            if not isinstance(item,dict):
+                continue
+            origin = item.get('origin') or item.get('source_id') or item.get('source')
+            if isinstance(origin,str) and origin.strip():
+                sources.add(origin.strip().casefold())
+        if not sources:
+            trial['reasons'].append('资料来源待核')
+    trial['independence'] = dict(models=len(identities), sources=sorted(sources),
+                                 source_status='来源待核' if not sources else '同源' if len(sources)==1 else '多来源')
+    if len(sources) == 1:
+        trial['reasons'].append('同源资料，需另核独立依据')
+    if len(rows)!=len(analysts) or len(rows)<2 or any(r.get('invalid') or r.get('error') or r.get('abstain') or
             r['returned']!=model or r['version']!=versions[model] or r['packet']!=packet or r['task']!=task
-            or r['cost'] is None for model,r in zip(analysts,rows)):
+            or not isinstance(r.get('answer'),dict) or r.get('missing') for model,r in zip(analysts,rows)):
+        return trial
+    if len(identities)!=len(rows) or any(not _distinct(rows, key) for key in ('response_id','context_id')):
+        trial['reasons'].append('分析模型、响应或独立上下文待核')
+        trial.update(order=list(previous),status='未复核')
         return trial
     limit = ceiling.get(reviewer)
     if not reviewer or not versions.get(reviewer) or not checks:
@@ -160,9 +186,16 @@ def panel(history, previous, versions, minimum, task, evidence, expected, budget
         fee = reply.get('cost')
         trial['committed'] += fee if type(fee) is int and fee>=0 else limit
         if (reply.get('returned')!=reviewer or reply.get('version')!=versions[reviewer] or
+                reply.get('actual_model')!=reviewer or reviewer.strip().casefold() in identities or
+                any(not _distinct([*rows,reply], key) for key in ('response_id','context_id')) or
                 reply.get('task')!='反方复核' or reply.get('packet')!=key or reply.get('abstain') or
                 reply.get('error') or type(fee) is not int or not 0<=fee<=limit or not trial['review']['exact']):
             trial['reasons'].append('反方未通过独立复算或身份费用待核')
     if trial['reasons']:
         trial.update(order=list(previous),status='未复核')
     return trial
+
+
+def _distinct(rows, key):
+    values = {r[key].strip() for r in rows if isinstance(r.get(key),str) and r[key].strip()}
+    return len(values)==len(rows)

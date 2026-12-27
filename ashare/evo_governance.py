@@ -1,6 +1,6 @@
 """策略版本按评估日重新核定资格。只使用调用方传入的封存证据和授权。"""
 from datetime import date
-from math import ceil, isfinite, prod
+from math import ceil, isclose, isfinite, prod
 from unicodedata import normalize
 
 from .evo_store import digest
@@ -40,6 +40,16 @@ def _valid(row, after, through):
         if type(value) not in (int, float) or not isfinite(value):
             return False
     return 0 <= row['drawdown'] <= 100
+
+
+def _single_batch(row, after, through):
+    if not _valid(row, after, through) or row['n'] != 1:
+        return False
+    nav = row.get('nav')
+    # 单批净收益存到六位百分点，缺净值不能退回到汇总均值绕过剔除检查。
+    return (isinstance(nav, list) and bool(nav)
+            and all(type(v) in (int, float) and isfinite(v) and v >= 0 for v in nav)
+            and isclose((nav[-1] - 1) * 100, row['net'], abs_tol=0.00000051, rel_tol=0))
 
 
 def _failure(row, minimum, gates):
@@ -121,7 +131,7 @@ def assess(record: dict, day: str) -> dict:
         if 'independent' in record:
             rows = record['training' if level == 1 else 'independent']
             for item in rows:
-                if not _valid(item, previous, day):
+                if not _single_batch(item, previous, day):
                     return result(level, label + '日期或对照证据异常')
                 previous = item['end']
             row = _summary(rows)
@@ -139,8 +149,9 @@ def assess(record: dict, day: str) -> dict:
     rows = record.get('forward')
     if not isinstance(rows, list) or not rows:
         return result(3, '等待登记后的前向样本')
+    valid = _single_batch if 'independent' in record else _valid
     for row in rows:
-        if not _valid(row, previous, day):
+        if not valid(row, previous, day):
             return result(3, '前向证据不完整、日期越界、倒序或重叠')
         previous = row['end']
     forward = _summary(rows)

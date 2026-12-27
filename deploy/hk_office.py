@@ -33,7 +33,7 @@ def login_bridge(server, record, address, port=18631):
     return make_server('127.0.0.1',port,bridge)
 
 
-def main():
+def main(*, market_only=False):
     os.umask(0o077)
     folder = ROOT/'office'
     with (folder/'backend.lock').open('a') as lock:
@@ -41,7 +41,11 @@ def main():
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             return
-        server = wealth_service.local_server(folder, folder/'desk.json', private=True, archives=archives())
+        formal = ROOT/'state'
+        personal = all((formal/f'{name}_enabled').is_file() for name in ('formal','independent','personal_book'))
+        server = wealth_service.local_server(folder, folder/'desk.json', private=True, archives=archives(),
+                                             personal_data=formal/'data' if personal or market_only else None,
+                                             market_only=market_only, desk_ai=personal and not market_only)
         server.archive_source = archives
         address,port = server.server_address
         if address != '127.0.0.1':
@@ -84,4 +88,4 @@ if __name__=='__main__':
         pending.replace(folder/'gate.bin')
         print('已保存独立登录校验值。仅在香港本机接受 HTTPS 代理请求。')
     else:
-        main()
+        main(market_only=sys.argv[1:]==['--market-only'])

@@ -2,6 +2,7 @@ import base64
 from datetime import datetime
 import gzip
 import hashlib
+import importlib.util
 import json
 import os
 import runpy
@@ -106,11 +107,13 @@ def test_no_extension_work_or_unverified_settlement(home,monkeypatch):
     monkeypatch.setattr(discover,'build',lambda *_:dict(desk=dict(day=DAY),dates=[DAY]))
     monkeypatch.setattr(decision_feed,'refresh',lambda *a:{})
     calls = []
-    def build(data,update):
+    def settle(data, *, update):
         assert update
         calls.append('D1')
         return dict(day=DAY,stocks={'x':{}},simulation=dict(plan=dict(day=DAY,target='2026-12-28',rows=[],sealed='21:00'),issue='',sessions=1))
-    monkeypatch.setattr(web_decision,'build',build)
+    monkeypatch.setattr(decision_feed,'settle',settle)
+    monkeypatch.setattr(decision_feed,'research',lambda *_:None)
+    monkeypatch.setattr(web_decision,'build_from_settlement',lambda data,settled:settled)
     monkeypatch.setattr(web_decision,'page',lambda *_:'page')
     monkeypatch.setattr(web_decision,'markdown',lambda *_:'md')
     monkeypatch.setattr(daily,'write_stock_page',lambda *a:True)
@@ -151,6 +154,60 @@ def test_d1_written_before_display_only_failure(home,monkeypatch):
         web_decision.build(data,update=True)
     assert day_status.next_plan(FRI)[0]
     assert json.loads((home/'decision/D1/plans'/f'{MON}.json').read_bytes())['day']==FRI
+
+
+@pytest.mark.parametrize('failure', ['company', 'method_study', 'refresh_insights', 'page'])
+def test_feed_keeps_settlement_and_seal_on_display_error(home, monkeypatch, failure):
+    from ashare import company, decision_sim, evidence, method_study
+    from test_decision_sim import A, FRI, MON, TUE, desk, market
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at('20:55', MON)
+
+    monkeypatch.setattr(paths, 'core_only', lambda: False)
+    monkeypatch.setattr(decision_sim, 'datetime', Clock)
+    decision_sim.report(desk(FRI), update=True, now=at('20:55', FRI))
+    market(MON, 10, 10, 10)
+    source = dict(desk(MON), bookDates=[MON])
+    data = dict(desk=source, dates=[MON], market={MON:dict(lists={A:'首板'}, complete=True)}, price={}, errors=[])
+    monkeypatch.setattr(discover, 'build', lambda _: data)
+    monkeypatch.setattr(evidence, 'flows', lambda _: source['flows'])
+    monkeypatch.setattr(sys, 'argv', ['decision_feed', 'settle'])
+    monkeypatch.setattr(web_decision, 'refresh_insights', lambda *_: None)
+
+    def fail(*args):
+        raise ValueError('出页失败-' + failure)
+
+    target = {'company': company, 'method_study': method_study}.get(failure, web_decision)
+    monkeypatch.setattr(target, failure if target is web_decision else 'build', fail)
+    with pytest.raises(ValueError, match='出页失败-' + failure):
+        decision_feed.main()
+    root = home/'decision/D1'
+    assert json.loads((root/'book'/f'{MON}.json').read_bytes())['trades'][0]['price'] == 1000
+    assert json.loads((root/'plans'/f'{TUE}.json').read_bytes())['sealed'] == at('20:55', MON).isoformat()
+    assert '决策更新失败：ValueError 出页失败-' + failure in paths.LOG.read_text('utf8')
+
+
+def test_d1_settles_without_page_fields_and_reuses_result(home, monkeypatch):
+    from ashare import decision_sim, evidence
+    from test_decision_sim import A, FRI, desk
+
+    source = desk(FRI)
+    data = dict(desk=source, dates=[FRI], market={FRI:dict(lists={A:'首板'}, complete=True)}, price={})
+    monkeypatch.setattr(evidence, 'flows', lambda _: source['flows'])
+    settled = decision_feed.settle(data)
+    assert settled['simulation']['plan']['funds']
+    assert not (home/'decision/D1').exists()
+    monkeypatch.setattr(decision_sim, 'report', lambda *a, **kw: pytest.fail('出页重复结算'))
+    monkeypatch.setattr(web_decision, 'refresh_insights', lambda *_: None)
+    source['bookDates'] = []
+    data['errors'] = []
+    study = web_decision.build_from_settlement(data, settled)
+    assert study['simulation'] == settled['simulation']
+    assert 'company' in study and 'company' not in settled
+    assert not (home/'decision/D1').exists()
 
 
 @pytest.fixture
@@ -195,6 +252,22 @@ def complete(before_audit):
     return before_audit
 
 
+def test_d1_missing_previous_settlement_is_not_an_empty_account(complete):
+    root = complete/'decision/D1'
+    page = root/'book'/f'{DAY}.json'
+    current = page.read_bytes()
+    page.unlink()
+    # 只有未来预案的空账户可以通过；已经到期的预案必须有对应账页。
+    assert day_status.books(DAY)['D1'][0]
+    write(root/'plans/2026-12-14.json',dict(day='2026-12-11',target='2026-12-14',version=2,
+                                         rows=[],sealed='2026-12-11T20:50+08:00'))
+    state = day_status.inspect(DAY)
+    assert state['status'] == '失败' and not state['checks']['结算']['ok'] and state['streak'] == 0
+    assert '2026-12-14 有预案但缺账页' in state['checks']['结算']['detail']
+    page.write_bytes(current)
+    assert not day_status.books(DAY)['D1'][0]
+
+
 def test_states_and_notifications(complete,monkeypatch):
     out = complete/'mainline'/DAY
     sent = []
@@ -228,7 +301,7 @@ def test_notice_seven_long_details_fit_encrypted_url(complete,monkeypatch):
     monkeypatch.setattr(sys,'path',sys.path.copy())
     monkeypatch.setitem(sys.modules,'fcntl',SimpleNamespace())
     monkeypatch.setitem(sys.modules,'wechat_hk',SimpleNamespace())
-    prefix = runpy.run_path(str(paths.ROOT/'deploy/hk_preopen.py'))['URL']
+    prefix = runpy.run_path(importlib.util.find_spec('deploy.hk_preopen').origin)['URL']
     folder = complete/'scorecard'
     card = json.loads((folder/'scorecard.json').read_bytes())
     card['answers'] = [
@@ -347,6 +420,25 @@ def test_card_exit_codes_date_and_late_report(complete,monkeypatch):
     state = day_status.run('report',at('22:20'))
     assert state['status']=='失败' and state['missing']==['成绩单','日终时限']
     assert day_status.run('report',at('22:31'))['status']=='部分缺失'
+
+
+def test_million_streak_requires_consecutive_verified_days(complete):
+    checks = {k:{'ok':True} for k in ('收盘原件','封存','结算','成绩单','百万模拟')}
+    previous = complete/'mainline/2026-12-25/status.json'
+    write(previous,dict(streak=4))
+    assert day_status._streak('2026-12-28',checks) == 1
+    write(previous,dict(streak=4,checks=checks))
+    assert day_status._streak('2026-12-28',checks) == 5
+    checks['百万模拟']['ok'] = False
+    assert day_status._streak('2026-12-28',checks) == 0
+
+
+def test_minimal_streak_restarts_after_million_handover_back(complete):
+    checks = {k:{'ok':True} for k in ('收盘原件','封存','结算','成绩单')}
+    previous = complete/'mainline/2026-12-25'
+    write(previous/'status.json',dict(streak=4,checks=checks))
+    write(previous/'status-2230.json',dict(streak=5,checks={**checks,'百万模拟':{'ok':True}}))
+    assert day_status._streak('2026-12-28',checks) == 1
 
 
 def test_calendar_and_balances(complete):

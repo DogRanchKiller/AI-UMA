@@ -426,22 +426,26 @@ def _decision_coverage(day, feed, plan, research):
     return bool(needed and covered == needed and complete), detail + f'，当日 {at:%H:%M}'
 
 
-def _weekly_checks(day, check):
+def _weekly_checks(day, check, *, as_of=None):
     # 周六重算上周最后一个交易日。周内不拿当天收盘要求周报实时更新。
     when = date.fromisoformat(day)
-    cutoff = min(when, date.today() - timedelta(days=(date.today().weekday() - 5) % 7 + 1))
+    today = as_of or date.today()
+    cutoff = min(when, today - timedelta(days=(today.weekday() - 5) % 7 + 1))
     while exchange_calendar.is_session(cutoff) is False:
         cutoff -= timedelta(days=1)
+    def current(stamp):
+        return stamp >= str(cutoff) and (as_of is None or stamp <= str(as_of))
+
     for name in ('体检','规则'):
         file = paths.REPORTS/f'{name}.html'
         match = re.search(r'到 (\d{4}-\d\d-\d\d) 的日线',file.read_text(encoding='utf8',errors='replace')) if file.is_file() else None
         stamp = match[1] if match else ''
-        check(name+'周检',stamp >= str(cutoff),stamp)
+        check(name+'周检',current(stamp),stamp)
     end = _read(paths.DATA/'research'/'method-study.json').get('end','')
-    check('方法验证周检',end >= str(cutoff),end)
+    check('方法验证周检',current(end),end)
     file = paths.DATA/'position_study'/'报告.md'
     stamp = str(datetime.fromtimestamp(file.stat().st_mtime).date()) if file.is_file() else ''
-    check('仓位退出周检',stamp >= str(cutoff),f'生成于 {stamp}' if stamp else '')
+    check('仓位退出周检',current(stamp),f'生成于 {stamp}' if stamp else '')
 
 
 def _auction_valid(frame):
@@ -549,6 +553,10 @@ def _forward_check(day, now=None):
 
 
 def inspect_day(day):
+    return _inspect_day(day, weekly_as_of=None)
+
+
+def _inspect_day(day, *, weekly_as_of):
     root, reports = paths.DATA, paths.REPORTS
     folder = paths.day_dir(day)
     decision = root/'decision'
@@ -630,8 +638,12 @@ def inspect_day(day):
     if any(p.stem <= day for folder in ('plans','book') for p in (decision/'D1'/folder).glob('????-??-??.json')):
         ok = sim_review.balanced(_read(decision/'D1'/'book'/f'{day}.json'),day)
         detail = '现金、持仓与权益相符' if ok else '结算日期、现金、持仓或权益待核'
-        if not ok and (decision/'D1/plans'/f'{day}.json').is_file() and not (decision/'D1/book'/f'{day}.json').exists():
-            detail += f'，{day} 已有预案，尚未结算'
+        if not ok:
+            latest = max((p for p in (decision/'D1/book').glob('????-??-??.json') if p.stem < day), default=None)
+            if latest and sim_review.balanced(book := _read(latest), latest.stem):
+                detail += f'，{latest.stem} 账面持仓 {len(book["account"]["positions"])} 只'
+            if (decision/'D1/plans'/f'{day}.json').is_file() and not (decision/'D1/book'/f'{day}.json').exists():
+                detail += f'，{day} 已有预案，尚未结算'
         check('D1结算',ok,detail)
     check('模型研究', lab.get('day') == day and 'split' in lab.get('stages',{}).get('9',{}) and (reports/'模型研究.md').is_file(),
           '只核记录，效果见下方模拟与归因')
@@ -691,12 +703,14 @@ def inspect_day(day):
         if not ok and key == 'backup':
             detail += '，核对备份状态及行情、名单、摘要、简报副本'
         check(name,ok,detail)
-    _weekly_checks(day,check)
+    _weekly_checks(day,check,as_of=weekly_as_of)
     return checks
 
 
-def _audit(day, repair):
-    checks = inspect_day(day)
+def _audit(day, repair, *, archive=False):
+    if archive and (repair or paths.PUSH_ENABLED):
+        raise ValueError('历史验收仅允许离线副本')
+    checks = _inspect_day(day,weekly_as_of=date.fromisoformat(day)) if archive else inspect_day(day)
     actions = []
     income_issue = ''
     def attempt(name, fn, *args, **kwargs):
@@ -781,6 +795,8 @@ def _audit(day, repair):
     issues = [k for k,v in checks.items() if not v['ok']]
     lines = [f'# 自动运行核对 · {day}', '', f'核对时间 {datetime.now():%Y-%m-%d %H:%M}。待核 {len(issues)} 项。',
              '、'.join(issues), '', '、'.join(actions)]
+    if archive:
+        lines += [f'历史回放，周检按封存交易日 {day} 计算。']
     warning = exchange_calendar.coverage_warning(date.fromisoformat(day))
     if warning:
         lines += ['', '**交易日历**　' + warning]
@@ -797,8 +813,101 @@ def _audit(day, repair):
     return issues + [a for a in actions if '失败' in a]
 
 
+def night_sync(job, now, *, pending_only=False):
+    """核对后的独立回执。业务未完成时只补推已提交的包，发布异常不传回主流程。"""
+    try:
+        day = str(now.date())
+        if (not paths.core_only() or not paths.PUSH_ENABLED or not paths.enabled('publish')
+                or not paths.private_jobs() or exchange_calendar.is_session(now.date()) is not True
+                or paths.paused(day)):
+            return
+        folder = paths.DATA/'automation'/day
+        if job == 'recover' and not _read(folder/f'{now:%H%M}-recover.json').get('end'):
+            pending_only = True
+        if pending_only and not (paths.DATA/'online_repack.pending').is_file():
+            return
+        start = datetime.now(now.tzinfo)
+        deadline = now.replace(hour=22, minute=44, second=0, microsecond=0)
+        if job == 'recover':
+            # 22 点恢复外层限时 8 分钟，给回执和退出留 30 秒。
+            deadline = min(deadline, now + timedelta(minutes=7, seconds=30))
+        elif job == 'report':
+            deadline = min(deadline, now.replace(hour=22, minute=19, second=45, microsecond=0))
+        else:
+            deadline = min(deadline, now.replace(hour=22, minute=4, second=45, microsecond=0))
+        budget = min(180, int((deadline-start).total_seconds()))
+        if start.date() != now.date() or budget <= 0:
+            return
+        target = folder/f'{now:%H%M}-night-{job}.json'
+        mode = 'pending' if pending_only else 'refresh'
+        receipt = dict(day=day, job=job, mode=mode, start=start.isoformat(), timeout=budget, result='running')
+        daily._write_text(json.dumps(receipt), target)
+        proof = paths.DATA/'online_receipt.json'
+        previous = _read(proof).get('commit')
+        command = [sys.executable, '-B', '-c', 'import sys; from ashare import daily; '
+                   'sys.exit(0 if daily.refresh_night(*sys.argv[1:]) else 1)', day, mode]
+        # 香港用调度器已有的 timeout 收整组进程，包括 Git 和传输子进程。
+        if sys.platform == 'linux':
+            command = ['timeout', '-k', '5s', f'{budget}s', *command]
+        try:
+            code = subprocess.run(command, cwd=paths.ROOT, timeout=budget+10).returncode
+            receipt.update(code=code, result='timeout' if code in (124,137) else 'error')
+            if code == 0:
+                sent = _read(proof)
+                if sent.get('day') == day and sent.get('commit'):
+                    receipt.update(result='unchanged' if previous == sent['commit'] else 'ok',
+                                   commit=sent['commit'], pages_v=sent['pages_v'])
+        except subprocess.TimeoutExpired:
+            receipt.update(result='timeout', code=124)
+        except Exception as exc:
+            receipt.update(result='error', error=type(exc).__name__)
+        receipt['end'] = datetime.now(now.tzinfo).isoformat()
+        daily._write_text(json.dumps(receipt), target)
+    except Exception as exc:
+        print(f'夜间同步回执未完成：{type(exc).__name__}', file=sys.stderr)
+
+
+def _selection_round(day):
+    """同晚只建一次包。模型只返回决策，时点、组别和来源由本地封存。"""
+    from . import ai_relay, daily_picks, selection_study as study
+    root = paths.DATA/'selection-study'
+    folder = root/day
+    if not folder.exists():
+        study.pack(root, day)
+    if not (paths.HOME/'selection_relay_enabled').is_file() or not daily_picks._relay_ready():
+        return
+    if not study._record(folder, 'rule')['eligible']:
+        raise ValueError('规则原件未通过核对')
+    for group in ('ai','joint'):
+        if (folder/group/'receipt.json').exists():
+            continue
+        try:
+            packet = study._packet(folder,group)
+            model = ai_relay.settings()['model']
+            reply = ai_relay.ask(packet['instruction'],packet)
+            if not isinstance(reply,dict) or set(reply) != {'decision','codes','reason'}:
+                raise ValueError('答复字段不符')
+            now = paper._now()
+            answer = study._sealed(day=day, group=group, packet_sha256=packet['sha256'],
+                                   at=now.isoformat(), model=model, **reply)
+            study._check_answer(answer,packet,now)
+            receipt = study._sealed(packet_sha256=packet['sha256'], received_at=now.isoformat(), answer=answer)
+            paper._write(folder/group/'receipt.json',receipt,exclusive=True)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            daily.log(f'{day} 三组研究 {group} 未封存：{type(exc).__name__}')
+
+
 def run(job, now):
     day, clock = str(now.date()), now.strftime('%H:%M')
+    failed = None
+    if paths.core_only() and job in ('audit','report'):
+        from . import day_status
+        if (job == 'audit' and clock >= '21:30') or (job == 'report' and clock >= '22:15'):
+            try:
+                day_status.run(job, now.astimezone())
+            finally:
+                night_sync(job, now)
+        return
     if job == 'report':
         target = now.date()
         while exchange_calendar.is_session(target) is False:
@@ -813,17 +922,19 @@ def run(job, now):
     if job == 'weekly':
         if now.weekday() < 5:
             return
-        from . import checkup, position_study
+        from . import checkup, position_study, resource_guard
         failures = []
         try:
-            checkup.main(daily.log)
+            with resource_guard.heavy('weekly'):
+                checkup.main(daily.log)
             daily.write_doc_pages()
         except Exception as exc:
             failures.append(f'体检和规则 {exc}')
         try:
             if not (paths.DATA/'position_study'/'registration.json').is_file():
                 raise ValueError('仓位退出实验原登记缺失')
-            position_study.main([])
+            with resource_guard.heavy('weekly'):
+                position_study.main([])
         except Exception as exc:
             failures.append(f'仓位实验 {exc}')
         run('report',now)
@@ -845,15 +956,29 @@ def run(job, now):
         try:
             _call('ashare','reveal')
         finally:
-            if paths.research_jobs():
+            if not paths.core_only() and paths.research_jobs():
                 _call('ashare.premarket')
+        return 'ok', '盘前流程完成'
     elif job == 'noon' and '11:35' <= clock < '13:00':
         _note(day,'noon')
     elif job == 'close' and '15:40' <= clock < '20:45':
         _note(day,'close')
         if session is True:
-            from . import ai_relay
+            from . import ai_relay, daily_picks
             daily.log(f'{day} AI 收盘分析：{ai_relay.scheduled_close(day)}')
+            try:
+                daily.log(f'{day} AI 每日精选：{daily_picks.scheduled(day)}')
+            except (OSError, ValueError, KeyError) as exc:
+                # 傍晚首轮日线常未到齐，留给 19 点那轮；精选出错不能拦住收评和补推。
+                daily.log(f'{day} AI 每日精选未生成：{exc}')
+                failed = exc if clock >= '19:00' else None
+            if (paths.DATA/'online_repack.pending').exists():
+                online.retry_pending(daily.log)
+            if clock >= '19:00' and (paths.HOME/'selection_study_enabled').is_file():
+                try:
+                    _selection_round(day)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    daily.log(f'{day} 三组研究未就绪：{type(exc).__name__}')
     elif job == 'audit' and clock >= '21:30':
         issues = _audit(day,True)
         if issues:
@@ -862,6 +987,8 @@ def run(job, now):
         return
     if job in ('noon','close') and paths.PUSH_ENABLED and (paths.DATA/'online_repack.pending').exists():
         raise ValueError('点评已写入，线上页仍待补推')
+    if failed:
+        raise ValueError(f'每日精选未生成：{failed}')
     daily.log(f'{day} {job} 完成')
 
 
@@ -877,9 +1004,9 @@ def main():
         run_status.record('automation','error',str(exc))
         daily.log(f'{job} 自动任务失败 {exc}')
         raise
-    if job == 'window':
-        status, detail = result or ('skip', '休市，跳过')
-        run_status.record('automation',status,'window ' + detail)
+    if job in ('window','morning'):
+        status, detail = result or ('skip', '休市或不在执行时段，跳过')
+        run_status.record('automation',status,job + ' ' + detail)
     elif job != 'report':
         run_status.record('automation','ok',job)
 

@@ -20,15 +20,16 @@ import re
 import secrets
 import socket
 import subprocess
+from contextlib import contextmanager
 from datetime import datetime
 from time import monotonic
 
-from . import live, paths, run_status
+from . import assets, live, paths, run_status, web
 
 REPO = 'https://github.com/DogRanchKiller/ashare-live.git'   # 可用环境变量 ASHARE_SITE_REPO 换一个
 ITER = 600_000
 MIN_LEN = 8
-CHANNELS = ('复盘', '历史', '体检', '规则', '模拟', '因子', '发现', '个股分析')
+CHANNELS = ('复盘', '每日精选', '历史', '体检', '规则', '模拟', '因子', '发现', '个股分析') + web.HUBS
 RESEARCH_CHANNELS = ('决策','AI研究','事后复盘')
 DETAIL_GROUPS = 32
 DETAIL_START = '<script type="application/json" id="detail-changes" data-split>'
@@ -242,11 +243,44 @@ def _stock_parts(html, groups):
     return head + marker, data, end + tail
 
 
+def _market_data(content):
+    raw = content.partition('id="discover-data">')[2].partition('</script>')[0]
+    return json.loads(raw) if raw else {}
+
+
+def _market_days(data):
+    return sorted(day for day, quote in data.get('market', {}).items() if quote.get('rows'))
+
+
+def _split_market(data, groups, add, tags):
+    """研究日按需还原。首日筛选依赖前几天的涨跌标记、资金和四榜记录。"""
+    from . import web_discover
+
+    days = _market_days(data)
+    market = data['market']
+    current = market[days[-1]]['rows']
+    compact = lambda obj: json.dumps(obj, ensure_ascii=False, separators=(',', ':'))
+    add('directory', compact({'day': days[-1], 'rows': {c: r[:4] for c, r in current.items()}}))
+    for i, day in enumerate(days[:-1]):
+        m = market[day]
+        rows = m.pop('rows')
+        name = f'market-{i}'
+        add(name, compact({'day': day, 'rows': rows}))
+        m['archive'] = [name, tags[name]]
+        m['trail'] = {c: r[5:7] for c, r in rows.items()}
+        # 个股的逐日趋势只需同一代码的历史行。
+        for code, row in rows.items():
+            group = groups[int(code[2:]) % DETAIL_GROUPS]
+            group.setdefault('past', {}).setdefault(day, {})[code] = row
+    html = web_discover.page({**data, 'changes': {}, 'candles': {}})
+    return html.partition(DETAIL_START)[0], html.partition('id="detail-candles">')[2].partition('</script>')[2]
+
+
 def site_files(data: dict, pages: dict | None, key: bytes, salt: str, iterations: int) -> dict:
     def box(obj, compress=False):
         plain = json.dumps(obj, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
         header = {'v': 1, 'salt': salt, 'iter': iterations}
-        if compress:
+        if compress or len(plain) > 4096:
             plain = gzip.compress(plain, mtime=0)
             header['z'] = 'gzip'
         return {**header, **seal(key, plain)}
@@ -254,23 +288,32 @@ def site_files(data: dict, pages: dict | None, key: bytes, salt: str, iterations
     index = live.page(online=True)
     # data.json 里带上页面的版本号：开着的旧页面比对后自己重新载入换新（live-boot.js 的 upgrade）
     shell = live.shell(index)
+    files = {'index.html': index, '.nojekyll': ''}
     boxes = {'data.json': box({**data, 'shell': shell} if shell else data)}
     if pages:
-        # 旧外壳还会读整包。分栏不带全站版号，只有内容或密钥变化才换校验码。
-        boxes['pages.json'] = box({'v': data['pages_v'], 'pages': pages}, compress=True)
+        files['brief-worker.js'] = assets.text('brief-worker.js').replace('__SHELL__', shell)
+        # 新旧外壳共用同一组可到达的链接，整包保留未拆分的个股数据。
+        routes = dict(web.PAGES)
+        available = {routes.get(k, k+'.html') for k in pages} | {'盘中.html'}
+        if data.get('recoveredDay') and '事后复盘' in pages:
+            available.add(data['recoveredDay']+'-事后复盘.html')
+        channels = {k: web.shared_hub(v, available) if k in web.HUBS else v for k,v in pages.items()}
+        boxes['pages.json'] = box({'v': data['pages_v'], 'pages': channels}, compress=True)
         tags = {}
         def add(name, content):
             part = box({'pages': {name: content}}, compress=True)
             boxes[f'page-{name}.json'] = part
             tags[name] = part['tag']
 
-        channels = dict(pages)
-        for name in CHANNELS+RESEARCH_CHANNELS:
+        for name in CHANNELS + RESEARCH_CHANNELS:
             if name not in channels:
                 continue
             content = channels[name]
             if name == '发现' and DETAIL_START in content:
                 head, tail, summaries, groups = _discover_parts(content)
+                market = _market_data(head)
+                if _market_days(market):
+                    head, tail = _split_market(market, groups, add, tags)
                 stock = _stock_parts(channels.get('个股分析', ''), groups)
                 checks = []
                 for i, group in enumerate(groups):
@@ -286,8 +329,12 @@ def site_files(data: dict, pages: dict | None, key: bytes, salt: str, iterations
                     raw = json.dumps(report, ensure_ascii=False, separators=(',', ':'))
                     channels['个股分析'] = start + raw.replace('<', '\\u003c') + end
             add(name, content)
-        boxes['pages-index.json'] = box({'v': data['pages_v'], 'tags': tags})
-    return {'index.html': index, '.nojekyll': '', **{name: json.dumps(b) + '\n' for name, b in boxes.items()}}
+        home = dict(data, shell=shell)
+        if data.get('brief'):
+            home['brief'] = {k: data['brief'].get(k) for k in ('up', 'down', 'target')}
+            home['briefTag'] = boxes['data.json']['tag']
+        boxes['pages-index.json'] = box({'v': data['pages_v'], 'tags': tags, 'home': home})
+    return {**files, **{name: json.dumps(b) + '\n' for name, b in boxes.items()}}
 
 
 def _digest(text):
@@ -322,9 +369,10 @@ def _verify_files(commit, hashes, *, repo=None):
 
 
 def _retired(files):
-    managed = {f'page-{k}.json' for k in CHANNELS+RESEARCH_CHANNELS}
+    managed = {f'page-{k}.json' for k in CHANNELS + RESEARCH_CHANNELS} | {'page-directory.json', 'pages.json'}
     tracked = _git('ls-tree','-z','--name-only','HEAD',check=False).stdout.split('\0')
-    return [n for n in tracked if n not in files and (n in managed or re.fullmatch(r'page-detail-[0-9]+\.json',n))]
+    return [n for n in tracked if n not in files and
+            (n in managed or re.fullmatch(r'page-(?:detail|market)-[0-9]+\.json',n))]
 
 
 def check_receipt(day, feed):
@@ -335,6 +383,12 @@ def check_receipt(day, feed):
         proof = json.loads((paths.DATA/'online_receipt.json').read_bytes())
         data, pages = daily._live_payload()
         channels = CHANNELS + (RESEARCH_CHANNELS if data.get('recoveredDay') else ())
+        if paths.core_only():
+            channels = tuple(k for k in CHANNELS + RESEARCH_CHANNELS
+                             if k in pages or k not in ('因子','发现','AI研究','事后复盘','决策'))
+        # 旧批次尚未生成每日精选，已有该栏目的批次仍逐项核对回执。
+        if '每日精选' not in pages:
+            channels = tuple(k for k in channels if k != '每日精选')
         if set(pages) != set(channels):
             return False, '公开栏目不齐'
         current = _inputs(data,pages)
@@ -348,9 +402,13 @@ def check_receipt(day, feed):
             return False, '共享栏目已变化，需重打包'
         if proof['pages'] == current['pages'] and proof['pages_v'] != data['pages_v']:
             return False, '栏目版本不符'
-        files = {'.nojekyll','index.html','data.json','pages.json','pages-index.json',*(f'page-{k}.json' for k in channels)}
-        if DETAIL_START in pages['发现']:
+        files = {'.nojekyll','index.html','brief-worker.js','data.json','pages.json','pages-index.json',*(f'page-{k}.json' for k in channels)}
+        if DETAIL_START in pages.get('发现', ''):
             files.update(f'page-detail-{i}.json' for i in range(DETAIL_GROUPS))
+            days = _market_days(_market_data(pages['发现']))
+            if days:
+                files.add('page-directory.json')
+                files.update(f'page-market-{i}.json' for i in range(len(days)-1))
         if set(proof['files']) != files or not proof['pages_v'] or set(proof['pages']) != set(channels):
             return False, '回执不完整'
         _check_remote(_git,_remote())
@@ -373,7 +431,70 @@ def check_receipt(day, feed):
         return False, '缺可核对的推送回执或批次文件'
 
 
-def publish(data: dict, log, pages: dict | None = None) -> bool:
+@contextmanager
+def _site_writer():
+    if not paths.core_only():
+        yield
+        return
+    with (paths.HOME/'site-publish.lock').open('a+b') as lock:
+        if os.name == 'nt':
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def _delivered(local, *, resuming):
+    tracked = 'refs/remotes/origin/main'
+    remote = _git('rev-parse', '--verify', '--quiet', tracked, check=False).stdout.strip()
+    if resuming and local != remote:
+        # 远端可能已经接收，但本地跟踪分支尚未更新。
+        _git('fetch', '-q', 'origin')
+        remote = _git('rev-parse', '--verify', '--quiet', tracked, check=False).stdout.strip()
+    return local == remote
+
+
+def retry_committed(day, log):
+    """业务不可读时只补推已核对的当日提交，不读取未提交内容。"""
+    from .daily import _write_text
+    if not paths.PUSH_ENABLED or not paths.SITE_KEY.is_file():
+        return False
+    pending = paths.DATA/'online_repack.pending'
+    try:
+        with _site_writer():
+            stamp = pending.stat()
+            proof = json.loads(pending.read_bytes())
+            if proof['day'] != day or not proof['pages_v'] or not proof['pages']:
+                raise ValueError('待推批次非当日完整页面')
+            if not paths.enabled('research_pages') and set(RESEARCH_CHANNELS).intersection(proof['pages']):
+                raise ValueError('待推批次包含已关闭的研究栏目')
+            files = proof['files']
+            required = {'.nojekyll','index.html','brief-worker.js','pages.json','data.json','pages-index.json',
+                        *(f'page-{name}.json' for name in proof['pages'])}
+            if not required.issubset(files):
+                raise ValueError('待推批次文件不齐')
+            _check_remote(_git, _remote())
+            commit = _git('rev-parse', 'refs/heads/main').stdout.strip()
+            if proof.get('commit', commit) != commit:
+                raise ValueError('待推版本与本地提交不符')
+            _verify_files(commit, files)
+            if not _delivered(commit, resuming=True):
+                _git('push', '--porcelain', '-q', 'origin', f'{commit}:refs/heads/main')
+            latest = pending.stat()
+            if not os.path.samestat(latest, stamp) or latest.st_mtime_ns != stamp.st_mtime_ns:
+                raise ValueError('补推期间待推批次已更新')
+            proof.update(commit=commit, at=datetime.now().isoformat(timespec='seconds'))
+            _write_text(json.dumps(proof,ensure_ascii=False), paths.DATA/'online_receipt.json')
+            pending.unlink()
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        return _finished(log, 'error', f'线上页已提交批次补推失败：{exc}')
+    return _finished(log, 'ok', '线上页已提交批次已核对送达')
+
+
+def publish(data: dict, log, pages: dict | None = None, *, only_changed=False) -> bool:
     """加密写进仓库副本，提交并推送。没设密码就不发；出错只记日志，不抛出。返回是否推送成功。
 
     pages：栏目名 → 整页 HTML，同一把钥匙加密分栏和索引，保留旧版整包。
@@ -383,7 +504,16 @@ def publish(data: dict, log, pages: dict | None = None) -> bool:
     if not paths.SITE_KEY.exists():
         return _finished(log, 'skip', '线上页没设密码，没有更新（设密码：python -m ashare password）')
     try:
+        with _site_writer():
+            return _publish(data, log, pages, only_changed)
+    except OSError as exc:
+        return _finished(log, 'error', f'线上页发布锁未取得：{exc}')
+
+
+def _publish(data, log, pages, only_changed):
+    try:
         pending = paths.DATA/'online_repack.pending'
+        resuming = only_changed and pending.is_file()
         pending.touch()
         k = json.loads(paths.SITE_KEY.read_text(encoding='utf-8'))
         key = base64.b64decode(k['key'])
@@ -402,17 +532,31 @@ def publish(data: dict, log, pages: dict | None = None) -> bool:
             _git('rm','--ignore-unmatch','--',*retired)
         _git('add', '--', *files)
         _check_index(_git, set(files).union(retired))
-        if _git('diff', '--cached', '--quiet', check=False).returncode:
+        changed = _git('diff', '--cached', '--quiet', check=False).returncode
+        if changed:
             _git('commit', '-q', '-m', f'更新 {datetime.now():%m-%d %H:%M}')
         from .daily import _write_text
         proof = _inputs(data,pages or {})
         proof['files'] = {name:_digest(body) for name,body in files.items()}
+        if only_changed:
+            proof['commit'] = _git('rev-parse', 'refs/heads/main').stdout.strip()
         _write_text(json.dumps(proof,ensure_ascii=False),pending)
-        commit = _push(receipt=True)
+        reused = only_changed and not changed and _delivered(proof['commit'], resuming=resuming)
+        commit = proof['commit'] if reused else _push(receipt=True)
         _verify_files(commit,proof['files'])
-        proof.update(commit=commit,at=datetime.now().isoformat(timespec='seconds'))
-        _write_text(json.dumps(proof,ensure_ascii=False),paths.DATA/'online_receipt.json')
+        receipt = paths.DATA/'online_receipt.json'
+        proof['commit'] = commit
+        if reused and receipt.is_file():
+            from .automation import _read
+            previous = _read(receipt)
+            if all(previous.get(k) == v for k,v in proof.items()):
+                pending.unlink(missing_ok=True)
+                return True
+        proof['at'] = datetime.now().isoformat(timespec='seconds')
+        _write_text(json.dumps(proof,ensure_ascii=False),receipt)
         pending.unlink(missing_ok=True)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         return _finished(log, 'error', f'线上页没更新成功：{exc}')
+    if reused:
+        return _finished(log, 'ok', '线上页内容未变，已核对提交，无需推送')
     return _finished(log, 'ok', '线上页已推送' + (f'：{url()}' if url() else ''))

@@ -303,14 +303,17 @@ function autoRun(k, now = Date.now()) {
 }
 
 // 每 5 秒看一眼到没到点：电脑睡眠、标签页切到后台再回来都能接上；后台时不取
-function tick() {
+function tick(event) {
   lockButton();
+  const resumed = event?.type === 'visibilitychange' && !document.hidden;
+  if (CFG.online && resumed) S.shownAt = Date.now();
   if (document.hidden || !S.ready) return;
   if (upgrade()) return;          // 线上页正在换新版（live-boot.js）：这一轮不再取数
   const now = Date.now(), clock = bj(now), marketOpen = Object.keys(LOADERS).some(k => S[k].day === clock.day);
   if (S.book) bookBox();
   const minute = Math.floor(now / MIN);
   if (minute !== S.statusMinute) { S.statusMinute = minute; statusBox(); S.watch?.render(); briefView(); }
+  else if (S.quotes.at && ['am', 'pm'].includes(phase(clock))) quoteStatus();
   if (marketOpen && ['am','pm'].includes(phase(clock))) {
     for (const k in LOADERS) {
       const s = S[k];
@@ -319,7 +322,9 @@ function tick() {
     }
   }
   for (const k in LOADERS) if (S[k].next) autoRun(k, now);
-  if (CFG.online && S.key && Date.now() - S.dataAt > dataEvery(Date.now())) reloadData();
+  // 切回前台优先核对已发布的栏目索引，行情仍由 autoRun 按各自的时间表采集。
+  const resume = resumed && ['am', 'pm'].includes(phase(clock));
+  if (CFG.online && S.key && now - S.dataAt > (resume ? MIN : dataEvery(now))) reloadData();
 }
 
 // 线上版多久重取一次 data.json：平时 5 分钟；周一到周五 9:25–9:35（电脑推竞价表）每分钟一次。

@@ -29,13 +29,13 @@ def archive(tmp_path, monkeypatch):
         target = folder/'answers'/f'{name}.json'
         paper._write(target, [row])
         digest = paper._digest(target)
-        paper._write(folder/'receipts'/f'{name}.json', dict(at=DAY+'T21:10+08:00',
+        paper._write(folder/'receipts'/f'{name}.json', dict(at=DAY+('T21:20' if role=='challenge' else 'T21:10')+'+08:00',
                      seal=paper._digest(folder/'seal.json'), answer=digest))
-        call = dict(attempt=1, started_at=DAY+'T21:08+08:00', model='private-'+name, returned='private-'+name,
+        call = dict(attempt=1, started_at=DAY+('T21:18' if role=='challenge' else 'T21:08')+'+08:00', model='private-'+name, returned='private-'+name,
                     version='private-v1', actual_model='private-backend-'+name, ms=123,
                     response_id='private-id-'+name, context_id='private-session-'+name)
         paper._write(tmp_path/'ai-runs'/DAY/f'{name}.receipt.json', dict(
-            call, trial=False, at=DAY+'T21:09+08:00', input_sha256=paper._digest(folder/f'{role}.json'),
+            call, trial=False, at=DAY+('T21:19' if role=='challenge' else 'T21:09')+'+08:00', input_sha256=paper._digest(folder/f'{role}.json'),
             output_sha256=digest, calls=[dict(call, cost_fen=2)], cost=2, other='private-field',
             reviewer=name, role=role, seal_sha256=paper._digest(folder/'seal.json'),
             quality=dict(accepted_rows=1, corrected=False, estimates=int(name!='Maple'))))
@@ -103,13 +103,23 @@ def corrected(archive):
         path = folder/f'{name}.receipt.json'
         proof = paper._read(path)
         last = {key:proof[key] for key in ('model','returned','actual_model','version','response_id','context_id')}
-        last.update(attempt=2, started_at=DAY+'T21:08+08:00', ms=23, cost_fen=1)
-        first = dict(last, attempt=1, started_at=DAY+'T21:07+08:00', ms=100,
+        last.update(attempt=2, started_at=proof['started_at'], ms=23, cost_fen=1)
+        first = dict(last, attempt=1, started_at=DAY+('T21:17' if name=='Maple' else 'T21:07')+'+08:00', ms=100,
                      response_id='first-'+name, context_id='context-'+name)
         proof.update(attempt=2, started_at=last['started_at'], calls=[first, last],
                      quality=dict(accepted_rows=1, corrected=True, estimates=int(name!='Maple')))
         paper._write(path, proof)
     return folder
+
+
+def test_challenge_first_attempt_must_follow_both_submissions(corrected):
+    path = corrected/'Maple.receipt.json'
+    proof = paper._read(path)
+    proof['calls'][0]['started_at'] = DAY+'T21:09+08:00'
+    paper._write(path,proof)
+    report = study_models.build(DAY)
+    assert not report['independent'] and not report['reviewed']
+    assert any('未核齐独立答卷' in issue for issue in report['gaps'])
 
 
 def test_first_calls_cannot_share_identity_before_distinct_corrections(corrected):

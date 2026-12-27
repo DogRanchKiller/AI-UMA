@@ -1,9 +1,66 @@
-"""隔离样例的确定性问答。会话上下文随页面传入，长期偏好另行确认。"""
+"""样例问答及正式私站的匿名行情解读。"""
+from datetime import date
 from math import isclose, isfinite
 import re
 from statistics import fmean
+from time import monotonic
 
 from . import ai_relay
+
+
+def desk_reading(data, tape, code, topic, now):
+    """仅外发服务端公开行情的数字和日期。原问、股票身份和账户均留在私站。"""
+    topics = {'trend':'解释采样走势与区间', 'flow':'对照收盘涨跌和资金净额',
+              'volume':'分析成交均价与量价关系'}
+    topic, _, follow = topic.partition('/')
+    if topic not in topics or follow not in ('', 'limits'):
+        raise ValueError('未知行情主题')
+    packet, sources = {}, []
+    close = data['summary'].get(code)
+    day = date.fromisoformat(data['marketDay'])
+    if close and (day < now.date() or day == now.date() and now.hour >= 15):
+        pct, flow = close[2:4]
+        if all(x is None or type(x) in (int,float) and isfinite(x) for x in (pct,flow)) and (pct,flow) != (None,None):
+            packet['收盘简报'] = dict(日期=str(day), 涨跌幅百分比=pct, 净额元=flow)
+            sources.append(f'{day} 收盘简报' + ('（净额缺失）' if flow is None else ''))
+    points = tape['rows'][code]
+    if points:
+        prices = [r[2] for r in points]
+        last = points[-1]
+        packet['腾讯分时'] = dict(日期=tape['day'], 起点=points[0][1], 截至=last[1], 采样数=len(points),
+                                 首价=prices[0], 最低=min(prices), 最高=max(prices), 末价=last[2],
+                                 昨收=tape['refs'].get(code), 累计成交手=last[4], 累计成交元=last[5])
+        sources.append(f"腾讯分时 {tape['day']} {last[1]}（{len(points)} 点）")
+    else:
+        sources.append('缺分时')
+    if '收盘简报' not in packet:
+        sources.append('缺收盘简报')
+    if tape['day'] < str(now.date()) or tape['phase']=='盘中' and (not points or points[-1][1]<now.strftime('%H:%M')):
+        sources.append('历史采样，非实时')
+    reply = dict(source=' · '.join(sources), at=now.isoformat(timespec='seconds'))
+    if topic=='volume' and not points:
+        return dict(reply, error='缺少可核对的成交量和均价。')
+    if not packet or topic=='flow' and packet.get('收盘简报',{}).get('净额元') is None:
+        return dict(reply, error='缺少可核对的资金净额。' if topic=='flow' else '缺少可核对的行情。')
+    task = topics[topic]+('，重点复核这一判断的反证和需要补充的资料' if follow else '')
+    instruction = (task+'。只解释给定历史样本，分时为抽样，成交量单位手，每手100股。'
+                   '分开不同日期，缺失不补，不推断原因或后市，不作买卖建议。返回 JSON 对象，'
+                   '仅含“解读”和“局限”两个字段，各写一句简短中文，前者引用事实，后者指出证据缺口。')
+    call = {}
+    started = monotonic()
+    try:
+        call['model'] = ai_relay.settings()['model']
+        answer = ai_relay._ask(instruction, packet, timeout=20, receipt=call)
+        if (not isinstance(answer,dict) or set(answer) != {'解读','局限'} or
+                not all(isinstance(s,str) and 0 < len(s.strip()) <= 240 for s in answer.values())):
+            raise ValueError('解读不完整')
+        reply['text'] = answer['解读'].strip()+'\n'+answer['局限'].strip()
+    except (OSError, ValueError):
+        reply['error'] = '模型暂不可用或答复不完整。'
+    reply['receipt'] = {k:call.get(k) for k in ('returned','actual_model','version','total_tokens','cost_fen')}
+    reply['receipt'].update(ms=round((monotonic()-started)*1000),
+                            digest=call.get('trace',{}).get('response_sha256'))
+    return reply
 
 
 def interpret(data, request):

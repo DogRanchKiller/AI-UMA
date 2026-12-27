@@ -4,7 +4,7 @@ const briefView = (() => {
   const root = $('brief'), box = $('brief-groups'), more = $('brief-more');
   const labels = Object.fromEntries(LISTS), events = new Map(), bids = new Map();
   const review = briefReview(stockLink);
-  let kind = 'short', source, day, expanded = false, lastAlert = '', lastQuote = 0;
+  let kind = 'short', source, day, expanded = false, lastAlert = '', lastQuote = 0, lastBreadth = '';
 
   function basis(row) {
     const x = row.basis[0];
@@ -58,6 +58,20 @@ const briefView = (() => {
     $('brief-count').textContent = missing ? (kind === 'short' ? '涨停池缺失，短线名单待核' : '缺少同日个股资料，暂不能筛选') :
       `${items.length} 个行业 · ${n} 只　${coverage}`;
     $('brief-rule').textContent = `${rules[kind]}。${kind === 'value' ? `可核利润及同比 ${c.reports} 只，其中 ${c.both} 只有市盈率。` : ''}${b.fallback ? '行业含补充资料。' : ''}仅供观察，效果待验证。`;
+    const audit = $('brief-value'), v = b.valueReview;
+    audit.hidden = kind !== 'value' || !v || missing;
+    if (!audit.hidden) {
+      const origin = v.quoted === c.pe ? '腾讯市盈率' : '筛选用市盈率';
+      $('brief-count').textContent = `${items.length} 个行业 · ${n} 只　${origin} ${c.pe}/${c.total} 只`;
+      const coverage = (v.quoted === c.pe ? '' : `其中腾讯报价 ${v.quoted} 只。`) +
+        (v.extra ? `另有 ${v.extra} 只可在个股页查滚动估算。` : '暂无额外滚动估算。');
+      audit.innerHTML = `<p class="note">${coverage}</p>` + (v.previous ?
+        `<details><summary>较 ${esc(v.previous.slice(5))} 新列 ${v.added} 只，未列 ${v.removed} 只</summary>` +
+        `<p class="note">两日均入选 ${v.retained} 只。全主板有同比的股票中，${v.switched} 只切换利润口径，其中 ${v.flips} 只同比反号。缺资料时无法判断条件是否改变。</p>` +
+        v.changes.map(r => `<div class="brief-stock"><b>${esc(r.name)} <small>${esc(r.code.slice(2))}</small></b>` +
+          `<span>${esc(r.state)}</span><p>${esc(r.reason)}</p></div>`).join('') + '</details>' :
+        '<p class="note">上个交易日资料待核，暂不比较进出。</p>');
+    }
     box.hidden = !items.length;
     box.innerHTML = items.map((g, i) => {
       const s = b.comparison?.sectors[g.industry];
@@ -236,6 +250,11 @@ const briefView = (() => {
 
   function render() {
     const b = S.data?.brief;
+    if (S.data?.briefTag && $('brief-sync').hidden) {
+      // 交易时段即使停在总览也要记录竞价和盘中变化。
+      const now = bj(Date.now());
+      if (viewName() === '盘中' || (now.day === b.target && now.min >= 565 && now.min <= 900)) loadBrief(S.data);
+    }
     root.hidden = !b || b.day !== S.data.day;
     if (root.hidden) { $('brief-title').textContent = '盘中'; return; }
     const now = bj(Date.now()), p = phase(now), q = S.quotes, session = bookSession(Date.now());
@@ -256,6 +275,10 @@ const briefView = (() => {
       day > b.day && (!b.target || day >= b.target) ? '收盘回看' : '收盘简报';
     $('brief-title').textContent = headline;
     const live = new Map(), scope = new Set([...allRows().map(r => r.code), ...(S.watch?.codes || [])]);
+    const mine = personalStocks(b.day, b.bookDates), tags = new Map(mine.tags);
+    for (const r of allRows()) if (!tags.has(r.code)) tags.set(r.code, '四榜');
+    if (mine.warnings.length) tags.set('', mine.warnings.join('；'));
+    briefChanges(b, tags, labels);
     if (target && now.min >= 565) {
       for (const [code, pct] of Object.entries(b.auction)) bids.set(code, pct);
       if (!q.error && q.day === day && q.at <= Date.now() && q.at >= lastQuote && q.data && (fresh() || !allRows().length)) {
@@ -271,7 +294,20 @@ const briefView = (() => {
     const items = b.groups[kind], rows = items.flatMap(g => g.rows), count = rows.length;
     const saved = rows.filter(r => bids.has(r.code)), valid = rows.filter(r => live.has(r.code));
     const last = own(b.day), num = x => Number.isFinite(x) ? x : '—';
-    let lead = `上涨 ${num(b.up)} 家，下跌 ${num(b.down)} 家，涨停 ${num(last?.zt)} 家。`;
+    const breadth = $('breadth');
+    breadth.hidden = target && (pre || active || p === 'lunch');
+    if (!breadth.hidden) {
+      const split = Number.isFinite(b.up) && Number.isFinite(b.down) && b.up + b.down > 0;
+      const stats = [['上涨', b.up, 'up'], ['下跌', b.down, 'down'], ['涨停', last?.zt, '']];
+      const html = `<div class="breadth-label">${md(b.day)} 收盘 · 家数</div><div class="breadth-counts">` +
+        stats.map(([label, n, color]) => `<div>${label}<strong class="${color}">${num(n).toLocaleString('zh-CN')}</strong></div>`).join('') + '</div>' +
+        (split ? `<div class="breadth-bar" aria-hidden="true"><i style="width:${100 * b.up / (b.up + b.down)}%"></i></div>` : '') +
+        `<dl class="breadth-detail"><div><dt>炸板</dt><dd>${num(last?.zb)} 家</dd></div>` +
+        `<div><dt>炸板率</dt><dd>${Number.isFinite(last?.zb_rate) ? (100 * last.zb_rate).toFixed(1) + '%' : '—'}</dd></div>` +
+        `<div><dt>跌停</dt><dd>${num(last?.dt)} 家</dd></div></dl>`;
+      if (lastBreadth !== html) { breadth.innerHTML = html; lastBreadth = html; }
+    }
+    let lead = '';
     if (pre) lead = saved.length ? `竞价可比 ${saved.length}/${count} 只，${saved.filter(r => bids.get(r.code) > 0).length} 只高开。` : '等待今天的有效竞价，先看上次收盘依据。';
     else if (active) {
       const tracked = rows.filter(r => scope.has(r.code)).length;
@@ -281,7 +317,7 @@ const briefView = (() => {
         (tracked > valid.length ? `${tracked - valid.length} 只缺档或待核。` : '') + (saved.length ? `竞价可比 ${saved.length} 只。` : '');
     }
     else if (target) lead = p === 'lunch' ? '午休中，13:00 继续跟踪。' : '今日已收盘，等待新的收盘简报。';
-    else if (b.target && day < b.target) lead += ` ${md(b.target)} 看竞价。`;
+    else if (b.target && day < b.target) lead = `${md(b.target)} 看竞价`;
     $('brief-lead').textContent = lead;
     for (const el of box.querySelectorAll('[data-sector]')) {
       const group = items[+el.dataset.sector], members = group.rows;

@@ -5,7 +5,8 @@ import pytest
 from ashare import wealth_admission as gate, wealth_gold
 
 
-def test_one_approval_only_and_sticky_stop():
+@pytest.fixture
+def approved_gold():
     gold = next(r for r in gate.catalog() if r['asset']=='黄金ETF')
     at = '2026-12-17T10:00:00'
     key = [gold['method'],gold['version'],'sample','sh518880']
@@ -18,7 +19,11 @@ def test_one_approval_only_and_sticky_stop():
     card = dict(day=at[:10], account='sample', code='sh518880', at=at, until='2026-12-17T10:01:00',
                 ledger=2, reconciliation='已核对', net=100000, positions={'other':100}, action='首选',
                 qty=100, valuation={'maximum':.0999})
-    args = dict(checks=checks, grant=grant, batch=batch, card=card)
+    return gold, at, dict(checks=checks, grant=grant, batch=batch, card=card)
+
+
+def test_one_approval_only_and_sticky_stop(approved_gold):
+    gold, at, args = approved_gold
     approved = gate.assess(gold, at, **args)
     assert approved['qty']==100 and approved['status']=='限定使用'
     for field, change in [('grant',dict(new_asset=False)), ('grant',dict(budget=99999)),
@@ -30,9 +35,29 @@ def test_one_approval_only_and_sticky_stop():
         assert stopped['status']=='停用' and stopped['risk']['positions']=={'other':100}
         assert gate.assess(gold,at,history=[approved,stopped],**args)['qty']==0
     for field in ('account','code'):
-        assert gate.assess(gold,at,**{**args,'card':dict(card,**{field:'other'})})['qty']==0
+        assert gate.assess(gold,at,**{**args,'card':dict(args['card'],**{field:'other'})})['qty']==0
     assert gate.assess(dict(gold,version='new'),at,**args)['qty']==0
-    assert gate.assess(gold,at,history=[stopped],**{**args,'grant':dict(grant,id='B')})['qty']==100
+    assert gate.assess(gold,at,history=[stopped],**{**args,'grant':dict(args['grant'],id='B')})['qty']==100
+
+
+def test_personal_scope_is_separate_from_method_grant(approved_gold):
+    gold, at, args = approved_gold
+
+    def review(asset, code, name, **extra):
+        rule = dict(gold, asset=asset, codes=[code])
+        key = [rule['method'], rule['version'], 'personal', code]
+        return gate.assess(rule, at, grant=dict(args['grant'], key=key), batch=args['batch'],
+            checks=dict(args['checks'], key=key, name=name, verified=True),
+            card=dict(args['card'], account='personal', code=code, valuation={'maximum':.10}, **extra))
+
+    assert review('主板非ST', 'sh600001', '样例银行')['qty'] == 100
+    assert review('主板非ST', 'sh600001', '样例银行', risk_state={'paused':True})['qty'] == 0
+    for name in ('＊ＳＴ样例', 'ST样例', '退市样例', ''):
+        assert review('主板非ST', 'sh600001', name)['reasons'] == ['主板身份不符']
+    for code in ('sh510300', 'sz159915', 'sh518880', 'sh513100', 'sh511010', 'sz123001'):
+        result = review('国内股票型ETF', code, '样例')
+        assert result['qty'] == 0 and result['reasons'] == ['个人参与品种未核准']
+    assert review('黄金ETF', 'sh518880', '黄金')['qty'] == 0
 
 
 def test_forward_excludes_future_and_other_versions():
@@ -42,6 +67,22 @@ def test_forward_excludes_future_and_other_versions():
     result = gate.assess(rule,'2026-12-17T11:00:00',samples=[sample,dict(sample,version='other',net=20),
                          dict(sample,day='2026-12-16',exit='2026-12-17')])
     assert result['forward']['units']==1 and not result['qty']
+
+
+def test_only_eligible_personal_securities_and_bound_strategy_receipts():
+    assert gate.personal_eligible('sz003001',dict(name='样例银行'))
+    for code in ('sh688001','bj920015','sz300001','sz301200','sh６００００１','sh510880','sz123001'):
+        assert not gate.personal_eligible(code,dict(name='样例',verified=True))
+    assert not gate.personal_eligible('sh600001',dict(name='样例',type='黄金ETF',weights={'sz000001':10000}))
+    at='2026-12-17T10:00:00'
+    entry=dict(key=['方法','v1','personal','sh600001'],status='限定使用',reasons=[],approval='a',
+               action='加仓',ledger=1,at='2026-12-17T01:59:00+00:00',expires='2026-12-17T10:01:00+08:00',
+               grade='中性',budget=100000,qty=100)
+    assert gate.strategy_grade(entry,'sh600001','加仓',at,1)=='中性'
+    for patch in (dict(key=['方法','v1','sample','sh600001']),dict(approval=None),dict(ledger=2),
+                  dict(expires=at),dict(at='2026-12-16T14:00:00'),dict(action='减仓'),dict(qty=0),
+                  dict(status='观察'),dict(reasons=['待核'])):
+        assert gate.strategy_grade(entry|patch,'sh600001','加仓',at,1) is None
 
 
 def test_confirmed_sale_attribution():

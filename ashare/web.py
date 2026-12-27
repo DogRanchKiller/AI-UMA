@@ -36,6 +36,10 @@ ALIGN = {'name': 'name', 'code': 'code', 'industry': 'ind', 'first_seal': 'c', '
          'reason': 'why', 'top_concept': 'ind'}   # 其余列是数字，右对齐
 
 
+MAIN = ('今天', '持仓', '机会', '成绩')
+# 路由名沿用「持仓」，页面只读浏览器标记，真实账本在私人站。
+MAIN_LABELS = {'持仓': '标记的股票'}
+HUBS = MAIN + ('归档',)
 PAGES = (('复盘', '最新.html'), ('每日精选', '每日精选.html'), ('盘中', '盘中.html'), ('发现', '发现.html'), ('历史', '历史.html'),
          ('个股分析', '个股分析.html'), ('行情问答', '行情问答.html'), ('盘中跟踪', '盘中跟踪.html'), ('消息中心', '消息中心.html'),
          ('明日', '明日.html'), ('决策', '决策.html'), ('模拟', '模拟.html'), ('体检', '体检.html'),
@@ -62,37 +66,65 @@ def _e(v) -> str:
     return escape(str(v))
 
 
+def shared_hub(page, available):
+    """四入口与归档只保留目标包内实际提供的链接。"""
+    return re.sub(r'<a [^>]*href="([^"#]+\.html)[^"]*"[^>]*>.*?</a>',
+                  lambda m: m[0] if m[1] in available else '', page)
+
+
 def copy_page(page, available):
     """日期版可能保留旧导航，只去掉同步目录不提供的入口。"""
     page = page.replace(RESEARCH_LINK, '')
+    if '今天.html' in available:
+        return shared_hub(page, available)
     head, marker, tail = page.partition('<div class="views">')
     links, end, body = tail.partition('</div>')
     if not end:
         return page
-    links = re.sub(r'<a href="([^"]+)"[^>]*>[^<]*</a>', lambda m: m[0] if m[1] in available else '', links)
+    if 'data-v="今天"' in links:
+        links = ''.join(f'<a href="{file}" data-v="{name}">{MAIN_LABELS.get(name, name)}</a>' for name,file in PAGES if file in available)
+        body = re.sub(r'<div class="shelf">.*?</div>', '', body, count=1)
+        body = re.sub(r'<div class="routes" hidden>.*?</div>', '', body, count=1)
+    else:
+        links = re.sub(r'<a href="([^"]+)"[^>]*>[^<]*</a>', lambda m: m[0] if m[1] in available else '', links)
     return head + marker + links + end + body
 
 
 def nav(current: str, online: bool = False, toc=()) -> str:
     """栏目和本页小节。宽屏是左边的侧边栏，窄屏收成顶上一条、小节放进「本页」菜单（见 NAV_SCRIPT）。
     本机直接链到 复盘/ 下的文件；线上版用 #v=栏目 在同一页里切换（见 live.py）。"""
-    items = ''.join(f'<a href="{"#v=" + name if online else href}" data-v="{name}"'
+    parent = {'复盘':'今天','盘中':'今天','历史':'成绩','体检':'成绩','规则':'成绩','模拟':'成绩','决策':'成绩',
+              '每日精选':'机会','明日':'机会','个股分析':'机会','发现':'机会'}.get(current, current)
+    def link(name):
+        href = '#v=' + name if online else name + '.html'
+        selected = ' aria-current="page"' if name == parent else ''
+        return f'<a href="{href}" data-v="{name}"{selected}>{MAIN_LABELS.get(name, name)}</a>'
+    items = ''.join(map(link, MAIN))
+    shelf = '<div class="shelf">' + link('归档') + '</div>'
+    # 旧书签和盘中外壳仍按原栏目名路由。独立入口只含四项和归档。
+    routes = ''.join(f'<a href="{"#v=" + name if online else href}" data-v="{name}"'
                     f'{" class=local" if name in LOCAL_PAGES else ""}'
                     f'{" aria-current=page" if name == current else ""}>{name}</a>'
-                    for name, href in PAGES if not (online and name in LOCAL_PAGES))
+                    for name, href in PAGES if (online and name not in LOCAL_PAGES) or
+                    (not online and current not in HUBS and (name == current or name in ('盘中','复盘','历史','明日','因子','发现','决策','个股分析'))))
+    if routes:
+        shelf += f'<div class="routes" hidden>{routes}</div>'
     side = ''
     if toc:
         links = ''.join(f'<a href="#{a}">{_e(t)}</a>' for a, t in toc)
         side = ('<button type="button" class="toc-btn" aria-expanded="false" aria-controls="side-toc">本页</button>'
                 f'<div class="side-toc" id="side-toc"><p class="side-h">本页</p>{links}</div>')
     return (f'<nav class="site" aria-label="栏目"><div class="site-in"><p class="brand">沪深主板</p>'
-            f'<p class="side-h">日常</p><div class="views">{items}</div>{side}</div></nav>\n')
+            f'<p class="side-h">日常</p><div class="views">{items}</div>{shelf}{side}</div></nav>\n')
 
 
-def _doc(title: str, body: str, script: str = '', css: str = '') -> str:
+def _doc(title: str, body: str, script: str = '', css: str = '', *, hub=False) -> str:
+    theme = HUB_CSS if hub else CSS
+    if hub or 'data-v="复盘" aria-current=page' in body:
+        theme = re.sub(r'(?m)^\.views a\[data-v="(?:每日精选|模拟)"\]\{[^}]+\}', '', theme)
     return ('<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n'
             f'{VIEWPORT}\n'
-            f'<title>{_e(title)}</title>\n{EMBED}<style>{CSS}{viz.CSS}{css}</style>\n</head>\n<body>\n{body}'
+            f'<title>{_e(title)}</title>\n{EMBED}<style>{theme}{viz.CSS}{css}</style>\n</head>\n<body>\n{body}'
             f'<script>{NAV_SCRIPT}</script>\n<script>{A11Y_SCRIPT}</script>\n'
             + (f'<script>{script}</script>\n' if script else '') + '</body>\n</html>\n')
 
@@ -1072,4 +1104,7 @@ NAV_ICONS = {
 _SVG = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'>{}</svg>"
 CSS += LIGHT_CSS + TABBAR_CSS + MAC_CSS + ''.join(
     f'.views a[data-v="{name}"]{{--ico:url("data:image/svg+xml,{quote(_SVG.format(body))}")}}\n' for name, body in NAV_ICONS.items())
+for title, icon in zip(MAIN, ('复盘', '模拟', '决策', '因子')):
+    CSS += f'.views a[data-v="{title}"]{{--ico:url("data:image/svg+xml,{quote(_SVG.format(NAV_ICONS[icon]))}")}}\n'
+HUB_CSS = CSS + assets.text('site-hubs.css')
 CSS += assets.text('site-twilight.css')

@@ -16,7 +16,6 @@ from time import monotonic
 from urllib.parse import parse_qsl, urlsplit
 
 from .assets import text
-from .wealth_media import MAX_UPLOAD
 
 
 _COOKIE = '__Host-wealth'
@@ -26,7 +25,7 @@ _TTL = 12 * 3600
 _WINDOW = 300
 _DESK = '/desk.html'
 _GET = {_DESK, '/quotes.js', '/wealth-push.webmanifest', '/wealth-push-sw.js', '/wealth-push.js', '/favicon.ico'}
-_POST = {'/office', '/book', '/media', '/statement', '/wealth-push/subscription', '/exception'}
+_POST = {'/office', '/book', '/wealth-push/subscription', '/exception'}
 _HTML = 'text/html; charset=utf-8'
 _PAGE = '''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -44,20 +43,37 @@ section{{display:flex;justify-content:space-between;align-items:center;gap:8px;p
 section button{{flex:none}}strong{{display:block;font-size:17px}}
 </style><body><main>{content}</main></body></html>'''
 _CHECK = '''<script>
-let timer;
+let timer,turn=0;
+const list=document.querySelector('main'),offline=document.createElement('main');
+offline.hidden=true;
+offline.innerHTML='<h1>暂时连不上</h1><p role="status"></p><button>重试</button>';
+document.body.append(offline);
+const hint=offline.querySelector('p'),retry=offline.querySelector('button');
+retry.onclick=()=>{hint.textContent='正在重试…';check()};
+// 切后台或离开后，在途核对作废；回到前台重新核对成功才显示设备。
+function conceal(){turn++;clearTimeout(timer);list.hidden=true}
 async function check(){
+  if(document.hidden) return conceal();
   clearTimeout(timer);
-  if(document.hidden){document.body.hidden=true;return}
+  const current=++turn;
   try {
     const res=await fetch('/session',{cache:'no-store'});
+    if(current!==turn) return;
+    if(res.status===401) return location.replace('/desk.html');
     if(!res.ok) throw Error();
     const {remaining}=await res.json();
-    if(document.hidden)return;
-    document.body.hidden=false;
+    if(current!==turn) return;
+    list.hidden=false;offline.hidden=true;
     timer=setTimeout(check,Math.min(remaining,30)*1000);
-  } catch {document.body.hidden=true;location.replace('/desk.html')}
+  } catch {
+    if(current!==turn) return;
+    list.hidden=true;
+    hint.textContent='设备列表已隐藏，请检查网络后重试。';
+    if(offline.hidden){offline.hidden=false;retry.focus()}
+    timer=setTimeout(check,30000);
+  }
 }
-addEventListener('pagehide',()=>{document.body.hidden=true;clearTimeout(timer)});
+addEventListener('pagehide',conceal);
 addEventListener('pageshow',check);
 document.addEventListener('visibilitychange',check);
 </script>'''
@@ -308,7 +324,7 @@ class SafariGate:
 
 
 def private_app(server, address, record, *, clock=monotonic):
-    """只包已启动的 private=True 虚构账户实例。一次性启动票和内部 Cookie 留在进程内。"""
+    """只包已启动的 private=True 实例。一次性启动票和内部 Cookie 留在进程内。"""
     if getattr(server, 'private_gate', False) is not True:
         raise ValueError('需要独立的私有演练服务')
     host, port = server.server_address
@@ -327,10 +343,10 @@ def private_app(server, address, record, *, clock=monotonic):
                 size = int(env.get('CONTENT_LENGTH', ''))
             except (TypeError, ValueError):
                 return _reply(start, 400)
-            if not 0 < size <= {'/media': MAX_UPLOAD, '/statement': 524288}.get(path, 4096):
+            if not 0 < size <= 4096:
                 return _reply(start, 400)
             mime = env.get('CONTENT_TYPE', '')
-            if not mime.isprintable() or not mime.isascii():
+            if mime != 'application/json':
                 return _reply(start, 415)
             headers.update({'Origin': origin, 'Content-Type': mime})
             body = env['wsgi.input'].read(size)

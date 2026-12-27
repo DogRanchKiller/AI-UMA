@@ -72,7 +72,8 @@ def run(f: pd.DataFrame, log=print, seed: int = 0) -> pd.DataFrame:
 
 def _summary(t: pd.DataFrame, by: str | None) -> pd.DataFrame:
     s = track.summarize(t.assign(exit=t['exit'].fillna('待定')), by)
-    med = (t[t['rule'].notna()].groupby(['list'] + ([by] if by else []))['rule'].median() * 100).round(2)
+    settled = t[t.buy.eq(1) & t['rule'].notna() & t.exit.ne('没有该日行情')]
+    med = (settled.groupby(['list'] + ([by] if by else []))['rule'].median() * 100).round(2)
     s['median'] = [med.get(tuple(r[k] for k in ['list'] + ([by] if by else [])) if by else r['list'])
                    for _, r in s.iterrows()]
     return s
@@ -97,7 +98,8 @@ def render(t: pd.DataFrame, generated: datetime) -> str:
           '## 同一天，名单与随机对照相差多少', '',
           '次日开盘买、按规则卖。只比较双方都有已结算交易的信号日，先各算当天每笔的平均收益，再给每天相同权重。差值为名单减对照，单位为百分点。', '',
           '| 名单 | 可比天数 | 名单均值 | 对照均值 | 差值（百分点） |', '|---|---|---|---|---|']
-    daily = t[t.buy.eq(1)].groupby(['date', 'list'])['rule'].mean().unstack().reindex(columns=KEYS)
+    settled = t[t.buy.eq(1) & t['rule'].notna() & t.exit.ne('没有该日行情')]
+    daily = settled.groupby(['date', 'list'])['rule'].mean().unstack().reindex(columns=KEYS)
     for key in KEYS:
         if key == 'all' or key not in total.index:
             continue
@@ -142,8 +144,9 @@ def render(t: pd.DataFrame, generated: datetime) -> str:
           '| 买点 | ' + ' | '.join(track.GAP_ORDER) + ' |', '|---|' + '---|' * len(track.GAP_ORDER)]
     for key in KEYS:
         part = gaps[gaps['list'] == key].set_index('gap_label')
+        days = settled[settled['list'].eq(key)].groupby('gap_label').date.nunique()
         cells = [f"{_pctv(part.loc[g, 'rule'])} / {_pctv(part.loc[g, 'win'], False)}"
-                 f"（{int(part.loc[g, 'done'])}笔，{int(part.loc[g, 'days'])}天）"
+                 f"（{int(part.loc[g, 'done'])}笔，{int(days[g])}天）"
                  if g in part.index and part.loc[g, 'done'] else '—' for g in track.GAP_ORDER]
         L.append(f'| {TITLES[key]} | ' + ' | '.join(cells) + ' |')
     L += ['', '每格是「按规则卖的平均收益 / 赚钱比例（笔数，分布在几个交易日）」。'

@@ -129,6 +129,7 @@ def test_bad_response_is_not_accepted_or_logged(endpoint,status,body,expected):
 
 def test_close_keeps_original_and_only_checks_exact_next_session(endpoint, tmp_path, monkeypatch):
     from ashare import automation
+    monkeypatch.setattr(paths, 'NOTES', tmp_path/'notes.json')
     day = '2026-12-16'
     monkeypatch.setattr(paths,'DATA',tmp_path)
     monkeypatch.setattr(paths,'DAILY',tmp_path/'daily')
@@ -147,6 +148,9 @@ def test_close_keeps_original_and_only_checks_exact_next_session(endpoint, tmp_p
     file, = (tmp_path/'ai-runs'/day).glob('close-*.json')
     doc = paper._read(file)
     assert doc['prospective'] and doc['answer']==answer and '900' in doc['packet']['facts']
+    assert doc['packet'] == {'date': day, 'facts': '上涨 900 家，下跌 2000 家'}
+    assert '只描述盘面' in doc['instruction'] and '不给买卖建议' in doc['instruction']
+    assert not paths.NOTES.exists()
     assert b'fixture-credential' not in file.read_bytes()
     now = datetime.fromisoformat('2026-12-18T16:05:00+08:00')
     relay._close()

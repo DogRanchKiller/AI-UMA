@@ -1,6 +1,7 @@
 import gzip
 import json
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 
 import pandas as pd
 import pytest
@@ -60,6 +61,33 @@ def test_same_source_units_gaps_and_maturity(inputs):
     assert '连续同向' not in lens_flow.build(data, desk)['byCode'][CODES[0]]['summary']
 
 
+def test_undated_noon_needs_matching_proof_and_keeps_close(inputs):
+    data, desk = inputs
+    day = desk['day']
+    noon = paths.day_dir(day) / 'midday.csv'
+    table = pd.read_csv(noon).drop(columns='trade_date')
+    table.loc[0, 'net_main'] = 10
+    table.to_csv(noon, index=False)
+    close = noon.with_name('market.csv')
+    quotes = pd.read_csv(close)
+    quotes.loc[0, 'net_main'] = 50
+    quotes.to_csv(close, index=False)
+    proof = noon.with_suffix('.sha256')
+    digest = sha256(noon.read_bytes()).hexdigest()
+    for stamp in (None, f'{DAYS[0]} {digest}', f'{day} {"0" * 64}'):
+        if stamp:
+            proof.write_text(stamp, encoding='utf8')
+        result = lens_flow.build(data, desk)
+        assert result['byCode'][CODES[0]]['title'] == '净流入'
+        assert '两段流入' not in result['byCode'][CODES[0]]['summary']
+        assert result['tables'][0]['rows'][0][-2:] == ['—', '—']
+        assert '日期' in result['tables'][3]['rows'][0][3]
+    proof.write_text(f'{day} {digest}', encoding='utf8')
+    _, frames = lens_flow._frames(day, data['market'][day]['rows'], pd.Series(dtype=str))
+    assert frames['东财'].loc[CODES[0], ['net', 'am', 'pm']].tolist() == [50, 10, 40]
+    assert frames['东财'].loc[CODES[2], ['am', 'pm']].tolist() == [0, 0]
+
+
 def test_mixed_source_and_intraday_archive(inputs):
     data, desk = inputs
     day = desk['day']
@@ -76,6 +104,47 @@ def test_mixed_source_and_intraday_archive(inputs):
     assert result['byCode'][CODES[-1]]['metrics'] == [['尾盘净额', '+2.00 万元']]
     _ft(day, '1430', 30000, bad_stamp=True)
     assert lens_flow.build(data, desk)['byCode'][CODES[-1]]['metrics'] == []
+
+
+def test_afternoon_speed_turnover_price_and_paired_increment(inputs):
+    data, desk = inputs
+    for day in DAYS:
+        noon = paths.day_dir(day) / 'midday.csv'
+        pd.read_csv(noon).assign(pct=[-2, 0, 0, -1, 0], amount=400000).to_csv(noon, index=False)
+    # 第一天 3 只午后上涨，次日涨幅 10%、0%、0%；叠加净流入后只剩第一只。
+    # 第二天三只次日都不涨；第三天没有到期价格。第四天的涨幅不能混入。
+    day = desk['day']
+    _, frames = lens_flow._frames(day, data['market'][day]['rows'], pd.Series(dtype=str))
+    f = frames['东财']
+    assert f.at[CODES[0], 'pm_per_minute'] == 1000
+    assert f.at[CODES[0], 'pm_share'] == 20
+    assert f.at[CODES[0], 'pm_price_pct'] == pytest.approx(100 / 98)
+    assert f.at[CODES[1], 'pm_per_minute'] == -250
+    assert f.at[CODES[2], 'pm_share'] == 0 and pd.isna(f.at[CODES[3], 'pm_share'])
+    result = lens_flow.build(data, desk)
+    assert result['tables'][-1]['rows'] == [['东财', '1 日', 2, 6, 2, '+1.67%', '+5.00%', '+3.33']]
+    assert result['byCode'][CODES[0]]['metrics'][0][1] == '+1,000.00 元/分钟'
+    assert result['byCode'][CODES[3]]['metrics'] == []
+    for day in DAYS[:3]:
+        (paths.day_dir(day) / 'midday_source.txt').write_text(sources.SINA_SOURCE, encoding='utf8')
+    assert lens_flow.build(data, desk)['tables'][-1]['rows'] == []
+
+
+def test_price_gap_and_changed_quote_provider_do_not_become_zero(inputs):
+    data, desk = inputs
+    day = desk['day']
+    folder = paths.day_dir(day)
+    noon = folder / 'midday.csv'
+    pd.read_csv(noon).assign(pct=[None, -100, 0, 0, 0]).to_csv(noon, index=False)
+    result = lens_flow.build(data, desk)
+    assert result['byCode'][CODES[0]]['metrics'][-1] == ['午后价格变化', '待核']
+    assert result['byCode'][CODES[1]]['metrics'][-1] == ['午后价格变化', '待核']
+    (folder / 'source.txt').write_text(sources.SINA_SOURCE, encoding='utf8')
+    (folder / 'midday_source.txt').write_text(sources.EM_SINA_SOURCE, encoding='utf8')
+    (folder / 'summary.json').write_text(json.dumps(dict(day=day, flow_source='新浪')), encoding='utf8')
+    result = lens_flow.build(data, desk)
+    assert result['byCode'][CODES[0]]['metrics'] == []
+    assert '新浪净额' in result['byCode'][CODES[0]]['summary']
 
 
 def test_reject_wrong_source_and_date(inputs):

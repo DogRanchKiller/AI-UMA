@@ -46,10 +46,10 @@ def _run(root, *materials):
     return result
 
 
-def _pack():
+def _pack(extra=()):
     data = io.BytesIO()
     with ZipFile(data, 'w') as z:
-        for market, num in [('sh', b'600000'), ('sz', b'159919')]:
+        for market, num in [('sh', b'600000'), ('sz', b'159919'), *extra]:
             record = bytearray(512)
             struct.pack_into('<d', record, 4, 9.98)
             struct.pack_into('<dddd', record, 12, 10., 11., 9., 10.5)
@@ -58,6 +58,16 @@ def _pack():
             z.writestr(market+'261218.cod', num.ljust(150, b'\0'))
             z.writestr(market+'261218.md1', record)
     return data.getvalue()
+
+
+def test_research_daypack_keeps_beijing_out_of_main_repair(data):
+    raw = _pack([('bj', b'920001')])
+    assert 'bj920001' not in history._daypack(raw, DAY)
+    item = _run(data, ('daypack', raw, dict(day=DAY)))['daypacks'][DAY]
+    assert item['main'] == 1 and item['research_traded']['bj920'] == 1
+    assert item['research_traded']['sz00'] is None
+    old = _run(data, ('daypack', _pack(), dict(day=DAY)))['daypacks'][DAY]
+    assert old['research_traded']['bj920'] is None
 
 
 def test_repair_only_adds_missing_main_board_trades(data):
