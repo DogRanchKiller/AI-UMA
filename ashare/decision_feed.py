@@ -402,7 +402,8 @@ def refresh(data, log):
             if report['period'] > cache['reports'].get(code, {}).get('period', ''):
                 cache['reports'][code] = report
     now = datetime.now(BJ)
-    cache.update(updated=now.replace(tzinfo=None).isoformat(timespec='minutes'), start=start, failures=failures)
+    cache.update(updated=now.replace(tzinfo=None).isoformat(timespec='minutes'), collected_at=now.isoformat(),
+                 start=start, failures=failures)
     target = folder / f'{day}.json'
     # 以采集结束时间为准，跨午夜或预案已封存的批次不能再流入事前研究。
     late = str(now.date()) != day or decision_sim.sealed_extra(day, ()) is not None

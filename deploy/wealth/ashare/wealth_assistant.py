@@ -49,8 +49,7 @@ def desk_reading(data, tape, code, topic, now):
     call = {}
     started = monotonic()
     try:
-        call['model'] = ai_relay.settings()['model']
-        answer = ai_relay._ask(instruction, packet, timeout=20, receipt=call)
+        answer = ai_relay.ask_decision('Cedar', instruction, packet, timeout=20, receipt=call)
         if (not isinstance(answer,dict) or set(answer) != {'解读','局限'} or
                 not all(isinstance(s,str) and 0 < len(s.strip()) <= 240 for s in answer.values())):
             raise ValueError('解读不完整')

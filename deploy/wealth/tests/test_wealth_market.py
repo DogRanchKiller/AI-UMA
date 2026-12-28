@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 import json
+import os
 
 import pytest
 
@@ -65,6 +66,11 @@ def test_group_delays_distinguish_rotation_and_unscheduled_holdings(tmp_path):
 
 @pytest.fixture
 def opening(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME' if os.name == 'posix' else 'USERPROFILE', str(tmp_path))
+    key = tmp_path/'.config/uma-private/personal.key'
+    key.parent.mkdir(parents=True)
+    key.write_bytes(os.urandom(32))
+    key.chmod(0o600)
     data = tmp_path/'data'
     day = '2026-12-17'
     for key, path in dict(HOME=tmp_path, DATA=data, DAILY=data/'daily', PAPER=data/'paper', INBOX=tmp_path/'inbox').items():
@@ -102,6 +108,8 @@ def test_freeze_binds_account_scope_and_expiry_before_first_capture(opening, mon
                                          reports=[dict(code=p['code'],plan=p)])).encode())
     wealth_market.freeze()
     before = wealth_market.frozen_groups(data, day)
+    assert held not in (data/'quote-groups'/f'{day}.json').read_text('utf8')
+    assert held not in (data/'personal/00000001.json').read_text('utf8')
     wealth_book.confirm(data,'personal',dict(event,id='cancel',kind='cancel',order='order',at=day+'T09:29:00'))
     research.write_bytes(b'{}')
     wealth_market.freeze()

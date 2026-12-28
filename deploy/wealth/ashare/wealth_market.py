@@ -161,6 +161,9 @@ def freeze():
     at = minute._now().astimezone(minute.BJ)
     if at < now or at.date() != now.date() or at.strftime('%H:%M') >= '09:30':
         raise ValueError('已过事前封存窗口')
+    if accounts['个人']['held'] is not None:
+        from . import wealth_book
+        accounts['个人'] = wealth_book.seal_private(accounts['个人'], 'quote-groups/'+day)
     evo_store.seal(target, dict(day=day, frozen_at=at.isoformat(), bindings=bindings, accounts=accounts))
 
 
@@ -170,6 +173,9 @@ def frozen_groups(data, day):
         return None
     raw = path.read_bytes()
     doc = json.loads(raw, object_pairs_hook=finance_intraday._unique)
+    if 'private_v1' in doc['accounts'].get('个人', {}):
+        from . import wealth_book
+        doc['accounts']['个人'] = wealth_book.open_private(doc['accounts']['个人'], 'quote-groups/'+day)
     at = datetime.fromisoformat(doc['frozen_at'])
     if (doc['day'] != day or at.tzinfo != minute.BJ or str(at.date()) != day
             or at.strftime('%H:%M') not in ('09:28','09:29')):

@@ -194,8 +194,13 @@ def freeze(day, mode, *, discovery=None, once=False):
         raise ValueError('封存期间资料发生变化')
     at = _now()
     _check_time(day, at, mode)
+    from . import finance_packet
+    cutoff = min(at, datetime.combine(date.fromisoformat(day), datetime.max.time(), BJ))
+    scan = finance_packet.bind(scan, cutoff)
+    finance = finance_packet.project(finance_packet.read(scan, cutoff),
+                                     [c for c,q in scan['universe'].items() if q.get('groups')])
     data = dict(schema=1, day=day, target=str(target), mode=mode, at=at.isoformat(),
-                program=_digest(Path(scout.__file__).read_bytes()), sources=sources, scan=scan,
+                program=_digest(Path(scout.__file__).read_bytes()), sources=sources, scan=scan, finance=finance,
                 companies=companies, company_issue=issue, **market)
     raw = _encode(data)
     version = _digest(raw)
@@ -266,9 +271,15 @@ def packet(data, code):
     evidence.extend(i['detail'] for i in scan['industries'] if i['name'] == stock['industry'])
     for field in ('why', 'against', 'caution'):
         evidence.extend(company.get(field, []))
-    return dict(day=data['day'], target=data['target'], code=code, version=data['version'], mode=data['mode'],
-                at=data['at'], stock=stock, flow_source=scan['flow_source'], evidence=list(dict.fromkeys(evidence)),
-                company=company, gaps=gaps, coverage=scan['gaps'])
+    payload = dict(day=data['day'], target=data['target'], code=code, version=data['version'], mode=data['mode'],
+                   at=data['at'], stock=stock, flow_source=scan['flow_source'], evidence=list(dict.fromkeys(evidence)),
+                   company=company, gaps=gaps, coverage=scan['gaps'])
+    if 'finance' in data:
+        from . import finance_packet
+        payload['finance'] = finance_packet.project(data['finance'], [code])
+        if payload['finance']['stocks'].get(code, {}).get('conflict'):
+            gaps.append('跨源行情冲突')
+    return payload
 
 
 def preopen_observations(day, target):

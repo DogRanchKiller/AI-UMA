@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import os
 import shutil
 
 import pytest
@@ -8,6 +9,33 @@ from ashare.wealth_book import confirm, load, preview, replay
 
 A = 'sample-demo'
 C = 'sh600001'
+
+
+def test_private_backup_requires_separate_key(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME' if os.name == 'posix' else 'USERPROFILE', str(tmp_path))
+    root = tmp_path/'state/data'
+    root.mkdir(parents=True)
+    for flag in ('formal','independent','personal_book'):
+        (root.parent/f'{flag}_enabled').touch()
+    event = dict(sample()[0], account='personal')
+    with pytest.raises(ValueError, match='缺独立密钥'):
+        confirm(root, 'personal', event)
+    assert not list((root/'personal').iterdir())
+    key = tmp_path/'.config/uma-private/personal.key'
+    key.parent.mkdir(parents=True)
+    key.write_bytes(os.urandom(32))
+    key.chmod(0o600)
+    assert confirm(root, 'personal', event) == '已确认'
+    restored = tmp_path/'restored/data'
+    shutil.copytree(root, restored)
+    page = restored/'personal/00000001.json'
+    assert b'cash' not in page.read_bytes()
+    assert load(restored, 'personal') == load(root, 'personal')
+    with pytest.raises(ValueError, match='未启用'):
+        confirm(restored, 'personal', dict(sample()[1], account='personal'))
+    key.write_bytes(os.urandom(32))
+    with pytest.raises(ValueError, match='密文不符'):
+        load(restored, 'personal')
 
 
 def evt(i, kind, **values):

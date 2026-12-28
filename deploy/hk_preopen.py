@@ -313,6 +313,9 @@ def independent_morning(clock, *, deliver):
     dump(receipt,dict(day=str(today),at=clock.isoformat(),source=source,ready=ready))
     if not ready:
         raise ValueError('上个交易日收盘分析待核')
+    # 统一版只在 08:30 投递。即便早档结果未知，08:45 也只留核验记录。
+    if (STATE/'unified_enabled').is_file() or (WX/f'analysis-{today:%Y%m%d}-wealth-0830.json').exists():
+        return
     if not independent_notify() or now().date()!=today or recorded(WX/f'analysis-{today:%Y%m%d}-preopen.json'):
         return
     rows.append(['时效',f'复用 {source} 收盘分析，未含隔夜、今日竞价或盘中信息。'])

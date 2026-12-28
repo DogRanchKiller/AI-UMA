@@ -20,6 +20,8 @@ LATE_RECOVERY = (22*60+5, 22*60+20, 22*60+31)
 VENV = '../venv/bin/python -B'
 TAG = '# uma-full-hk'
 COMMANDS = {
+    'session-review': ('test -f state/research_jobs_enabled && '
+                       f'timeout -k 5s 6m {VENV} hk_runtime.py session-review >> session-review.log 2>&1'),
     'million': ('test -f state/million_writer_enabled && '
                 f'flock -n million.lock timeout -k 10s 10m {VENV} hk_runtime.py million >> million.log 2>&1'),
     # tick 内部按业务加锁，90 分钟任务不应挡住下一分钟的采样或同刻其他任务。
@@ -84,7 +86,14 @@ def week_slots(core=False, *, independent=False, unified=False):
         if core or independent:
             keep = {'backup','inspect','recover','tick','guard','resources'}
             if unified:
-                keep.update(('wealth','notify'))
+                keep.update(('wealth','notify','session-review'))
+                if weekday<=5:
+                    from ashare.session_review import REFRESH
+                    modes['notify'].update((9*60+29,22*60))
+                    modes['session-review'].update(range(9*60+15,9*60+26))
+                    for stamp in ('08:05','09:27','11:36','11:44',*REFRESH):
+                        at = time.fromisoformat(stamp)
+                        modes['session-review'].add(at.hour*60+at.minute)
             for mode in set(modes) - keep:
                 del modes[mode]
         if independent:
@@ -133,9 +142,9 @@ def template(core=False, *, independent=False, unified=False):
                   'test -f state/formal_enabled && test -f state/private_jobs_enabled && ')
         if core or independent or unified:
             prefix += 'test -f state/core_only_enabled && '
-        if unified and mode in ('wealth','notify'):
+        if unified and mode in ('wealth','notify','session-review'):
             prefix += 'test -f state/unified_enabled && '
-        if (independent or unified) and mode in ('resources','preopen','scout-local','pages','million','wealth','notify'):
+        if (independent or unified) and mode in ('resources','preopen','scout-local','pages','million','wealth','notify','session-review'):
             prefix += 'test -f state/independent_enabled && export UMA_SCHEDULE=independent && '
         # duty 按启动当分钟重新算 due；其他入口仅限其列出的实际时刻，避免延误后补跑旧档。
         if mode not in ('tick','guard'):

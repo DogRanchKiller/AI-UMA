@@ -430,7 +430,12 @@ def dispatch(pre, packet, now, url, allowed, *, quote_at=ledger.quote_at_accepta
             review_row.update(status='需重评', issues=[str(exc)])
             continue
         try:
-            updated = ledger.push_trade(pre, plan, url, valid, quote_at, prices=prices, clock=clock)
+            detail = url
+            if packet.get('session'):
+                from . import wechat_brief
+                report = wechat_brief.trade_report(packet['session'],plan,review_row,prepared['planned_qty'])
+                detail = pre.link(report,(pre.ROOT/'reader.bin').read_bytes())
+            updated = ledger.push_trade(pre, plan, detail, valid, quote_at, prices=prices, clock=clock)
         except BaseException as exc:
             status = ledger.delivery_state(ledger.delivery_receipt(plan['message_id']))
             if status in ('未发送','已受理') or not isinstance(exc,(RuntimeError,ValueError,OSError)):

@@ -246,6 +246,7 @@ def build(day: str, *, query_industry=False) -> dict:
             gaps.append(f'BaoStock 当日行业未核实（{type(exc).__name__}）。')
         else:
             result['classification'] = dict(source='BaoStock 证监会行业分类', as_of=day,
+                                            received=datetime.now(timezone(timedelta(hours=8))).isoformat(),
                                             updated=snapshot.updateDate.to_dict())
             rows['industry'] = snapshot.industry
             rows['current_industry'] = rows.industry.notna()
@@ -282,7 +283,8 @@ def build(day: str, *, query_industry=False) -> dict:
         stock = universe[c['code']]
         stock['groups'].append(c['group'])
         stock['origin'] = c['origin']
-    result.update(universe=universe, flow_source=close.source, quote_source=close.label, lists_ok=complete)
+    result.update(universe=universe, flow_source=close.source, quote_source=close.label, lists_ok=complete,
+                  market_sha256=close.rows.attrs.get('market_sha256'))
     result['research'] = research(day, rows, result)
     if not candidates:
         gaps.append('可核资料中无四榜或价值组记录，也未发现均线多头且跑赢同行或60日收盘新高。')

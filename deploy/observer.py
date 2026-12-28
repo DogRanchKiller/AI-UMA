@@ -22,6 +22,7 @@ LABELS = {'00': '香港连接', 'clock': '两端时钟偏差超过两分钟', 'c
           '23':'收盘 AI 全文受理','24':'盘前 AI 全文受理','25':'AI 收盘事前记录',
           '26':'上日收评盘前核对','27':'本地收盘初筛',
           '28':'百万模拟日结与日证','29':'百万模拟次日研究结果',
+          '30':'竞价复核全文受理','31':'次日计划全文受理',
           'bars':'日线及复权','feed':'个股补数','trend':'趋势研究','model':'模型研究',
           'decision':'决策页批次','ai':'AI 收盘数据同步','fund':'ETF 净值与全收益',
           'flow':'资金覆盖','backup':'私库日档','quality':'数据核验','d1':'D1 连续结算',
@@ -69,11 +70,11 @@ def independent_plan(now, home):
         return {}
     slots = {'26': (845, 40)}
     if (home/'unified_enabled').is_file():
-        from .hk_probe import STAGES, NOTICES
+        from .hk_probe import STAGES, NOTICES, UNIFIED_NOTICES
         slots.update({key: SLOTS[key] for key in STAGES})
         if (home/'notify_enabled').is_file() and (home/'relay_enabled').is_file():
-            slots.update({key: (int(hm), 2) for key, hm in NOTICES.items() if key != '24'})
-    if (home/'notify_enabled').is_file() and (home/'preopen_notify_enabled').is_file():
+            slots.update({key: (int(hm), 2) for key, hm in (NOTICES | UNIFIED_NOTICES).items() if key != '24'})
+    elif (home/'notify_enabled').is_file() and (home/'preopen_notify_enabled').is_file():
         slots['24'] = (845, 40)
     million = (home/'million_writer_enabled').is_file()
     if million:
@@ -81,7 +82,7 @@ def independent_plan(now, home):
     if (home/'research_jobs_enabled').is_file() and (home/'scout_local_enabled').is_file() and not paths.paused(now.date()):
         slots['27'] = (2015, 12)
         if million and (home/'million_relay_enabled').is_file():
-            slots['29'] = (2015, 12)
+            slots['29'] = (2045, 60) if (home/'unified_enabled').is_file() else (2015, 12)
     if (home/'publish_enabled').is_file():
         slots['19'] = (2325, 10)
     plan = {}
@@ -198,7 +199,8 @@ def send_day(pre, now, report):
         raise ValueError('未启用当日日终通知或不在时窗')
     url = pre.link(report, (pre.ROOT/'reader.bin').read_bytes())
     options = {'retry_window':window} if window else {}
-    pre.deliver_notice(receipt, key, f'主线{status}·{day}成绩单', url, allowed, **options)
+    title = f'技术巡检·{status}·{day}' if (pre.STATE/'unified_enabled').is_file() else f'主线{status}·{day}成绩单'
+    pre.deliver_notice(receipt, key, title, url, allowed, **options)
 
 
 def send_changes(pre, now):

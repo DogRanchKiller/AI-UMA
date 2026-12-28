@@ -1370,6 +1370,11 @@ def _write_snapshot(frame, csv_path, source_path, source):
         digest = hashlib.sha256(csv_path.read_bytes()).hexdigest()
         _write_text(f'{csv_path.parent.name} {digest}', csv_path.with_suffix('.sha256'))
     _write_text(source, source_path)
+    if csv_path.name in ('market.csv', 'midday.csv'):
+        # 收盘和午间两批的落档时刻只证明收到，不代替资金供应商的发布时间。
+        receipt = dict(source=source, received=datetime.now().astimezone().isoformat(),
+                       sha256=hashlib.sha256(csv_path.read_bytes()).hexdigest())
+        _write_text(json.dumps(receipt, ensure_ascii=False), csv_path.with_suffix('.receipt.json'))
 
 
 def _flow_sources(directory, snap):

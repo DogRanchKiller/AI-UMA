@@ -356,6 +356,42 @@ def replay(account, events):
                 risk=curve[-1]['risk'] if kind in ('open', 'flow', 'mark') else '待重估')
 
 
+def _personal_cipher():
+    # 独立于登录口令、程序目录及冷备。恢复时由运行账号单独提供，缺失时禁止自动换钥。
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    path = Path.home()/'.config/uma-private/personal.key'
+    try:
+        with path.open('rb') as stream:
+            info = os.fstat(stream.fileno())
+            if os.name == 'posix' and (info.st_uid != os.getuid() or info.st_mode & 0o077):
+                raise ValueError('个人账本密钥权限不符')
+            key = stream.read(33)
+    except OSError:
+        raise ValueError('个人账本缺独立密钥') from None
+    if len(key) != 32:
+        raise ValueError('个人账本密钥长度不符')
+    return AESGCM(key)
+
+
+def seal_private(value, purpose):
+    nonce = os.urandom(12)
+    raw = json.dumps(value, sort_keys=True, allow_nan=False).encode()
+    body = _personal_cipher().encrypt(nonce, raw, purpose.encode())
+    return dict(private_v1=(nonce + body).hex())
+
+
+def open_private(envelope, purpose):
+    from cryptography.exceptions import InvalidTag
+    cipher = _personal_cipher()
+    try:
+        if set(envelope) != {'private_v1'}:
+            raise ValueError
+        raw = bytes.fromhex(envelope['private_v1'])
+        return json.loads(cipher.decrypt(raw[:12], raw[12:], purpose.encode()))
+    except (InvalidTag, ValueError, TypeError):
+        raise ValueError('个人资料密钥或密文不符') from None
+
+
 def load(root, account):
     if account != 'personal' and not re.fullmatch(r'sample-[a-z0-9-]+', account):
         raise ValueError('账户范围不符')
@@ -364,6 +400,8 @@ def load(root, account):
     for i, path in enumerate(sorted((Path(root)/account).glob('*.json')), 1):
         raw = path.read_bytes()
         entry = json.loads(raw)
+        if account == 'personal' and ('private_v1' in entry or (Path(root).parent/'formal_enabled').is_file()):
+            entry = open_private(entry, 'personal/'+path.name)
         if path.stem != f'{i:08d}' or entry['previous'] != previous or entry['event']['account'] != account:
             raise ValueError('账本缺页或摘要不符')
         events.append(entry['event'])
@@ -394,11 +432,18 @@ def confirm(root, account, event):
         state = replay(account, events+[event])
         folder = Path(root)/account
         folder.mkdir(parents=True, exist_ok=True)
-        raw = json.dumps(dict(previous=previous, event=event), sort_keys=True, allow_nan=False).encode()
+        name = f'{len(events)+1:08d}.json'
+        entry = dict(previous=previous, event=event)
+        if account == 'personal' and ((Path(root).parent/'formal_enabled').is_file() or
+                                      events and 'private_v1' in json.loads((folder/'00000001.json').read_bytes())):
+            if not all((Path(root).parent/f'{flag}_enabled').is_file() for flag in ('formal', 'independent', 'personal_book')):
+                raise ValueError('个人账本未启用')
+            entry = seal_private(entry, 'personal/'+name)
+        raw = json.dumps(entry, sort_keys=True, allow_nan=False).encode()
         with NamedTemporaryFile(dir=folder, delete=False) as tmp:
             tmp.write(raw)
         try:
-            os.link(tmp.name, folder/f'{len(events)+1:08d}.json')
+            os.link(tmp.name, folder/name)
             return '待对账' if event['id'] in state['disputes'] else '已确认'
         except FileExistsError:
             continue

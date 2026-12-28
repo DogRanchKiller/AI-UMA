@@ -212,6 +212,25 @@ def test_booked_notice_drops_only_the_stale_booking_issue(tmp_path, trade, booki
     assert log.read_bytes()==before
 
 
+def test_desk_shows_sent_version_and_only_matching_phone_evidence(tmp_path):
+    from ashare import evo_store
+    root = tmp_path/'session-review'/DAY
+    receipt = dict(status='accepted',time=DAY+'T08:30:10+08:00',sha256='a'*64)
+    entry = dict(receipt=receipt,version='version-one',at=DAY+'T08:30:00+08:00',title='盘前',
+                 report=[DAY,'2026-12-16',[['上日收盘','原判断']]])
+    evo_store.seal(root/'notices/sample.json',entry)
+    def snapshot(hm):
+        row, = wealth_policy.desk_review(tmp_path,{},datetime.fromisoformat(DAY+'T'+hm))['digests']
+        assert row['text']=='原判断' and row['version']=='version-one' and row['delivery_state']=='已受理'
+        return row['received'],row['read']
+    proof = dict(source='本人微信确认',received=DAY+'T08:33:00+08:00',read=DAY+'T08:39:00+08:00')
+    evo_store.seal(root/'confirmed/wrong.json',proof)
+    assert snapshot('08:40')==(None,None)
+    evo_store.seal(root/'confirmed'/f'{evo_store.digest(receipt)}.json',proof)
+    assert snapshot('08:36')==(proof['received'],None)
+    assert snapshot('08:40')==(proof['received'],proof['read'])
+
+
 def test_desk_summaries_only_count_observed_codes_in_each_window(tmp_path):
     morning = desk(tmp_path, dict(action='买入', qty=100), {'sh600001':QUOTE})
     assert [d['title'] for d in morning['digests']]==['盘前']
@@ -330,16 +349,31 @@ def test_desk_uses_bound_personal_evidence_only_and_reprices_cash(tmp_path):
     good = read(context)
     assert (good['qty'],good['qty_status'],good['constraint'])==(800,'ready','个人比例含费预算')
     assert good['sizing']==dict(mode='个人可安排现金',base=9000000,pct=10,target=900)
+    assert good['estimate']['net']==800500 and good['estimate']['fee']==500
+    assert 0.079<good['estimate']['weight']<0.081 and 0<good['estimate']['loss']<150000
     assert good['risk']['budgets']=={'本次计划损失':150000,'单股累计风险':300000,'组合风险':500000}
     assert good['risk']['funding']['after_purchase']==8199500 and good['risk']['funding']['objective_net']>0
     assert good['risk']['funding']['due']==['reserve09:30'] and good['risk']['funding']['after_release']==10000000
     root = tmp_path/'ai_million'
     record = root/'research'/f'{DAY}.json'
+    from hashlib import sha256
+    frozen = dict(order=dict(message_id='p1',code=c,action='买入',buy_pct=10),planned_qty=9900,budget=10000000)
+    (root/'plans').mkdir()
+    (root/'plans'/(sha256(b'p1').hexdigest()+'.json')).write_text(json.dumps(frozen))
+    trade = dict(message_id='p1',code=c,qty=9800,fee=2450,price_fen=1010,booking_state='部分入账',
+                 execution=dict(status='受限',issues=['对手盘不足']))
+    (root/'account.json').write_text(json.dumps(dict(cash=90099550,positions={c:dict(qty=9800)},days=[],
+                                                     trades=[trade],pending=[])))
+    view = wealth_policy.desk_review(tmp_path, {}, datetime.fromisoformat(AT), trusted=context)
+    assert view['plans'][0]==good and view['simulation']['cash']==90099550
+    notice = view['reminders'][0]
+    assert notice['current'] and notice['planned_qty']==9900 and notice['qty']==9800
+    assert notice['execution']['issues']==['对手盘不足'] and notice['fee']==2450
     sealed = json.loads(record.read_bytes())
     sealed['ranking'] = dict(excluded={c:['必要证据待核 行情']})
     record.write_text(json.dumps(sealed))
     paused = wealth_policy.desk_review(tmp_path, {}, datetime.fromisoformat(AT), trusted=context)['plans'][0]
-    assert paused['qty']==0 and '必要证据待核 行情' in paused['gaps']
+    assert paused['qty']==0 and paused['estimate'] is None and '必要证据待核 行情' in paused['gaps']
     (root/'monitor').mkdir()
     log = root/'monitor'/f'{DAY}.json'
     log.write_text(json.dumps(dict(results={'10:12':{c:dict(message_id='p1',decision='需重评')}})))

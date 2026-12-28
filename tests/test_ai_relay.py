@@ -68,6 +68,45 @@ def test_relay_trace_preserves_both_request_ids_without_claiming_model_identity(
     assert not proof['actual_model'] and not proof['version'] and not proof.get('context_id')
 
 
+def test_decision_credentials_and_effort_are_bound_to_the_model(endpoint):
+    models = {'Birch': 'gemini-test', 'Cedar': 'gpt-test', 'Maple': 'claude-test'}
+    policy = dict(relay='relay.example', reasoning_effort='high', models=models)
+    profile = relay.PROFILE.with_name('decision.json')
+    relay._save('ordinary', relay.settings())
+    with pytest.raises(ValueError, match='配置统一决策'):
+        relay.ask_decision('Birch', '', {}, receipt={})
+    profile.write_text(json.dumps(policy))
+    with pytest.raises(ValueError, match='独立凭据'):
+        relay.ask_decision('Cedar', '', {}, receipt={})
+    endpoint.assert_not_called()
+    for reviewer in models:
+        relay._save('test-' + reviewer, relay.settings(reviewer=reviewer))
+    assert relay._key(relay.settings()) == 'ordinary'
+    for reviewer, model in models.items():
+        reply = dict(model=model, id='response-' + reviewer)
+        if reviewer == 'Maple':
+            reply.update(stop_reason='end_turn', content=[dict(type='thinking'), dict(type='text', text='{"ok":true}')])
+        else:
+            reply.update(choices=[dict(finish_reason='stop', message=dict(content='{"ok":true}'))])
+        endpoint.return_value.getresponse.return_value.read.return_value = json.dumps(reply).encode()
+        receipt = {}
+        assert relay.ask_decision(reviewer, '测试', {'day':1}, receipt=receipt) == {'ok': True}
+        _, url, body, headers = endpoint.return_value.request.call_args.args
+        request = json.loads(body)
+        assert request['model'] == receipt['returned'] == model
+        assert 'test-' + reviewer not in json.dumps(receipt) + body.decode()
+        if reviewer == 'Maple':
+            assert url == '/v1/messages' and headers['x-api-key'] == 'test-Maple'
+            assert request['output_config']['effort'] == 'high' and request['thinking']['type'] == 'adaptive'
+        else:
+            assert url == '/v1/chat/completions' and headers['Authorization'] == 'Bearer test-' + reviewer
+            assert request['reasoning_effort'] == 'high'
+    profile.write_text(json.dumps(dict(policy, relay='elsewhere.example')))
+    with pytest.raises(ValueError, match='统一决策模型配置无效'):
+        relay.ask_decision('Maple', '', {}, receipt={})
+    assert endpoint.call_count == 3
+
+
 def test_review_uses_requested_relay_and_records_only_public_settings(endpoint, tmp_path, monkeypatch):
     day = '2026-12-15'
     monkeypatch.setattr(paths,'HOME',tmp_path)

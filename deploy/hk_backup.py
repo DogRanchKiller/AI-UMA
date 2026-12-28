@@ -21,10 +21,11 @@ def business():
     data = paths.DATA
     files = set(cloud._state_files(False)) | set(cloud._history_files()) | set(local_backup._sources())
     for pattern in ('trend_research/**/*.json','raw/tdx-day/????-??-??.zip','acceptance/wealth/R04/????-??-??/baskets.json',
+                    'finance-packets/????-??-??/*.json','raw/tdx-day/*.receipt.json','daily/????-??-??/*.receipt.json',
                     'acceptance/wealth/W02/hongkong/*/*.json*',
                      'acceptance/wealth/W02/hongkong/*/*.done','minute/????-??-??/guard.jsonl',
                      'minute/????-??-??/scout-monitor.json',
-                      'ai_million/**/*.json',
+                       'ai_million/**/*.json','session-review/????-??-??/**/*.json',
                       'quote-groups/????-??-??.json', 'personal/'+'[0-9]'*8+'.json',
                      'minute/????-??-??/scout-eligibility.json','scout/????-??-??/*/review-*.json',
                      'scout/????-??-??/*/plan-*.json','decision/supplements/????-??-??/*.json',

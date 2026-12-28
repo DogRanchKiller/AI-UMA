@@ -453,6 +453,29 @@ def independent_schedule(mode):
     return selected
 
 
+def close_scan(source, at, *, after_feed, research):
+    from ashare import evo_store, finance_packet, scout
+    day = str(at.date())
+    folder = source/'data/automation'/day
+    receipt = folder/('2045-scout-local.json' if after_feed else '2015-scout-local.json')
+    if receipt.exists():
+        scan = json.loads(receipt.read_bytes())
+    else:
+        batch = finance_packet.closing_feed(day, NOW.replace(second=0, microsecond=0), at) if after_feed else None
+        local = scout.build(day,query_industry=False)
+        if local.get('universe'):
+            local = finance_packet.bind(local, at, feed=batch)
+        scan = dict(local,at=at.isoformat(),ready=bool(local.get('universe')))
+        evo_store.seal(receipt,scan)
+    if not scan.get('ready') or scan.get('day') != day:
+        raise ValueError('本地收盘初筛缺行情')
+    if research:
+        from ashare import million_jobs
+        result = million_jobs.research(scan,at)
+        if result['status'] not in ('已有预案','主动空仓','无合适机会','缺资料'):
+            raise RuntimeError(result['status'])
+
+
 def run(mode, args=()):
     sys.path.insert(0,str(ROOT/'app'))
     if mode=='check-handover':
@@ -566,6 +589,14 @@ def run(mode, args=()):
         raise RuntimeError('未启用独立任务')
     os.environ['ASHARE_HOME']=str(source)
     million = source == FORMAL and all((source/f'{flag}_enabled').is_file() for flag in ('independent','million_writer'))
+    pulse = source==FORMAL and all((source/f'{flag}_enabled').is_file() for flag in ('independent','unified','research_jobs'))
+    if mode=='session-review':
+        if not independent or not pulse:
+            raise RuntimeError('未开启统一版交易日研究')
+        from ashare import exchange_calendar, paths, session_review
+        if exchange_calendar.is_session(NOW.date()) and not paths.paused(NOW.date()):
+            session_review.collect(NOW)
+        return
     if mode=='million':
         if not independent or not million:
             raise RuntimeError('未接管百万模拟账本')
@@ -601,24 +632,8 @@ def run(mode, args=()):
         from ashare import exchange_calendar, paths
         if NOW.strftime('%H:%M') != '20:15' or exchange_calendar.is_session(NOW.date()) is not True or paths.paused(NOW.date()):
             return
-        from ashare import evo_store, scout
-        day = str(NOW.date())
-        receipt = source/'data/automation'/day/'2015-scout-local.json'
-        if receipt.exists():
-            scan = json.loads(receipt.read_bytes())
-        else:
-            # 初筛与研究分开续办。封存当时使用的行情，重入时不再读变化后的收盘档。
-            local = scout.build(day,query_industry=False)
-            scan = dict(local,at=NOW.isoformat(),ready=bool(local.get('universe')))
-            evo_store.seal(receipt,scan)
-        if not scan.get('ready') or scan.get('day') != day:
-            raise ValueError('本地收盘初筛缺行情')
-        if million and (source/'million_relay_enabled').is_file():
-            from ashare import million_jobs
-            result = million_jobs.research(scan,NOW)
-            if result['status'] not in ('已有预案','主动空仓'):
-                raise RuntimeError(result['status'])
-        return
+        return close_scan(source, NOW, after_feed=False,
+                          research=not pulse and million and (source/'million_relay_enabled').is_file())
     if mode=='preopen':
         import fcntl
         sys.path.insert(0,str(PRE))
@@ -673,10 +688,24 @@ def run(mode, args=()):
     if jobs:
         with ThreadPoolExecutor(len(jobs)) as pool:
             codes = list(pool.map(lambda job:duty.launch(job,NOW), jobs))
+        # 统一版只在末次补数成功后发起深研，20:15 的原始初筛保留供对照。
+        if (pulse and 'feed' in jobs and NOW.strftime('%H:%M') == '20:45' and not codes[jobs.index('feed')]
+                and (source/'scout_local_enabled').is_file()):
+            from ashare import paths
+            at = datetime.now(NOW.tzinfo)
+            if not paths.paused(NOW.date()) and at < NOW.replace(hour=21,minute=45,second=0,microsecond=0):
+                close_scan(source, at, after_feed=True,
+                           research=million and (source/'million_relay_enabled').is_file())
         if 'window' in jobs and not codes[jobs.index('window')] and NOW.strftime('%H:%M') == '09:28':
             # 竞价补采完成后先锁名单，独立进程使用财富树；失败不以午后账户补写。
             subprocess.run([sys.executable,'-B',str(ROOT/'hk_wealth.py'),'freeze'],check=True,timeout=85)
-        if (million and 'capture' in jobs and not codes[jobs.index('capture')]
+        review = None
+        if pulse and 'capture' in jobs:
+            from ashare import paths, session_review
+            at = datetime.now(NOW.tzinfo)
+            if not paths.paused(NOW.date()) and at.strftime('%Y%m%d%H%M')==NOW.strftime('%Y%m%d%H%M'):
+                review = session_review.run(at)
+        if (million and 'capture' in jobs and not codes[jobs.index('capture')] and (not pulse or review)
                 and (source/'notify_enabled').is_file() and (source/'million_relay_enabled').is_file()):
             import fcntl
             from ashare import million_jobs
@@ -684,7 +713,12 @@ def run(mode, args=()):
             import hk_preopen as pre
             with (ROOT/'million.lock').open('a') as lock:
                 fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                million_jobs.monitor(pre,pre.now())
+                million_jobs.monitor(pre,pre.now(),session=review)
+        if review and (source/'notify_enabled').is_file():
+            from ashare import wechat_brief
+            sys.path.insert(0,str(PRE))
+            import hk_preopen as pre
+            wechat_brief.risk(pre,source/'data',review)
         if (source == FORMAL and 'capture' in jobs and not codes[jobs.index('capture')]
                 and (source/'notify_enabled').is_file() and not (source/'core_only_enabled').is_file()):
             folder = source/'data/minute'/str(NOW.date())

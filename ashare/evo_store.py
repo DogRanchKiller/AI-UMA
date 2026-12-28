@@ -63,11 +63,11 @@ def seal(path, value):
 
 
 class Book:
-    def __init__(self):
+    def __init__(self, *, data_root=None):
         self.head = ''
         self.tasks, self.cases, self.versions, self.reports = {}, {}, {}, {}
         self.log = []
-        self.folder = root() / 'runs'
+        self.folder = (root() if data_root is None else data_root/'evolution') / 'runs'
         self._hashes = {}
         if self.folder.is_dir():
             for seq, path in enumerate(sorted(self.folder.glob('*.json')), 1):

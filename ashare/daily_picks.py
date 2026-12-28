@@ -119,6 +119,8 @@ def pick(day):
     answer = dict(market='', picks=[dict(code=code) for code in data['chosen']])
     if _relay_ready():
         try:
+            from . import finance_packet
+            data['finance'] = finance_packet.for_picks(day, data['chosen'], paper._now())
             config = ai_relay.settings()
             call = dict(model=config['model'], started_at=paper._now().isoformat())
             answer = check(review_receipts.ask_logged(INSTRUCTION, data, call), data)

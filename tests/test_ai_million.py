@@ -447,6 +447,31 @@ def _minute(minute, rows, send, **kwargs):
     return jobs.monitor(pre, now, clock=lambda:now, quote_at=kwargs.pop('quote_at',lambda *_:1000), **kwargs)
 
 
+def test_unified_monitor_sends_versioned_sized_detail_once(tmp_path):
+    c = 'sh600000'
+    now = at(21,10)
+    rec = _review_day(_order(c))
+    ai._save(paths.DATA/'ai_million/research/2026-12-21.json',dict(rec,model='decision'))
+    slot = paths.DATA/'minute/2026-12-21/slots/1000.json'
+    ai._save(slot,dict(day='2026-12-21',minute='10:00',source='腾讯',rows={c:dict(price=10,issues=[],
+            quote_at='20261221100000',collected_at=now.isoformat(),suspended=False,ask=10.01,ask_volume=5,limit_up=11)}))
+    sent = []
+    def deliver(path,mid,text,url,allowed):
+        assert allowed(now) and not allowed(now.replace(minute=2))
+        assert c not in text and url=='private'
+        sent.append(mid)
+        ai._save(path,dict(status='accepted',finish=now.isoformat()))
+    def link(report,material):
+        assert all(word in str(report) for word in (c,'100 股','量价','破位','9.50','10.50','10:01:00','11:00','0123456789'))
+        return 'private'
+    (tmp_path/'reader.bin').write_bytes(b'fixture')
+    pre = SimpleNamespace(ROOT=tmp_path,link=link,deliver_notice=deliver,read=lambda p:json.loads(p.read_bytes()))
+    session = dict(day='2026-12-21',at=now.isoformat(),plan='已有预案',blocked={},id='0123456789abcdef')
+    for _ in range(2):
+        jobs.monitor(pre,now,clock=lambda:now,quote_at=lambda *_:1000,session=session)
+    assert sent==[rec['reports'][0]['plan']['message_id']] and len(ai.update(now)['trades'])==1
+
+
 def test_null_business_only_blocks_the_incomplete_order():
     held, candidate = 'sh600000', 'sh600001'
     close(18,10)

@@ -64,7 +64,17 @@ def wealth_notice(day, slot):
 
 def ai_brief(pre, day, slot):
     data = ROOT/'state/data'
-    if slot in ('0830','1630'):
+    from ashare import session_review
+    cutoff = datetime.strptime(f'{day} {slot}', '%Y-%m-%d %H%M').replace(tzinfo=session_review.BJ)
+    review = session_review.latest(data,cutoff) if slot!='1630' else {}
+    if review and review['at'][11:16] < {'0830':'08:00','1135':'11:30','1430':'14:25'}[slot]:
+        review = {}
+    if review and slot=='0830':
+        stamp = review['prior']
+        rows = [['上日收盘',f"{stamp} · {review['plan']} · 观察池 {review['universe']} 只"]]
+        answer = dict(summary=review['reason'] or '盘前研究'+review['research'],
+                      counter='、'.join(review['gaps']) or '竞价与盘中行情尚待核对',verify='竞价后重新核对价格和资金')
+    elif slot in ('0830','1630'):
         record = pre.close_record(data,day,previous=slot=='0830')
         answer = record['answer']
         rows = [['上日收盘' if slot=='0830' else '收盘统计',record['packet']['facts']]]
@@ -88,6 +98,12 @@ def ai_brief(pre, day, slot):
         answer = pre.ai_relay.ask('仅据样本描述变化，不外推全市场，不预测，不给交易指令。返回 summary、counter、verify 三个字段，各一句中文，写观察、局限和下次核对点。',
                                   {'time':stamp,'facts':facts},timeout=18)
         rows = [['样本变化',facts]]
+    if review:
+        sectors = '、'.join(f"{s['industry']} {s['net']/10000:+.0f}万" for s in review['sectors'][:3]) or '待核'
+        focus = '、'.join(r['name'] or r['code'] for r in review['ranked'][:3]) or '暂无首选'
+        held = '、'.join(f"{c[2:]} {r['action']}" for c,r in review['holdings'].items()) or '未列持仓'
+        rows[0][1] += (f"。{review['phase']} {review['at'][11:16]} 版 {review['id'][:10]} · {review['plan']}。"
+                       f"观察 {focus}。行业样本净额 {sectors}。模拟持仓 {held}。")
     for key,title in [('summary','AI 观察'),('counter','局限'),('verify','待核对')]:
         text = answer[key]
         if not isinstance(text,str) or not text.strip() or '://' in text:
@@ -104,7 +120,9 @@ def notify(slot):
     import hk_preopen as pre
     clock = pre.now()
     day = clock.date()
-    if slot not in NOTICES or clock.strftime('%H%M')!=slot:
+    from ashare import wechat_brief
+    unified = (ROOT/'state/unified_enabled').is_file()
+    if slot not in (wechat_brief.SLOTS if unified else NOTICES) or clock.strftime('%H%M')!=slot:
         raise ValueError('outside_window')
     if exchange_calendar.is_session(day) is not True:
         print('closed_or_unverified',day)
@@ -114,11 +132,21 @@ def notify(slot):
         raise ValueError('formal_only')
     def allowed(t):
         return (t.date()==day and t.strftime('%H%M')==slot
+                and (not unified or all((state/f'{flag}_enabled').is_file() for flag in ('independent','core_only','unified')))
                 and all((state/f'{flag}_enabled').is_file() for flag in ('formal','private_jobs','notify'))
                 and not (pre.WX/'trial-1217/confirmed').exists())
     if not allowed(clock):
         raise ValueError('wealth_notify_disabled')
     key = f'{day:%Y%m%d}-wealth-{slot}'
+    if unified:
+        if slot=='0830' and (pre.WX/f'analysis-{day:%Y%m%d}-preopen.json').exists():
+            return
+        version = report = None
+        try:
+            version, report = wechat_brief.scheduled(state/'data',clock)
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            print(day,slot,'决策待核',type(exc).__name__,flush=True)
+        return wechat_brief.send(pre,state/'data',clock,key,wechat_brief.SLOTS[slot],version,report,allowed)
     receipt = pre.WX/f'analysis-{key}.json'
     if pre.recorded(receipt):
         return

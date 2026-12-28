@@ -57,7 +57,9 @@ def dashboard(payload):
 <button class="primary">{'打开' if own else '解锁样例'}</button><p role="status" id="hint"></p></form>
 <div id="app" hidden><nav class="site" aria-label="主导航"><div class="site-in"><strong>财富助手</strong><div class="views">{nav}</div></div></nav>
 <main><header><h1 tabindex="-1" id="title"></h1><button id="mask">隐藏金额</button><a href="#messages">消息</a>{'<a href="#ask">AI 助手</a><a href="#more">管理</a>' if own else lock}</header>
-<div id="caption"></div><div role="status" id="status"></div><div id="content"></div>
+<div id="caption"></div>
+{'<form id="stock-search" role="search"><input type="search" aria-label="搜索股票" placeholder="搜索股票名称或代码" autocomplete="off"><button>搜索</button><div id="stock-matches" role="status"></div></form>' if own else ''}
+<div role="status" id="status"></div><div id="content"></div>
 <footer><button id="chat">问问 AI</button><span>{'个人账本' if own else '本机样例 · 仅供演练'}</span>{lock if own else ''}</footer></main>
 <dialog aria-labelledby="subject"><header><h2 id="subject"></h2><button id="close">返回</button></header><div id="sheet"></div></dialog></div>
 <script>{crypto}\nconst trialBox={json.dumps(box)};\n{text('wealth-desk.js')}\n{assistant}</script></body></html>'''

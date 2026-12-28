@@ -118,11 +118,12 @@ function market() {
   }
   const options={'':'全部行业'};
   for (const [s,n] of Object.entries(sectors).sort((a,b)=>b[1]-a[1])) options[s]=`${s} · ${n}`;
-  const list=rows.filter(k=>!sector||(data.summary[k][1]||'行业待核')===sector).map(k=>{
+  const matches=rows.filter(k=>!sector||(data.summary[k][1]||'行业待核')===sector);
+  const list=matches.map(k=>{
     const [name,industry,pct,flow]=data.summary[k];
     return `<button class="line stock" data-code="${esc(k)}"><span>${esc(name)} <small>${esc(industry)}<br>${k.slice(2)} · 净额 ${flow==null?'待核':(flow/10000).toFixed(0)+' 万'}</small></span><b class="${pct>0?'up':pct<0?'down':''}">${pct.toFixed(2)}%</b></button>`;
   }).join('');
-  return block('收盘简报',`<p>${data.marketDay} · 趋势 ${data.groups.trend.length} 只，价值 ${data.groups.value.length} 只。行业按入选数量排列。${data.industryFallback?'行业分类含回退。':''}</p><div class="filters">${select('名单',names,group)}${select('行业',options,sector)}</div><p>${rows.length} 只 · 点击个股加载量价、K 线和公告</p>${list||'暂无匹配'}`)+(data.personalBook?'':research());
+  return block('收盘简报',`<p>${data.marketDay} · 趋势 ${data.groups.trend.length} 只，价值 ${data.groups.value.length} 只。行业按入选数量排列。${data.industryFallback?'行业分类含回退。':''}</p><div class="filters">${select('名单',names,group)}${select('行业',options,sector)}</div><p>${matches.length} 只${sector?`（共 ${rows.length} 只）`:''} · 点击个股加载量价、K 线和公告</p>${list||'暂无匹配'}`)+(data.personalBook?'':research());
 }
 function research() {
   return block('机会变化 · 12 月 15–16 日',Object.entries(data.states).map(([k,v])=>`<div class="entry"><b>${esc(k)}</b><p>首见 ${v['首见']||0} · 延续 ${v['继续观察']||0} · 失效 ${v['条件未再满足']||0}</p></div>`).join('')+
@@ -215,7 +216,7 @@ function render() {
   const c=nowCard();
   byId('caption').textContent=`模拟账户 · ${c.at.slice(0,10)} ${clock(c)} · ${cardLabel(c)}`;
   byId('title').textContent=labels[view];
-  if(data.personalBook) document.querySelector('footer span').textContent=['home','book','results','messages'].includes(view)?'个人流水与 AI 模拟分别核算':'演练与研究资料';
+  if(data.personalBook) document.querySelector('footer span').textContent=view==='market'?'公开行情与研究资料':['home','book','results','messages'].includes(view)?'个人流水与 AI 模拟分别核算':'演练与研究资料';
   byId('mask').textContent=masked?'显示金额':'隐藏金额';
   byId('status').textContent=data.personalBook?(location.hash.startsWith('#notice-')?'旧演练仅供回看，以下为最新演练。':''):[location.hash.startsWith('#notice-')&&index===9?'已打开最新状态，旧提醒仅供回看。':'',busy?`已暂停 · ${busy} 再核价`:'',data.cards!==originalCards?'未委托演练 · 本次没有成交。':index===3?'有待核成交，请先核对回报。':index===5?'价格已越界，请先核对剩余委托。':''].filter(Boolean).join(' ');
   if(data.personalBook) renderOwn();
@@ -259,8 +260,9 @@ function candles(rows,span) {
 }
 function detail(code,span=0) {
   selected=code;
+  if(data.personalBook) deskSelect(code);
   const title=data.summary[code][0]+' · '+code.slice(2);
-  const stock=window.trialQuotes?.[code];
+  const stock=(!data.quoteVersion||window.quoteVersion===data.quoteVersion)&&window.trialQuotes?.[code];
   if (!stock) {
     modal(title,'正在读取本地行情…');
     const script=document.createElement('script');
@@ -277,7 +279,7 @@ function detail(code,span=0) {
     document.head.append(script);
     return;
   }
-  modal(title,`${select('K 线周期',periods.map(s=>s+' K'),span)} ${btn('askstock','问问 AI')}${candles(stock.bars,span)}<p>收盘 ${stock.bars.at(-1)[4]} · 成交量 ${esc(stock.volume)} 手</p>
+  modal(title,`${select('K 线周期',periods.map(s=>s+' K'),span)} ${btn('askstock','问问 AI')}${data.personalBook?btn('openstock','分时与研究'):''}${candles(stock.bars,span)}<p>收盘 ${stock.bars.at(-1)[4]} · 成交量 ${esc(stock.volume)} 手</p>
     <p>20 日均价 ${stock.ma?.toFixed(2)??'待核'} · 公告抽样</p>${stock.news.map(x=>`<p>${esc(x)}</p>`).join('')||'该股未纳入公告抽查'}`);
 }
 function historyView(c) {
@@ -427,7 +429,8 @@ document.addEventListener('click',event=>{
     case 'retry':detail(selected);break;
     case 'updates':taskMessages(byId('updates'));break;
     case 'read-book':renderBook();break;
-    case 'askstock':question();break;
+    case 'openstock':deskOpen(selected,'home');break;
+    case 'askstock':if(data.personalBook) deskOpen(selected,'ask');else question();break;
     case 'why':byId('answer').textContent=selected?`收盘归档 ${data.marketDay}，${data.summary[selected][1]}，当日涨跌 ${data.summary[selected][2]}%。`:`${c.reason}。下次核对 ${c.check}。`;break;
     case 'risk':byId('answer').textContent=selected?'行业分类含本机回退，公告只核过部分索引。':data.blocked.join('，');break;
     case 'export':{

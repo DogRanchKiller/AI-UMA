@@ -108,6 +108,15 @@ def test_personal_intraday_supplementary_fill_and_order_freeze(tmp_path, code):
     assert ledger.dispatch('{"op":"read"}')['state']['sellable'] == {symbol:100}
 
 
+def test_formal_market_only_preserves_empty_read_without_writes(tmp_path):
+    (tmp_path/'formal_enabled').touch()
+    ledger = st.Ledger(tmp_path, personal_data=tmp_path/'data')
+    assert ledger.dispatch('{"op":"read"}')['state'] == {'version':0}
+    with pytest.raises(ValueError, match='未启用'):
+        record_form(ledger, OPEN)
+    assert not (tmp_path/'data/personal').exists()
+
+
 def test_future_personal_event_cannot_block_desk_readback(tmp_path):
     ledger = st.Ledger(tmp_path, personal_data=tmp_path)
     record_form(ledger, OPEN)

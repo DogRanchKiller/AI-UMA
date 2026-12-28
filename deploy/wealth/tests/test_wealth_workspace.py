@@ -41,22 +41,22 @@ def test_desk_public_projection_and_receipt(monkeypatch):
     now = datetime.fromisoformat('2026-12-24T14:32:00+08:00')
     data = dict(marketDay='2026-12-23', summary={'sh600000':['名称','行业',1.2,350000]}, cash=90123)
     tape = dict(day='2026-12-24', phase='盘中', rows={'sh600000':[[130,'13:10',10,None,30,30000]]}, refs={})
-    monkeypatch.setattr(wealth_assistant.ai_relay, 'settings', lambda: dict(model='sample'))
-    def ask(instruction, packet, *, timeout, receipt):
+    def ask(reviewer, instruction, packet, *, timeout, receipt):
+        assert reviewer == 'Cedar'
         assert '反证' in instruction
         assert packet == {'收盘简报':{'日期':'2026-12-23','涨跌幅百分比':1.2,'净额元':350000},
                           '腾讯分时':{'日期':'2026-12-24','起点':'13:10','截至':'13:10','采样数':1,
                                     '首价':10,'最低':10,'最高':10,'末价':10,'昨收':None,'累计成交手':30,'累计成交元':30000}}
         receipt.update(returned='sample',cost_fen=0,total_tokens=123,trace=dict(response_sha256='a'*64))
         return {'解读':'采样价为10元。','局限':'只有一个点。'}
-    monkeypatch.setattr(wealth_assistant.ai_relay, '_ask', ask)
+    monkeypatch.setattr(wealth_assistant.ai_relay, 'ask_decision', ask)
     result = wealth_assistant.desk_reading(data,tape,'sh600000','flow/limits',now)
     assert '非实时' in result['source'] and '13:10' in result['source'] and '只有一个点' in result['text']
     assert result['receipt']['cost_fen'] == 0 and result['receipt']['actual_model'] is None
     assert result['receipt']['digest'] == 'a'*64
     def broken(*args, **kwargs):
         raise ValueError('不得回显内部错误')
-    monkeypatch.setattr(wealth_assistant.ai_relay, '_ask', broken)
+    monkeypatch.setattr(wealth_assistant.ai_relay, 'ask_decision', broken)
     failed = wealth_assistant.desk_reading(data,tape,'sh600000','trend',now)
     assert '暂不可用' in failed['error'] and '内部错误' not in str(failed) and failed['receipt']['cost_fen'] is None
     data['marketDay'] = '2026-12-24'
@@ -93,9 +93,8 @@ def test_desk_requires_live_permission(tmp_path, private, book, readonly, enable
                                {'Origin':'http://'+server.host,'Cookie':cookie,'Content-Type':'application/json'})
                 response = client.getresponse()
                 return response.status,response.read().decode()
-            if readonly:
-                assert '只读' in post()[1]
-            elif book and enabled:
+            if book and enabled:
+                (tmp_path/'personal_book_enabled').unlink()
                 assert '已更新' in post()[1]
                 assert post(question='原问')[0] == 400
                 (tmp_path/'relay_enabled').unlink()

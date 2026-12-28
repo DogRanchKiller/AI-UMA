@@ -45,7 +45,7 @@ def main(*, market_only=False):
         personal = all((formal/f'{name}_enabled').is_file() for name in ('formal','independent','personal_book'))
         server = wealth_service.local_server(folder, folder/'desk.json', private=True, archives=archives(),
                                              personal_data=formal/'data' if personal or market_only else None,
-                                             market_only=market_only, desk_ai=personal and not market_only)
+                                             market_only=market_only, desk_ai=personal or market_only)
         server.archive_source = archives
         address,port = server.server_address
         if address != '127.0.0.1':

@@ -45,13 +45,38 @@ function planAction(p){
   return `${intent} · ${p.qty_status==='blocked'?'本次不执行':'数量待核'}`;
 }
 
+function trialFacts(p){
+  if(masked) return '';
+  if(!p.qty) return `<br>${esc(p.constraint||p.detail)}`;
+  const e=p.estimate;
+  if(!e) return '';
+  const parts=[`${SELL.includes(intentOf(p))?'预计净收':'预计占用'} ${money(e.net)}`,`含费用 ${money(e.fee)}`];
+  if(e.weight!=null) parts.push(`试算后仓位 ${percent(e.weight)}`);
+  if(e.loss!=null) parts.push(`计划损失 ${money(e.loss)}`);
+  return '<br>'+parts.join(' · ');
+}
+
+function executionFacts(r){
+  if(masked) return '';
+  const lines=[],x=r.execution;
+  if(r.planned_qty!=null) lines.push(`推送前定量 ${bookQty(r.code,r.planned_qty)}${r.budget==null?'':' · 预算 '+money(r.budget)}`);
+  if(r.qty&&r.price_fen!=null) lines.push(`受理价 ${money(r.price_fen)} · 费用 ${money(r.fee)}`);
+  if(x){
+    const checks=[x.status,...(x.issues||[]),...(x.unknown||[]).map(v=>v+'待核')];
+    if(x.depth!=null) checks.push('对手盘 '+bookQty(r.code,x.depth));
+    if(x.slippage_fen_per_share!=null) checks.push(`每股滑点 ${x.slippage_fen_per_share} 分`);
+    lines.push('成交核验 · '+checks.map(esc).join(' · '));
+  }else if(r.qty) lines.push('可成交性待核');
+  return lines.length?'<br>'+lines.join('<br>'):'';
+}
+
 function planRow(p){
   const intent=intentOf(p),gaps=p.gap_details||p.gaps.map(label=>({label})),sell=SELL.includes(intent);
   const notice=noticeOf(p),expired=past(p.until);
   const hint=expired?'已过期':['需重评','资料不足'].includes(notice?.decision)?notice.decision:!p.quote_at?'缺报价':gaps.length&&!p.qty?`缺 ${gaps.length} 项`:`报价 ${p.quote_at.slice(11,16)}`;
   const limits=['first_loss','cumulative','portfolio'].map((k,i)=>p.basis?.[k]?`${['单笔','同股','组合'][i]} ${p.basis[k].bp/100}% · ${esc(p.basis[k].reason)}`:'').filter(Boolean).join('<br>');
   return `<details class="entry plan" data-k="plan-${esc(p.code)}-${esc(intent)}"><summary><span><b>${titleOf(p.code)}</b><strong class="${p.qty&&sell?'act':''}">${esc(planAction(p))}</strong></span><small>${hint}</small></summary>
-    <p>${esc(gaps.length&&!p.qty&&p.constraint||p.detail)}</p>
+    <p>${esc(gaps.length&&!p.qty&&p.constraint||p.detail)}${p.qty&&!expired?trialFacts(p):''}</p>
     ${intent!==p.action?`<p>原方向　${esc(intent)}</p>`:''}
     ${p.sellable==null||!p.sellable&&BUY.includes(intent)?'':`<p>可卖　${bookQty(p.code,p.sellable)}</p>`}
     ${gaps.length?`<p>${p.qty?'另有资料未核，不影响本次数量':'还缺'}</p><ul>${gaps.map(g=>`<li>${esc(g.label)}${g.source?`<small> · ${esc(g.source)} · ${g.at?when(g.at):'没取到'}</small>`:''}</li>`).join('')}</ul>`:''}
@@ -62,7 +87,13 @@ function planRow(p){
     ${notice?`<p>${noticeFacts(notice)}</p>`:''}
     <p>${expired?'原定检查':'下次检查'}　${esc(p.check)}</p>
     <small>报价 ${when(p.quote_at)} · 采集 ${when(p.collected_at)}<br>AI 复核 ${when(p.reviewed_at)} · 有效至 ${when(p.until)}</small>
-    ${own.state.version&&(p.qty||sell)?`<div class="actions"><button type="button" data-fill="${esc(p.code.slice(2))}" data-side="${sell?'卖出':'买入'}">已成交，记一笔</button></div>`:''}</details>`;
+    <div class="actions">${deskButton('held',p.code,'查看个人试算')}${deskButton('sim',p.code,'查看百万模拟')}${own.state.version&&!masked&&(p.qty||sell)?`<button type="button" data-fill="${esc(p.code.slice(2))}" data-side="${sell?'卖出':'买入'}">已成交，记一笔</button>`:''}</div></details>`;
+}
+
+function messageVersion(version){
+  if(!version) return '决策版本待核';
+  const current=own.pulse?.id;
+  return `决策 ${esc(version.slice(0,10))} · ${!current?'当前版本待核':current===version?'与工作台同版':`当时记录，当前 ${esc(current.slice(0,10))}`}`;
 }
 
 function noticeFacts(r){
@@ -70,8 +101,9 @@ function noticeFacts(r){
   const stopped=['发送前受阻','明确拒绝'].includes(r.delivery_state);
   return [`复评　${esc(r.decision)}${r.issues.length?`，${r.issues.map(esc).join('、')}`:''}`,
     `微信　${esc(r.delivery_state)}${sent?' '+when(sent):''}${r.errcode?`，错误码 ${esc(r.errcode)}`:''}`,
-    stopped||r.delivery_state==='未发送'?'':`实收　${seen}`,
-    `模拟入账　${esc(r.booking_state)}${r.qty?' '+bookQty(r.code,r.qty):''}${r.booking_reason&&r.booking_state!=='已入账'?`，${esc(r.booking_reason)}`:''}`].filter(Boolean).join('<br>');
+    stopped||r.delivery_state==='未发送'?'':`实收　${esc(seen)} · ${r.read?'已读':'阅读待确认'}`,
+    messageVersion(r.version),
+    `模拟入账　${esc(r.booking_state)}${r.qty?' '+bookQty(r.code,r.qty):''}${r.booking_reason&&r.booking_state!=='已入账'?`，${esc(r.booking_reason)}`:''}${executionFacts(r)}`].filter(Boolean).join('<br>');
 }
 
 function noticeRow(r){
@@ -81,13 +113,19 @@ function noticeRow(r){
   return `<details class="entry plan" data-k="notice-${esc(r.message_id)}"><summary><span><b>${titleOf(r.code)}</b><strong>${esc(r.action)}${r.plan_version>1?` · 第 ${esc(r.plan_version)} 版`:''}</strong></span><span class="gain"><b class="${trouble?'trouble':''}">${esc(state)}</b>${note?`<small>${note}</small>`:''}</span></summary>
     <p>${noticeFacts(r)}</p>
     <p>理由　${esc(r.reason)}<br>${expired?'原定检查':'下次检查'}　${esc(r.check)}</p>
-    <small>${r.supersedes?'已替代上一版提醒<br>':''}${r.quote_at?`报价 ${when(r.quote_at)} · `:''}复核 ${when(r.reviewed_at)} · 有效至 ${when(r.until)}</small></details>`;
+    <small>${r.supersedes?'已替代上一版提醒<br>':''}${r.quote_at?`报价 ${when(r.quote_at)} · `:''}复核 ${when(r.reviewed_at)} · 有效至 ${when(r.until)}</small>
+    ${masked?'':deskButton('compare',r.code,'对照当前个股判断 ›')}</details>`;
 }
 
 function ownMessages(){
   const today=own.opened_at.slice(0,10),rows=own.reminders.filter(r=>r.day===today),days=[...new Set(own.reminders.map(r=>r.day))].filter(d=>d!==today);
   const none=own.research_status&&own.research_status!=='已有预案'?`${esc(own.research_status)}，当日没有提醒`:esc(own.research);
-  const digests=own.digests.map(d=>`<div class="line digest"><span>${esc(d.title)}<small>${esc(d.text)}</small></span><small>${esc(d.at.slice(11,16))}</small></div>`).join('');
+  const digests=own.digests.map(d=>{
+    if(!d.delivery_state) return `<div class="line digest"><span>${esc(d.title)}<small>${esc(d.text)}</small></span><small>${esc(d.at.slice(11,16))}</small></div>`;
+    const seen=['明确拒绝','发送前受阻'].includes(d.delivery_state)?'':` · ${d.received?'已实收':'实收待确认'} · ${d.read?'已读':'阅读待确认'}`;
+    return `<details class="entry" data-k="digest-${esc(d.at)}-${esc(d.title)}"><summary><span><b>${esc(d.title)}　${esc(d.at.slice(11,16))}</b><br><small>${esc(d.delivery_state)}${seen}</small></span></summary>
+      <p>${d.at.slice(11,16)==='22:00'?`次日计划版本 ${esc(d.version?.slice(0,10)||'待核')}`:messageVersion(d.version)}</p>${d.details.length?d.details.map(([label,value])=>`<p><b>${esc(label)}</b><br>${esc(value)}</p>`).join(''):`<p>${esc(d.text)}</p>`}<a href="#home">查看当前简报 ›</a></details>`;
+  }).join('');
   return `<div class="columns"><div>${block('今日提醒 <small>模拟账户</small>',rows.map(noticeRow).join('')||`<p>${none}</p>`)}</div>
     <div>${block('今日摘要 <small>研究、复评和日结进度</small>',digests||'<p>今天还没有到点的摘要</p>')}
     ${days.length?block('较早提醒',days.map(d=>`<details data-k="day-${esc(d)}"><summary>${esc(d.slice(5))} · ${own.reminders.filter(r=>r.day===d).length} 条</summary>${own.reminders.filter(r=>r.day===d).map(noticeRow).join('')}</details>`).join('')):''}</div></div>`;
@@ -144,7 +182,7 @@ function ownPositions(s){
   const rows=ownHoldings(s).map(h=>`<details class="entry plan" data-k="held-${esc(h.code)}"><summary><span><b>${titleOf(h.code)}</b><small>${bookQty(h.code,h.qty)} · ${h.frozen?'已冻结':h.free==null?'可卖待核':'可卖 '+bookQty(h.code,h.free)}</small></span>
       <span class="gain"><b class="${tone(h.profit)}">${signed(h.profit)}</b><small>${h.profit==null?'缺估值':h.cost>0?percent(h.profit/h.cost):''}</small></span></summary>
     <p>成本 ${money(h.cost)} · 每${bookUnit(h.code)} ${masked?'••••':(h.cost/h.qty/100).toFixed(3)+' 元'}<br>${h.mark?`估值单价 ${masked?'••••':h.mark.price/1000+' 元'} · ${when(h.mark.at)}`:'估值单价没取到'}</p>
-    <div class="actions"><button type="button" data-fill="${esc(h.code.slice(2))}" data-side="卖出">记卖出</button><button type="button" data-fill="${esc(h.code.slice(2))}" data-side="买入">记买入</button></div></details>`).join('');
+    <div class="actions">${deskButton('held',h.code,'查看个人试算')}<button type="button" data-fill="${esc(h.code.slice(2))}" data-side="卖出">记卖出</button><button type="button" data-fill="${esc(h.code.slice(2))}" data-side="买入">记买入</button></div></details>`).join('');
   return block('我的持仓',rows?`<small>盈亏按最近一次估值计算，含已记费用</small>${rows}`:'<p>空仓</p>');
 }
 
@@ -178,9 +216,27 @@ function ownToday(){
   return workspaceHome(s.version?todo.join(''):ownStart(),ideasHTML);
 }
 
+function pulseCard(){
+  const p=own.pulse,ranked=p?.ranked||own.ranked||[],change=p?.change;
+  const plan=own.research_status||'缺事前预案';
+  const research=own.study_status||({'研究失败':'调用失败','主动空仓':'无合适机会'}[plan]);
+  const status=[research&&research!==plan?'上轮研究 · '+esc(research):'',esc(plan),p?'盘前'+esc(p.research):''].filter(Boolean).join('　');
+  const head=p?`<small>${when(p.at)} ${esc(p.phase)} · 版本 ${esc(p.id.slice(0,10))}</small>`:'';
+  const swap=change?`<p>${esc(change.at)} ${change.previous?titleOf(change.previous)+' → ':''}${change.current?titleOf(change.current):'暂无首选'} · ${esc(change.reason)}</p>`:'';
+  const rows=ranked.slice(0,5).map((r,i)=>`<button class="line" data-desk="find" value="${esc(r.code)}"><span><b>${i+1}　${titleOf(r.code)}</b><small>${esc(r.origin||'AI 研究')} · ${esc(r.industry||data.summary[r.code]?.[1]||'行业待核')}</small></span><span class="${tone(r.net)}">${r.net==null?'资金待核':deskFlow(r.net)} ›</span></button>`+
+    `<details data-k="pick-${esc(r.code)}"><summary>为什么关注</summary><p>${esc(r.reason)}</p><p>放弃条件 · ${esc(r.invalidation)}</p></details>`).join('');
+  let detail='';
+  if(p){
+    const sectors=p.sectors.map(s=>`${esc(s.industry)} ${deskFlow(s.net)}（${s.count} 只）`).join('、');
+    const watch=Object.entries(p.watch).map(([c,w])=>`<p>${titleOf(c)} · ${esc(w.issues.join('、')||'继续观察')}${w.auction.length?' · 竞价 '+w.auction.length+' 档':''}${p.holdings[c]?' · 模拟持仓'+esc(p.holdings[c].action):''}</p>`).join('');
+    detail=`<p>当档行情 ${p.covered} / ${p.universe} 只 · 资金 ${p.flow_count} 只${p.flow_at?' · '+esc(p.source)+' '+when(p.flow_at):''}</p><p>行业净额 · ${sectors||'缺可比资金'}</p><details data-k="pulse"><summary>复核依据和缺口</summary><p>${esc(p.reason||p.research)}</p>${watch}<p>${esc(p.gaps.join('、'))}</p></details>`;
+  }
+  return block('AI 主动研究',`${head}<p>${status}</p>${swap}${rows}${detail}`);
+}
+
 function ownIdeas(){
   const {ideas}=ownPlans();
-  return block('AI 当日预案',ideas.map(planRow).join('')||`<p>${own.plans.length?'当日预案均与现有持仓有关，请到持仓查看':esc(own.research)}</p>`);
+  return pulseCard()+block('AI 当日预案',ideas.map(planRow).join('')||`<p>${own.plans.length?'当日预案均与现有持仓有关，请到持仓查看':esc(own.research)}</p>`);
 }
 
 function ownComparisons(){
@@ -189,14 +245,77 @@ function ownComparisons(){
   return block('A1、A2、D1 对照 <small>模拟</small>',`<table class="versus"><thead><tr><th>账户</th><th>期末权益</th><th>累计收益</th></tr></thead><tbody>${rows}</tbody></table><small>各账户单独记账，截止日可能不同</small>`);
 }
 
+function studyDaily(d){
+  if(!d?.outcomes) return `<p>${esc(d?.status||'研究原件或版本待核')}</p>`;
+  const reasons=rows=>rows.map(r=>`<p><b>${esc(r.name)} ${esc(r.code.slice(2))}</b> · ${esc(r.reason)}</p>`).join('');
+  const review=d.outcomes.map(r=>r.issue?`<p>${r.n} 日 · ${esc(r.issue)}</p>`:
+    `<p><b>${r.n} 日</b> · 入选后下跌 ${r.ranked?r.lost+'/'+r.ranked:'—'} · 未选后上涨 ${r.rejected?r.missed+'/'+r.rejected:'—'}<br><small>${esc(r.day)} · ${r.unknown} 只待核</small></p>`+
+    r.cases.map(c=>`<p>${esc(c.kind)} · ${esc(c.name)} ${gain(c.change)}<br>${esc(c.reason)}</p>`).join('')).join('');
+  return `<p>扫描 ${d.scanned} 只 · 可比 ${d.comparable} 只 · 入选 ${d.ranked.length} 只</p>
+    <p>${esc(d.reason)}</p><small>${esc(d.status)} · ${esc((d.decision||d.version).slice(0,10))}</small>
+    <details data-k="selection"><summary>入选与排除理由</summary>${reasons(d.ranked)||'<p>本轮无入选</p>'}<b>深研后排除 ${d.removed.length} 只</b>${reasons(d.removed)}</details>
+    <details data-k="omissions"><summary>错误与遗漏归因</summary><small>按研究日收盘至各期收盘比较，列两组中波动最大的个例。缺连续报价或权息待核时剔除。涨跌不代表能成交。</small>${review}</details>`;
+}
+
+function studyValidation({archive,gates:g,versions}){
+  const a=archive.latest,counts=v=>`历史 ${v.history}/${g.history_n} · 独立 ${v.independent}/${g.holdout_n} · 真实前向 ${v.forward}/${g.forward_n}`;
+  const history=a.segments.map(s=>`<p>${esc(s.name)} ${s.n} 批 · 净收益 ${gain(s.net)}<br>压力净收益 ${gain(s.stress)} · 最大回撤 ${percent(s.dd)}</p>`).join('');
+  const prior=archive.previous.map(v=>`<p><b>${esc(v.name)} · ${esc(v.status)}</b><br>${esc(v.reason)}</p>`).join('');
+  const current=versions?.map(v=>`<p><b>${esc(v.name)}</b> · L${v.level} · ${esc(v.reason)}<br><small>${esc(v.version.slice(0,10))} · ${counts(v)}</small></p>`).join('');
+  return block('策略验证与淘汰',`<b>第四轮 · ${esc(a.name)} · ${esc(a.status)}</b><p>${esc(a.reason)}</p>
+    <small>${counts(a)} 批</small><details data-k="round"><summary>回测结果与晋级条件</summary>${history}
+    <p>两段均为已知历史。常规成本 ${a.terms.fee_pct}%，压力成本 ${a.terms.stress_pct}%，回撤上限 ${g.max_drawdown}%。两档净收益须为正，胜过基准和市场，去掉最好的 ${g.trim_pct}% 后仍须为正。</p>
+    <small>第 ${archive.attempt} 次登记 · ${esc(a.version)}<br>登记 ${esc(a.registration.slice(0,12))} · 结果 ${esc(a.result.slice(0,12))}</small></details>
+    <details data-k="old"><summary>第三轮淘汰与待核</summary>${prior}</details>
+    <details data-k="versions"><summary>持续验证记录</summary>${current||(versions?'暂无新增登记':'进化记录待核')}</details>
+    <small>各阶段独立计批，达到数量仍需核对收益、回撤和独立审查。研究通过不会自动启用。</small>`);
+}
+
+function studyExits({exits:x,horizons}){
+  const rows=x?.groups?.map((e,i)=>{
+    const title=`${esc(e.day)} · ${esc(e.code.slice(2))}`;
+    if(e.issue) return `<p>${title} · ${esc(e.issue)}</p>`;
+    const names={A:'持有',B:'分批减仓',C:'清仓',D:e.route};
+    const paths=Object.entries(e.paths).map(([k,p])=>{
+      const name=esc(names[k]);
+      if(p.issue) return `<p>${name} · ${esc(p.issue)}</p>`;
+      const values=p.values.map((r,j)=>`<tr><th scope="row">${horizons[j]} 日</th>${r?`<td>${gain(r[0])}</td><td>${gain(r[1])}</td>`:'<td colspan="2">未到期</td>'}</tr>`).join('');
+      return `<details data-k="exit-${i}-${k}"><summary>${k} · ${name}${p.partial?' · 未全部成交':''}</summary><table class="versus"><thead><tr><th>期限</th><th>净收益率</th><th>相对持有</th></tr></thead><tbody>${values}</tbody></table></details>`;
+    }).join('');
+    return `<details data-k="exit-${i}"><summary>${title} · ${esc(e.route)}</summary>${e.reason?`<p>${esc(e.reason)}</p>`:''}${paths}<small>${esc(e.gaps.join('、'))}</small></details>`;
+  }).join('');
+  return block('模拟退出对照',`<small>${x?.day?'截至 '+esc(x.day)+' · ':''}持有、分批减仓、清仓、换股或留现</small>
+    ${x?.issue?`<p>${esc(x.issue)}</p>`:''}${rows||(!x?.issue?`<p>${x?'暂无可展示的模拟持仓样本':'退出原件待核'}</p>`:'')}
+    <small>${horizons.join('、')} 个交易日 · 减仓按起点可拆量减半，清仓限可卖量。按模拟成交扣费，相对持有为两者的收益率之差。缺资料本身不构成卖出依据。</small>`);
+}
+
+async function loadStudies(day){
+  const host=byId('studies');
+  if(!host) return;
+  host.innerHTML='<p role="status">正在核对研究记录…</p>';
+  try{
+    const res=await fetch('/office',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'desk-studies',day})});
+    if(!res.ok) throw Error();
+    const result=await res.json();
+    const dates=result.days.map(d=>`<option${d===result.day?' selected':''}>${esc(d)}</option>`).join('');
+    host.innerHTML=`<div>${block('每日研究', (dates?`<label>研究日 <select>${dates}</select></label>`:'')+studyDaily(result.daily))}${studyExits(result)}</div><div>${studyValidation(result)}</div>`;
+    const picker=host.querySelector('select');
+    if(picker){picker.onchange=()=>loadStudies(picker.value);if(day) picker.focus({preventScroll:true})}
+  }catch{host.innerHTML='<p role="status">研究档案读取失败，请重新打开成绩页。</p>'}
+}
+
 function ownResults(){
   const {simulation:m,state:s}=own,d=m?.close;
-  const trades=m?.trades.map(t=>`<p>${when(t.finish)} · ${titleOf(t.code)} ${esc(t.action)} ${t.provisional?'暂估':t.qty?bookQty(t.code,t.qty):'未成交'}<br>${[t.reason||t.note].filter(Boolean).map(x=>esc(x)+' · ').join('')}费用 ${money(t.fee)} · ${esc(t.execution?.status||'可成交性待核')}</p>`).join('');
-  const million=block('AI 百万账户 <small>模拟</small>',d?`<small>${esc(d.day)} 日结${m.pending.length||d.pending.length?' · 暂估':''}</small>
+  const trades=m?.trades.slice().reverse().map(t=>`<p>${when(t.finish)} · ${titleOf(t.code)} ${esc(t.action)} ${t.provisional?'暂估':t.qty?bookQty(t.code,t.qty):'未成交'}${t.reason||t.note?'<br>'+esc(t.reason||t.note):''}${executionFacts({...t,planned_qty:t.plan?.planned_qty})}</p>`).join('');
+  const positions=m&&Object.entries(m.positions).map(([c,h])=>`<p>${deskButton('sim',c,titleOf(c)+' ›')}　${bookQty(c,h.qty)} · 成本 ${money(h.cost)}</p>`).join('');
+  const close=d?`<small>${esc(d.day)} 日结${d.equity==null?' · 缺估值':d.pending.length?' · 暂估':''}</small>
     <div class="pair"><div>总资产<strong>${money(d.equity)}</strong></div><div>当日盈亏<strong class="${tone(d.pnl)}">${signed(d.pnl)}</strong></div></div>
     <p>当日收益率 ${gain(d.daily_return)} · 累计 ${gain(d.total_return)}</p>
-    <p>最大回撤 ${percent(m.max_drawdown)}${m.recovery_days==null?'':` · 恢复用 ${m.recovery_days} 个自然日`} · 累计费用 ${money(m.fees)}${m.incomplete?'<br>有交易日待核，回撤只按已核日结计算':''}</p>
-    <details data-k="million"><summary>模拟持仓与最近成交</summary><p>${bookPositions(Object.fromEntries(Object.entries(m.positions).map(([c,p])=>[c,p.qty])))}</p>${trades||'<p>暂无成交</p>'}</details>`:'<p>没取到已核日结</p>');
+    <p>日结仓位 ${percent(d.invested_ratio)} · 同期基准 ${gain(d.benchmark_return)}<br>最大回撤 ${percent(m.max_drawdown)}${m.recovery_days==null?'':` · 恢复用 ${m.recovery_days} 个自然日`}${m.incomplete?'<br>有交易日待核，回撤仅供参考':''}</p>`:'<p>没取到已核日结</p>';
+  const million=block('AI 百万账户 <small>模拟</small>',close+(m?`
+    <p>起始资金 ${money(m.capital)} · 当前账面现金 ${money(m.cash)} · 累计费用 ${money(m.fees)}</p>
+    ${m.pending.length||m.uncertain?.length?'<p>有成交或渠道回执待核，当前余额和持仓暂估。</p>':''}
+    <details data-k="million"><summary>模拟持仓与最近成交</summary>${positions||'<p>账面无持仓</p>'}<small>按首次受理价核算，盘口和 T+1 单列核验。</small>${trades||'<p>暂无成交</p>'}</details>`:''));
   let mine=ownStart();
   if(s.version){
     const {last,stale}=ownValue(s);
@@ -205,12 +324,13 @@ function ownResults(){
       ${plot(s.curve.map(p=>p.gain),0,'历次估值收益率')}<p>回撤 ${percent(last.drawdown)} · 最大回撤 ${percent(last.maximum)} · 累计费用 ${money(s.fees)}</p>`);
   }
   return `<div class="columns"><div>${million}${ownComparisons()}</div>
-    <div>${mine}</div></div>`;
+    <div>${mine}</div></div><div id="studies" class="columns"></div>`;
 }
 
 function ownMore(){
-  return block('常用',`<a class="line" href="#messages">消息中心</a><a class="line" href="#drill">演练消息</a><a class="line" href="/devices">登录设备与退出</a>`)+
-    block('演练资料',`<p>以下来自虚构账户，与个人账本无关。</p><div class="actions">${btn('history','复评演练记录')}${btn('export','导出演练记录')}</div>`)+research();
+  const archive=data.states&&data.paired&&data.etfs?research():'<p>本批没有演练研究档案。</p>';
+  return block('常用',`<a class="line" href="#messages">消息中心</a><a class="line" href="/devices">登录设备与退出</a>`)+
+    `<details><summary>演练专区 · 虚构账户</summary><a class="line" href="#drill">演练消息</a><div class="actions">${btn('history','复评演练记录')}${btn('export','导出演练记录')}</div>${archive}</details>`;
 }
 
 function drawOwn(){
@@ -220,7 +340,9 @@ function drawOwn(){
   const open=[...host.querySelectorAll('details[open][data-k]')].map(d=>d.dataset.k);
   const held=host.contains(document.activeElement)&&document.activeElement,key=held&&held.closest('details[data-k]')?.dataset.k;
   const editor=host.querySelector('#desk-question'),cursor=held&&held===editor?[editor.selectionStart,editor.selectionEnd]:null;
+  const studies=host.querySelector('#studies');
   host.innerHTML=host.drawn=html;
+  if(view==='results'&&studies) byId('studies').replaceWith(studies);
   if(view==='home'||view==='ask') restoreWorkspace(host,cursor);
   for(const d of host.querySelectorAll('details[data-k]')) d.open=open.includes(d.dataset.k);
   if(held) ([...host.querySelectorAll('summary,a,button')].find(e=>e.outerHTML===held.outerHTML)||
@@ -243,10 +365,11 @@ function ownCaption(){
 // quiet 用于停留期间的定时重读，成功时不播报。
 async function renderOwn(message='',resume=false,quiet=false){
   const run=++ownRun,status=byId('status'),asked=Date.now();
-  const stockChat=view==='ask'&&(data.media?section==='个股':desk.code)&&!masked;
+  const stockChat=view==='ask'&&desk.code&&(!data.media||section==='个股')&&!masked;
   if(view==='ask') document.querySelector('footer span').textContent=stockChat?'个股问答仅保留在本页':data.marketOnly?'行情只读':'演练与研究资料';
   if(!ownPages[view]&&!stockChat){
-    byId('caption').textContent={drill:'以下全部为虚构演练，与个人提醒无关',ask:masked?'':data.marketOnly?'行情只读，请从今天选择股票':'以下为演练，使用公开资料和虚构样例'}[view]||'';
+    desk.run++;
+    byId('caption').textContent={drill:'以下全部为虚构演练，与个人提醒无关',ask:masked?'':data.marketOnly||!desk.code?'请搜索或从今天选择股票':'以下为演练，使用公开资料和虚构样例'}[view]||'';
     byId('content').innerHTML=({more:ownMore,drill:messages,ask})[view](nowCard());
     return;
   }
@@ -265,6 +388,7 @@ async function renderOwn(message='',resume=false,quiet=false){
     else if(status.querySelector('[data-do=read-book]')) status.textContent='';
     drawOwn();ownCaption();
     if((view==='home'||stockChat)&&data.marketDay) loadDeskTape();
+    if(view==='results'&&!byId('studies')?.hasChildNodes()) loadStudies();
     if(bookPrefill){
       if(own.state.version) bookForm('fill',bookPrefill);
       else status.textContent='请先填写期初余额，开账后再补核本次成交。';

@@ -12,6 +12,7 @@ BJ = timezone(timedelta(hours=8))
 JOBS = {'01': 'auction', '02': 'midday', '03': 'close', '04': 'close', '05': 'report', '06': 'capture'}
 STAGES = {'11': 'am', '12': 'noon', '13': 'close', '14': 'final'}
 NOTICES = {'20':'0830','21':'1135','22':'1430','23':'1630','24':'0845'}
+UNIFIED_NOTICES = {'30':'0929','31':'2200'}
 
 
 def stamp(text):
@@ -37,6 +38,11 @@ def complete_report(due, slot, source, rows):
         return False
     labels = [row[0] for row in rows]
     day = str(due.date())
+    if slot=='0929':
+        return (day+' 09:26' <= source <= day+' 09:29' and source.startswith(day+' 09:')
+                and labels==['竞价复核','首选变化','观察依据','失效条件'])
+    if slot=='2200':
+        return source==day and labels==['次日计划','研究依据','关注条件','有效期']
     if slot in ('0830','0845'):
         if source != previous_session(due.date()):
             return False
@@ -47,7 +53,10 @@ def complete_report(due, slot, source, rows):
             return len(labels)>=6 and labels[-5:]==['主要依据','开盘确认','放弃条件','风险与局限','市场背景']
         first = '上日收盘'
     else:
-        if source != day + {'1135':' 11:30','1430':' 14:29','1630':''}[slot]:
+        if slot=='1430':
+            if source not in {f'{day} 14:{minute}' for minute in range(25,31)}:
+                return False
+        elif source != day + {'1135':' 11:30','1630':''}[slot]:
             return False
         first = '收盘统计' if slot=='1630' else '样本变化'
     return labels == [first,'AI 观察','局限','待核对']
@@ -78,19 +87,30 @@ def success(key, due, data, wealth, wx):
         if not target:
             return None
         result = json.loads((data/'ai_million/research'/f'{target}.json').read_bytes())
+        window = 60 if (data.parent/'unified_enabled').is_file() else 12
+        if window == 60:
+            scan = json.loads((data/'automation'/day/'2045-scout-local.json').read_bytes())
+            if (not scan.get('finance_version') or result.get('study',{}).get('version') != scan['finance_version']
+                    or not due <= stamp(scan['at']) <= stamp(result['reviewed_at'])):
+                return None
         if (result['day']==day and result['target']==str(target) and result['reason'].strip()
                 and result['model'] and result['model']!='隔离验证' and isinstance(result['reports'],list)
                 and result['status']==('已有预案' if result['reports'] else '主动空仓')
-                and due <= stamp(result['reviewed_at']) <= stamp(result['finished_at']) < due+timedelta(minutes=12)):
+                and due <= stamp(result['reviewed_at']) <= stamp(result['finished_at']) < due+timedelta(minutes=window)):
             return stamp(result['finished_at'])
         return None
-    if key in NOTICES:
-        slot = NOTICES[key]
+    if key in NOTICES or key in UNIFIED_NOTICES:
+        slot = (NOTICES | UNIFIED_NOTICES)[key]
         name = 'preopen' if slot=='0845' else 'wealth-'+slot
         receipt = json.loads((wx/f'analysis-{due:%Y%m%d}-{name}.json').read_bytes())
         start,end = stamp(receipt['time']),stamp(receipt['finish'])
         report = 'morning' if slot=='0845' else name
         date_text,source,rows = json.loads((wx.parent/'ashare-preopen/reports'/f'{day}-{report}.json').read_bytes())
+        if (data.parent/'unified_enabled').is_file() and slot!='0845':
+            entry = json.loads((data/'session-review'/day/'notices'/f'{due:%Y%m%d}-{name}.json').read_bytes())
+            if (entry['receipt']!=receipt or entry['report']!=[date_text,source,rows]
+                    or not entry['version'] or entry['version'][:10] not in rows[0][1]):
+                return None
         window = 40 if slot=='0845' else 1
         if (date_text==day and complete_report(due,slot,source,rows)
                 and due <= start <= end < due+timedelta(minutes=window)

@@ -1,5 +1,6 @@
 """样例工作台与独立登录后的个人账本。"""
 import csv
+import gzip
 from datetime import datetime
 import math
 import re
@@ -60,6 +61,67 @@ def _desk_tape(root, codes, market_day, now):
     return dict(day=day, phase=phase, routine=ROUTINE if session else {}, rows=rows, refs=refs)
 
 
+def _desk_panel(root, day, codes, now):
+    from . import evo_store, finance_packet
+    try:
+        source = finance_packet.scan_at(root, day, now)
+        version = source.get('finance_version')
+        if not version or not re.fullmatch('[0-9a-f]{64}',version):
+            return None
+        path = root/'ai_million/studies'/day/(version+'.json')
+        if not path.is_file():
+            return None
+        saved = json.loads(path.read_bytes())
+        if saved.get('model')=='隔离验证':
+            return None
+        if saved['version'] != version or datetime.fromisoformat(saved['at']) > now:
+            raise ValueError('研究回执版本或时点待核')
+        if 'panel' not in saved or 'study' not in saved:
+            return dict(status=saved['status'], version=version)
+        panel, study = saved['panel'], saved['study']
+        calls = saved['attempts'][-1][-1]['members']
+        proof = dict(panel, calls=calls)
+        key = proof.pop('id')
+        decision = study['decision']
+        if (panel['version'] != version or study['day'] != day or study['version'] != version
+                or key != decision['id'] or evo_store.digest(proof) != key
+                or datetime.fromisoformat(panel['cutoff']) > now):
+            raise ValueError('研究资料或时点不符')
+        return dict(id=key, version=version, cutoff=panel['cutoff'], until=decision['until'],
+                    expired=now>=datetime.fromisoformat(decision['until']), status=panel['status'],
+                    members={k:{f:c.get(f) for f in ('role','model','status','returned','actual_model','version',
+                             'ms','cost_fen','total_tokens','error','http')} for k,c in calls.items()},
+                    stocks={c:panel['decisions'][c] for c in codes if c in panel['decisions']})
+    except (KeyError, ValueError, TypeError, IndexError, OSError):
+        return dict(status='研究版本或时点待核，已失效')
+
+
+def _stock_index(root, data):
+    day = data['marketDay']
+    source = root/'daily'/day/'market.csv'
+    if not source.is_file():
+        return
+    with source.open(encoding='utf-8-sig', newline='') as stream:
+        for row in csv.DictReader(stream):
+            code = row['code']
+            if (code in data['summary'] or row['trade_date']!=day
+                    or not re.fullmatch(r'(sh|sz|bj)\d{6}',code)):
+                continue
+            pct, net = (float(row[k]) if row.get(k) else None for k in ('pct','net_main'))
+            data['summary'][code] = [row['name'], row.get('industry'), pct, net]
+
+
+def _stock_daily(root, code, day):
+    source = root/'bars.csv.gz'
+    if not source.is_file():
+        return []
+    with gzip.open(source,'rt',encoding='utf-8-sig') as stream:
+        fields = next(csv.reader(stream))
+        rows = csv.DictReader((line for line in stream if code in line), fieldnames=fields)
+        return sorted([r['date'], *(float(r[k]) for k in ('open','high','low','close'))]
+                      for r in rows if r['code']==code and r['date']<=day and float(r['volume'])>0)[-48:]
+
+
 def local_server(folder, state, *, public_ai=False, archives=None, push=None, private=False,
                  trial_transport=None, personal_data=None, market_only=False, desk_ai=False):
     if personal_data is not None and (not private or trial_transport is not None):
@@ -83,9 +145,9 @@ def local_server(folder, state, *, public_ai=False, archives=None, push=None, pr
     data['ledger'] = True
     data['personalBook'] = personal_data is not None
     def can_read_market():
-        return (desk_ai and private and not market_only and personal_data is not None and
+        return (desk_ai and private and personal_data is not None and
                 all((personal_data.parent/f'{name}_enabled').is_file()
-                    for name in ('formal', 'independent', 'personal_book', 'relay')))
+                    for name in ('formal', 'independent', 'relay')))
     data['deskAI'] = can_read_market()
     if market_only:
         data['marketOnly'] = True
@@ -108,6 +170,8 @@ def local_server(folder, state, *, public_ai=False, archives=None, push=None, pr
         del data['messages']
     ledger = Ledger(state.parent, archives, personal_data=personal_data)
     def render(current):
+        if personal_data is not None and current.get('marketDay'):
+            _stock_index(personal_data, current)
         return dashboard({k:v for k,v in current.items() if k not in ('replay','exits','industry')}).encode()
 
     page = render(data)
@@ -199,7 +263,8 @@ def local_server(folder, state, *, public_ai=False, archives=None, push=None, pr
             try:
                 raw = self.rfile.read(size)
                 if market_only and (self.path,json.loads(raw).get('op')) not in {
-                        ('/book','read'), ('/office','desk-tape'), ('/office','state')}:
+                        ('/book','read'), ('/office','desk-tape'), ('/office','desk-daily'),
+                        ('/office','desk-reading'), ('/office','desk-studies'), ('/office','state')}:
                     reply = dict(error='行情只读，暂未开放写入')
                     return self.send(json.dumps(reply, ensure_ascii=False).encode(),'application/json')
                 if history:
@@ -221,23 +286,62 @@ def local_server(folder, state, *, public_ai=False, archives=None, push=None, pr
                         reply = dict(error=str(exc))
                 else:
                     req = json.loads(raw)
-                    if req['op']=='desk-tape' and personal_data is not None:
+                    if req['op']=='desk-star' and personal_data is not None:
+                        code = req['code']
+                        if (set(req)!={'op','code','add'} or type(req['add']) is not bool
+                                or not re.fullmatch(r'(sh|sz|bj)[0-9]{6}',code)):
+                            raise ValueError('自选仅接受证券代码和添加或移除操作')
+                        with office.lock:
+                            stars = office.state.get('stars', [])
+                            if (code in stars) != req['add']:
+                                updated = stars+[code] if req['add'] else [c for c in stars if c!=code]
+                                office.state['stars'] = updated
+                                try:
+                                    office.save('stars', '更新自选')
+                                except OSError:
+                                    office.state['stars'] = stars
+                                    office.state['log'].pop()
+                                    raise
+                                stars = updated
+                            reply = dict(stars=stars)
+                    elif req['op']=='desk-studies' and private and personal_data is not None:
+                        from . import wealth_policy, wealth_studies
+                        reply = wealth_studies.overview(personal_data, wealth_policy.datetime.now(wealth_policy.BJ), req.get('day'))
+                    elif req['op']=='desk-tape' and personal_data is not None:
                         from . import wealth_policy
-                        reply = _desk_tape(personal_data, req['codes'], office.data['marketDay'],
-                                           wealth_policy.datetime.now(wealth_policy.BJ))
+                        now = wealth_policy.datetime.now(wealth_policy.BJ)
+                        day = office.data['marketDay']
+                        reply = _desk_tape(personal_data, req['codes'], day, now)
+                        reply['panel'] = _desk_panel(personal_data, day, req['codes'], now)
+                        reply['quoteVersion'] = office.data.get('quoteVersion')
+                        if not market_only:
+                            reply['stars'] = office.state.get('stars', [])
+                    elif req['op']=='desk-daily' and personal_data is not None:
+                        current = office.data
+                        if (req['code'] not in current['summary'] or req['marketDay']!=current['marketDay']
+                                or req.get('quoteVersion')!=current.get('quoteVersion')):
+                            reply = dict(error='行情批次已变，请刷新页面')
+                        else:
+                            reply = dict(bars=_stock_daily(personal_data,req['code'],current['marketDay']))
                     elif req['op']=='desk-reading':
                         if not can_read_market():
                             return self.send_error(403)
-                        from . import wealth_policy
+                        from . import session_review, wealth_policy
                         current = office.data
-                        if set(req) != {'op','code','topic','day','phase','marketDay'}:
+                        if set(req) - {'quoteVersion','decision','pulse'} != {'op','code','topic','day','phase','marketDay'}:
                             raise ValueError('仅接受标的、行情主题和资料时段')
                         now = wealth_policy.datetime.now(wealth_policy.BJ)
                         tape = _desk_tape(personal_data, [req['code']], current['marketDay'], now)
-                        if (req['day'], req['phase'], req['marketDay']) != (str(now.date()), tape['phase'], current['marketDay']):
-                            reply = dict(error='时段或收盘资料已更新，请刷新后再问。')
+                        panel = _desk_panel(personal_data, current['marketDay'], [req['code']], now)
+                        pulse = session_review.latest(personal_data, now)
+                        if ((req['day'], req['phase'], req['marketDay']) != (str(now.date()), tape['phase'], current['marketDay'])
+                                or req.get('quoteVersion') != current.get('quoteVersion')
+                                or req.get('pulse') != pulse.get('id')
+                                or req.get('decision') != (panel or {}).get('id')):
+                            reply = dict(error='决策、时段或收盘资料已更新，请刷新后再问。')
                         else:
                             reply = desk_reading(current, tape, req['code'], req['topic'], now)
+                            reply['pulse'] = pulse.get('id')
                     elif req['op']=='interpret':
                         if not public_ai:
                             self.send_error(403)

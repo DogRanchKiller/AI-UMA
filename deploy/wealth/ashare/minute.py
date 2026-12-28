@@ -147,10 +147,15 @@ def _plan(day, *, scheduled=None):
         if paths.private_jobs():
             from . import decision_sim
             extra.update(c for c in decision_sim.watch(day) if c not in names or board.tradable_name(names[c] or ''))
+            if (paths.HOME/'unified_enabled').is_file() and paths.enabled('research_jobs'):
+                from . import session_review
+                review = session_review.latest(paths.DATA,scheduled)
+                extra.update(c for c in review.get('focus',[]) if board.is_main(c)
+                             and (c not in names or board.tradable_name(names[c] or '')))
             research = paths.DATA / 'ai_million' / 'research' / f'{day}.json'
             if (paths.HOME/'million_writer_enabled').is_file() and research.is_file():
                 sealed = json.loads(research.read_bytes())
-                if sealed['status'] == '已有预案' and sealed['target'] == str(day):
+                if sealed['status'] == '已有预案' and sealed['target'] == str(day) and sealed.get('model')!='隔离验证':
                     extra.update(r['code'] for r in sealed['reports'])
     plan = dict(day=str(day), source=source, codes=sorted(extra) + sorted(codes - extra), extra=len(extra - codes),
                 reconstructed=closing)

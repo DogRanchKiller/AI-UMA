@@ -390,6 +390,11 @@ def daypack(frame, day, log, *, offline=False):
             tmp = archive.with_suffix('.tmp')
             tmp.write_bytes(raw)
             tmp.replace(archive)
+            import json
+            from datetime import datetime
+            receipt = dict(path=archive.name, kind='daypack', day=stamp, sha256=hashlib.sha256(raw).hexdigest(),
+                           received=datetime.now(history.BJ).isoformat())
+            archive.with_suffix('.receipt.json').write_text(json.dumps(dict(files=[receipt])), encoding='utf8')
         if not offline:
             log(f'{stamp} 通达信 {len(main)} 只，对照 {matched}/{len(known)}，补 {len(additions)} 行，sha256={hashlib.sha256(raw).hexdigest()}')
         return pd.DataFrame(additions, columns=COLS[:-1]), halted

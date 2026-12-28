@@ -136,7 +136,9 @@ def test_unified_stages_and_notices_are_additive_and_gated(state):
     assert check['ok'] and check['mode'] == check['installed'] == 'unified'
     assert set(observer.independent_plan(at('19:55'), state)) == {'11','12','13','26'}
     (state/'relay_enabled').touch()
-    assert set(observer.independent_plan(at('19:56'), state)) == {'11','12','13','14','20','21','22','23','26'}
+    assert set(observer.independent_plan(at('19:56'), state)) == {'11','12','13','14','20','21','22','23','26','30'}
+    (state/'preopen_notify_enabled').touch()
+    assert set(observer.independent_plan(at('22:02'),state)) == {'11','12','13','14','20','21','22','23','26','30','31'}
     assert not hk_schedule.installation(state, original)['ok']
     assert not hk_schedule.installation(state, cron + rows[0] + b'\n')['ok']
     (state/'independent_enabled').unlink()
@@ -146,44 +148,123 @@ def test_unified_stages_and_notices_are_additive_and_gated(state):
               ('wealth.am','wealth.noon','wealth.close','wealth.final','notify','million','scout-local')}
     assert by_job == {'wealth.am':['09:46','09:51','09:58'], 'wealth.noon':['12:36','12:41','12:48'],
                       'wealth.close':['16:26','16:31','16:38'], 'wealth.final':['19:36','19:41','19:48'],
-                      'notify':['08:30','11:35','14:30','16:30'], 'million':['16:30'], 'scout-local':['20:15']}
+                      'notify':['08:30','09:29','11:35','14:30','16:30','22:00'], 'million':['16:30'], 'scout-local':['20:15']}
     holiday = hk_schedule.coverage(date(2027,1,1), unified=True)['counts']
     assert holiday['million'] == 1 and not any(k.startswith('wealth.') or k=='notify' for k in holiday)
 
 
-def test_unified_four_full_notices_have_distinct_receipts(channel, monkeypatch):
+def test_session_brief_keeps_missing_plan_and_version(channel):
+    from ashare import evo_store
+    pre, wealth, post = channel
+    clock = at('08:30')
+    row = dict(at=at('08:12').isoformat(),day=str(clock.date()),prior='2026-12-31',plan='缺事前预案',
+               sectors=[],ranked=[],holdings={},gaps=['隔夜待核'],universe=3000,phase='盘前',reason='缺少公告原文')
+    row['id'] = evo_store.digest(row)
+    evo_store.seal(pre.DATA/'session-review'/row['day']/'0812.json',row)
+    day,stamp,rows = wealth.ai_brief(pre,clock.date(),'0830')
+    assert hk_probe.complete_report(clock,'0830',stamp,rows)
+    assert '缺事前预案' in rows[0][1] and row['id'][:10] in rows[0][1] and rows[1][1]=='缺少公告原文'
+    assert not post.called
+
+
+def test_unified_six_full_notices_have_distinct_receipts(channel, monkeypatch):
+    from ashare import evo_store
     pre, wealth, post = channel
     monkeypatch.setenv('ASHARE_HOME', str(pre.STATE))
     pre.ROOT = pre.WX.parent/'ashare-preopen'
     (pre.ROOT/'reports').mkdir(parents=True)
     (pre.ROOT/'reader.bin').write_bytes(b'fixture')
-    for flag in ('core_only','independent','unified','relay'):
+    for flag in ('core_only','independent','unified','relay','preopen_notify'):
         (pre.STATE/f'{flag}_enabled').touch()
     for day in ('2026-12-31','2027-01-04'):
         folder = pre.DATA/'ai-runs'/day
         folder.mkdir(parents=True)
         pre.dump(folder/'close-1.json',dict(prospective=True,packet=dict(date=day,facts='收盘样例'),
                  answer=dict(date=day,summary='观察',counter='局限',verify='核对')))
-    folder = pre.DATA/'minute/2027-01-04/slots'
-    folder.mkdir(parents=True)
-    for hm in ('1100','1130','1359','1429'):
-        pre.dump(folder/(hm+'.json'),dict(day='2027-01-04',minute=hm[:2]+':'+hm[2:],rows={
-                 'sample':dict(issues=[],quote_at='20270104'+hm+'00',price=10)}))
-    monkeypatch.setattr(pre.ai_relay,'ask',lambda *a,**kw:dict(summary='样本持平',counter='有限',verify='核对'))
+    for hm in ('08:12','09:27','11:30','14:26','15:00'):
+        row = dict(day='2027-01-04',prior='2026-12-31',at=at(hm).isoformat(),ranked=[],plan='缺事前预案',
+                   reason='样本不足',gaps=[],holdings={},sectors=[],covered=1,universe=2)
+        row['id'] = evo_store.digest(row)
+        evo_store.seal(pre.DATA/'session-review'/row['day']/(hm.replace(':','')+'.json'),row)
+    evo_store.seal(pre.DATA/'automation/2027-01-04/2045-scout-local.json',
+                   dict(day='2027-01-04',at=at('20:53').isoformat(),finance_version='c'*64))
+    evo_store.seal(pre.DATA/'ai_million/research/2027-01-05.json',dict(day='2027-01-04',target='2027-01-05',study=dict(version='c'*64),
+        packet=dict(decision=dict(id='b'*64)),reviewed_at=at('21:44').isoformat(),finished_at=at('21:45').isoformat(),
+        model='decision',reason='缺原件',status='缺资料',reports=[]))
     pre.link = lambda *_: pre.URL+'A'*100
-    for key,hm in [('20','08:30'),('21','11:35'),('22','14:30'),('23','16:30')]:
+    for key,hm in [('20','08:30'),('30','09:29'),('21','11:35'),('22','14:30'),('23','16:30'),('31','22:00')]:
         pre.now = lambda:at(hm)
         for _ in range(2):
             wealth.notify(hm.replace(':',''))
         assert hk_probe.success(key,at(hm),pre.DATA,None,pre.WX) == at(hm)
         path = pre.ROOT/'reports'/f"2027-01-04-wealth-{hm.replace(':','')}.json"
         day,source,rows = pre.read(path)
+        if hm=='08:30':
+            pre.now = lambda:at('08:45')
+            pre.independent_morning(pre.now(),deliver=pre.send)
+            assert hk_probe.success('26',pre.now(),pre.DATA,None,pre.WX)==pre.now() and post.call_count==1
+        if hm=='14:30':
+            assert source=='2027-01-04 14:26'
+            pre.dump(path,[day,source,[rows[0],['AI 观察','被替换的内容'],*rows[2:]]])
+            assert hk_probe.success(key,at(hm),pre.DATA,None,pre.WX) is None
+        if hm=='16:30':
+            assert '模拟日结待核' in rows[0][1]
+        if hm=='22:00':
+            assert '2027-01-05 · 缺资料' in rows[0][1] and 'bbbbbbbbbb' in rows[0][1]
         for bad_source,bad_rows in [(source,rows[:-1]), ('2026-12-30',rows),
                                     (source,rows[:-1]+[['待核对','   ']])]:
             pre.dump(path,[day,bad_source,bad_rows])
             assert hk_probe.success(key,at(hm),pre.DATA,None,pre.WX) is None
-    assert post.call_count == 4
-    assert len({r.kwargs['json']['client_msg_id'] for r in post.call_args_list}) == 4
+    assert post.call_count == 6
+    assert len({r.kwargs['json']['client_msg_id'] for r in post.call_args_list}) == 6
+
+
+def test_risk_collapses_same_minute_and_only_sends_deterioration(channel):
+    from ashare import evo_store, wechat_brief
+    pre,_,post = channel
+    (pre.ROOT/'reports').mkdir()
+    (pre.ROOT/'reader.bin').write_bytes((1000).to_bytes(4,'big')+bytes(range(48)))
+    for flag in ('independent','unified','research_jobs'):
+        (pre.STATE/f'{flag}_enabled').touch()
+    codes = ['sh600000','sh600036']
+    for hm in ('10:01','10:02'):
+        pre.now = lambda:at(hm)
+        row = dict(day='2027-01-04',at=at(hm).isoformat(),holdings={codes[0]:{}},blocked={codes[1]:[]},
+                   watch={c:dict(issues=['低于观察区间']) for c in codes})
+        row['id'] = evo_store.digest(row)
+        evo_store.seal(pre.DATA/'session-review'/row['day']/(hm.replace(':','')+'.json'),row)
+        for _ in range(2):
+            wechat_brief.risk(pre,pre.DATA,row)
+    assert post.call_count==1
+    payload = post.call_args.kwargs['json']
+    assert payload['url'].startswith(pre.URL) and not any(c in str(payload) for c in codes)
+    entry, = (pre.DATA/'session-review/2027-01-04/notices').glob('*.json')
+    report = pre.read(entry)
+    assert all(c in str(report['report']) for c in codes) and report['receipt']['status']=='accepted'
+
+
+@pytest.mark.parametrize('fault',['unknown','rejected','blocked'])
+def test_morning_fault_never_becomes_second_submission(channel,fault):
+    from deploy.test_wechat_hk import reply
+    import requests
+    pre,wealth,post = channel
+    for name in ('core_only','unified','independent','preopen_notify'):
+        (pre.STATE/f'{name}_enabled').touch()
+    pre.now = lambda:at('08:30')
+    if fault=='unknown':
+        post.side_effect=requests.Timeout()
+    elif fault=='rejected':
+        post.return_value=reply(dict(errcode=40001))
+    else:
+        pre.wx.authorize=MagicMock(side_effect=ValueError())
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            wealth.notify('0830')
+    assert pre.read(pre.WX/'analysis-20270104-wealth-0830.json')['status']==fault
+    pre.close_record=lambda *a,**kw:dict(packet=dict(date='2026-12-31',facts='事实'),answer=dict(summary='摘要',counter='局限',verify='核对'))
+    pre.now = lambda:at('08:45')
+    pre.independent_morning(pre.now(),deliver=pre.send)
+    assert post.call_count==int(fault!='blocked') and not (pre.WX/'analysis-20270104-preopen.json').exists()
 
 
 @pytest.mark.parametrize('notify',[False,True])
@@ -281,6 +362,78 @@ def test_s3_local_resume_sealed_input(state,monkeypatch):
     scan['universe']['sh600000']['close']=15
     hk_runtime.run('scout-local')
     assert calls==[10,10]
+
+
+@pytest.mark.parametrize('sealed', [False, True])
+def test_unified_research_uses_completed_feed_and_keeps_early_scan(state, monkeypatch, sealed):
+    from ashare import finance_packet, million_jobs, scout, session_review, wechat_brief
+    for flag in ('research_jobs','scout_local','million_writer','million_relay','unified'):
+        (state/f'{flag}_enabled').touch()
+    day = '2027-01-04'
+    monkeypatch.setenv('UMA_SCHEDULE','independent')
+    monkeypatch.setattr(hk_runtime,'NOW',at('20:15'))
+    monkeypatch.setattr(scout,'build',lambda *a,**kw:dict(day=day,universe={'sh600000':dict(close=10)}))
+    research = MagicMock(return_value=dict(status='缺资料'))
+    monkeypatch.setattr(million_jobs,'research',research)
+    hk_runtime.run('scout-local')
+    early = paths.DATA/'automation'/day/'2015-scout-local.json'
+    original = early.read_bytes()
+    assert not research.called
+    assert '29' not in observer.independent_plan(at('20:30'),state)
+    monkeypatch.delenv('UMA_SCHEDULE')
+    monkeypatch.setattr(hk_runtime,'NOW',at('20:45'))
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at('20:51')
+    monkeypatch.setattr(hk_runtime,'datetime',Clock)
+    launch = MagicMock(return_value=1)
+    monkeypatch.setattr(duty,'launch',launch)
+    with pytest.raises(SystemExit):
+        hk_runtime.run('tick')
+    launch.assert_called_once_with('feed',at('20:45'))
+    launch.return_value = 0
+    feed = paths.DATA/'decision'/f'{day}.json'
+    feed.parent.mkdir(exist_ok=True)
+    batch = dict(day=day,updated=day+'T16:48',collected_at=at('16:48').isoformat(),
+                 reports={},quotes={'sh600000':dict(pe=18)},news={},funds={})
+    feed.write_text(json.dumps(batch))
+    with pytest.raises(ValueError,match='末次决策补数'):
+        hk_runtime.run('tick')
+    final = early.with_name('2045-scout-local.json')
+    assert not research.called and not final.exists()
+    fresh = dict(batch,updated=day+'T20:50',collected_at=at('20:50').isoformat(),quotes={'sh600000':dict(pe=23)})
+    if sealed:
+        folder = feed.parent/'supplements'/day
+        folder.mkdir(parents=True)
+        (folder/'20270104T205000000000.json').write_text(json.dumps(fresh))
+        (folder/'20270104T205500000000.json').write_text(json.dumps(dict(batch,collected_at=at('20:55').isoformat())))
+    else:
+        feed.write_text(json.dumps(fresh))
+    hk_runtime.run('tick')
+    scan = json.loads(final.read_bytes())
+    assert early.read_bytes()==original and json.loads(feed.read_bytes())==(batch if sealed else fresh)
+    assert finance_packet.scan_at(paths.DATA,day,at('20:50'))==json.loads(original)
+    research.assert_called_once_with(scan,at('20:51'))
+    assert finance_packet.read(scan,at('20:51'))['stocks']['sh600000']['valuation']['value']=={'pe':23}
+    assert observer.independent_plan(at('21:45'),state)['29']==at('20:45').isoformat()
+    path = paths.DATA/'ai_million/research/2027-01-05.json'
+    path.parent.mkdir(parents=True,exist_ok=True)
+    result = dict(day=day,target='2027-01-05',model='decision',reason='观察',reports=[],status='主动空仓',packet={},
+                  reviewed_at=at('21:02').isoformat(),finished_at=at('21:04').isoformat())
+    path.write_text(json.dumps(result))
+    assert session_review._base(paths.DATA,at('08:05','2027-01-05'))['plan']=='缺事前预案'
+    for version, expected in [(json.loads(original)['finance_version'],None),(scan['finance_version'],at('21:04'))]:
+        path.write_text(json.dumps(dict(result,study=dict(version=version))))
+        assert hk_probe.success('29',at('20:45'),paths.DATA,None,None)==expected
+        base = session_review._base(paths.DATA,at('08:05','2027-01-05'))
+        if expected is None:
+            with pytest.raises(ValueError,match='末次补数版本'):
+                wechat_brief.scheduled(paths.DATA,at('22:00'))
+            assert base['plan']=='缺事前预案'
+        else:
+            assert '主动空仓' in wechat_brief.scheduled(paths.DATA,at('22:00'))[1][2][0][1]
+            assert base['plan']=='主动空仓' and base['version']==version
 
 
 def test_inspect_million_requires_close_and_finished_research(state):

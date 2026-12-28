@@ -10,7 +10,7 @@ sheet.addEventListener('close',()=>{
 function assistantRoute(){
   cancelMedia();
   generation++;
-  section=data.personalBook&&view==='ask'&&desk.code?'个股':'对话';
+  section=data.personalBook&&view==='ask'?'个股':'对话';
   if (selected && view==='market') previous=[selected];
 }
 async function requestOffice(body){
@@ -82,11 +82,11 @@ function assistantPanel(c){
   if(masked) return block('内容已隐藏','显示金额后可继续问答和预览。');
   const personal=data.personalBook&&view==='ask';
   const stock='<div id="own" class="ws-chat-page"></div>';
-  if(personal&&data.marketOnly) return section==='个股'?stock:block('个股问答','<a href="#home">到今天选择股票 ›</a>');
+  if(personal&&data.marketOnly) return desk.code?stock:block('个股问答','<a href="#home">到今天选择股票 ›</a>');
   const tabs=['对话','任务中心','记忆','图音'];
-  if(personal&&desk.code) tabs.unshift('个股');
+  if(personal) tabs.unshift('个股');
   const actions=`<div class="actions">${tabs.map(s=>`<button data-op="section" data-key="${s}" aria-pressed="${s===section}">${personal&&s==='对话'?'演练对话':s}</button>`).join('')}</div>`;
-  if(section==='个股') return `<div class="assistant">${actions}</div>${stock}`;
+  if(section==='个股') return `<div class="assistant">${actions}</div>`+(desk.code?stock:block('个股问答','<a href="#home">到今天选择股票 ›</a>'));
   const body=section==='对话'?chatBody(c):section==='历史'?historyBody():section==='图音'?preview():!office?'读取中…':section==='记忆'?memoryBody():taskBody();
   return `<div class="block assistant">${actions}${body}<p role="status" id="problem"></p></div>`;
 }

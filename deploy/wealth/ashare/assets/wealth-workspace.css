@@ -10,6 +10,11 @@ body.workspace{--plot:var(--panel2);--gap:16px;--in:clamp(12px,1.25vw,20px);back
 .workspace .site{background:var(--plot);border-color:var(--line)}
 .workspace .site .views a{color:var(--text2)}.workspace .site .views a[aria-current]{color:var(--accent)}
 .workspace #caption{margin-bottom:12px}.workspace #status:not(:empty){margin-bottom:14px}
+#stock-search{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;max-width:480px;margin:0 0 12px}
+#stock-search input{min-width:0;width:100%;font-size:16px}
+#stock-matches{grid-column:1/-1;display:flex;gap:6px;flex-wrap:wrap}
+#stock-matches:empty{display:none}
+.ws-panel details{margin-top:10px;overflow-wrap:anywhere}
 .workspace .block,.ws-panel{border:1px solid var(--line);border-radius:var(--r);background:var(--panel);padding:var(--in);min-width:0}
 .ws-grid,.ws-left,.ws-main,.ws-right{display:grid;gap:var(--gap);align-content:start;min-width:0;grid-template-columns:minmax(0,1fr)}
 .ws-grid{grid-template-columns:minmax(254px,18.5fr) minmax(0,60fr) minmax(252px,20fr);align-items:start}
@@ -23,6 +28,9 @@ body.workspace{--plot:var(--panel2);--gap:16px;--in:clamp(12px,1.25vw,20px);back
 .ws-grid button[aria-pressed=true]{color:var(--accent);background:var(--accent-bg)}
 .ws-head,.ws-controls,.ws-tabs,.ws-times,.ws-tiles{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .ws-head{justify-content:space-between}.ws-head h2{margin-right:auto}
+.ws-summary{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:baseline;gap:8px 14px;margin:8px 0;font-size:14px;line-height:1.55}
+.ws-summary b{color:var(--text2)}.ws-summary small{display:block}.ws-summary a{display:inline-flex;align-items:center}
+.ws-summary button[data-desk]{padding-left:0;text-align:left}
 .ws-grid .ws-balance{color:var(--text2);font-size:14px}
 #desk-account{font-size:17px;font-weight:650;background:transparent;border:none;padding:0 6px 0 0;min-height:34px}
 .ws-total{display:block;font-size:clamp(24px,1.95vw,32px);line-height:1.35;letter-spacing:-.5px;color:var(--text);margin:8px 0 4px}
@@ -79,7 +87,7 @@ body.workspace{--plot:var(--panel2);--gap:16px;--in:clamp(12px,1.25vw,20px);back
 @media(max-width:799px){
   body.workspace{--gap:10px;--in:13px}.workspace main{padding:6px 10px calc(98px + env(safe-area-inset-bottom))}.workspace main>header{gap:4px}.workspace main>header :is(button,a){font-size:13px}
   .workspace .site{padding-bottom:env(safe-area-inset-bottom)}.workspace #caption{font-size:12px}.ws-grid{grid-template-columns:minmax(0,1fr)}.ws-left,.ws-main{display:contents}
-  .ws-balance{order:-4}.ws-brief{order:-3}.ws-list{order:-2}.ws-right{order:2}.ws-grid h2{font-size:16px}.ws-scroll{max-height:190px}
+  .ws-brief{order:-4}.ws-balance{order:-3}.ws-list{order:-2}.ws-right{order:2}.ws-grid h2{font-size:16px}.ws-scroll{max-height:190px}
   .ws-total{margin:2px 0}.ws-metrics{grid-template-columns:1fr 1fr;gap:4px 12px;margin:8px 0;padding:8px 0}.ws-metrics>div{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;font-size:12px}
   .ws-metrics b{font-size:14px}.ws-tiles{display:grid;gap:6px;margin-top:6px}.ws-tiles>div{padding:7px 9px}.ws-tiles b:first-child,.ws-tiles p{display:inline;border:0;margin:0 8px 0 0;padding:0}
   .ws-tiles>div:nth-child(2){display:none}.ws-brief .ws-head>small{display:none}.ws-plot{padding:9px 9px 6px 44px}.ws-plot svg,.ws-chart .chart{height:210px}.ws-axis{left:4px}.ws-axis,.ws-times{font-size:11px}.ws-times span:nth-child(even){display:none}

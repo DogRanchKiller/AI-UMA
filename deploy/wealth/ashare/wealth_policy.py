@@ -193,9 +193,28 @@ def _digests(day, at, research, monitor, close):
     return rows
 
 
-def _reminders(folder, day, reports, trades, monitor):
+def _sent_digests(root, day, now, routine):
+    from . import wechat_brief
+    from .million_jobs import delivery_state
+    rows = {(r['at'][11:16],r['title']):r for r in routine}
+    for path in (root/'session-review'/day/'notices').glob('*.json'):
+        entry = json.loads(path.read_bytes())
+        at = _local(entry['at'])
+        if str(at.date())!=day or at>now:
+            continue
+        receipt, report = entry['receipt'],entry['report']
+        received, read = wechat_brief.confirmation(root,receipt,now.replace(tzinfo=BJ))
+        title = entry['title']
+        rows[at.strftime('%H:%M'),title] = dict(at=entry['at'],title=title,version=entry['version'],
+            text=report[2][0][1] if report else '本档资料待核',details=report[2] if report else [],
+            delivery_state=delivery_state(receipt),received=received,read=read)
+    return [rows[key] for key in sorted(rows)]
+
+
+def _reminders(folder, day, reports, trades, monitor, now):
     """按提醒编号核对原回执与模拟流水，不能从受理推断收件人已读。"""
     from .million_jobs import delivery_state
+    from .wechat_brief import confirmation
     checks = sorted(monitor.get('results', {}).items(), reverse=True)
     messages = []
     for report in reports:
@@ -209,7 +228,15 @@ def _reminders(folder, day, reports, trades, monitor):
         path = folder/'delivery'/(sha256(mid.encode()).hexdigest()+'.json')
         receipt = json.loads(path.read_bytes()) if path.is_file() else {}
         trade = trades.get(mid)
+        frozen = (trade or {}).get('plan')
+        plan_file = folder/'plans'/path.name
+        if not frozen and plan_file.is_file():
+            frozen = json.loads(plan_file.read_bytes())
+        if frozen and (frozen['order']['message_id'] != mid or frozen['order']['code'] != c):
+            raise ValueError('模拟定量与预案不符')
         notice = delivery_state(receipt)
+        received, read = confirmation(folder.parent,receipt,now.replace(tzinfo=BJ))
+        version = monitor.get('session_versions',{}).get(latest.get('at','')[11:16])
         if trade:
             booking = trade.get('booking_state') or ('暂估' if trade.get('provisional') else '已入账' if trade['qty'] else '未成交')
         else:
@@ -219,6 +246,10 @@ def _reminders(folder, day, reports, trades, monitor):
             # 复评记录停在发出当时，账本有结果后不再沿用当时的待核。
             issues = [x for x in issues if x!='入账待核']
         messages.append(dict(day=day, code=c, message_id=mid, action=p['action'], reason=p['reason'],
+                             planned_qty=frozen['planned_qty'] if frozen else None,
+                             budget=frozen.get('budget') if frozen else None,
+                             execution=(trade or {}).get('execution'), fee=(trade or {}).get('fee'),
+                             price_fen=(trade or {}).get('price_fen'),
                              verified_risk=bool(p.get('verified_risk')), supersedes=p.get('supersedes'),
                              plan_version=p.get('plan_version', 1), until=p['until'], check=p['check'],
                              decision=latest.get('decision') or latest.get('status') or '待复评',
@@ -226,29 +257,37 @@ def _reminders(folder, day, reports, trades, monitor):
                              quote_at=latest.get('quote_at'), collected_at=latest.get('collected_at'),
                              delivery_state=notice, submitted_at=receipt.get('time') if notice not in ('未发送','发送前受阻') else None,
                              finished_at=receipt.get('finish'),
-                             errcode=receipt.get('errcode'), received=None, read=None, booking_state=booking,
+                             errcode=receipt.get('errcode'), received=received, read=read, version=version, booking_state=booking,
                              qty=trade['qty'] if trade else None, booking_reason=trade.get('reason') if trade else None))
     return messages
 
 
-def desk_review(root, state, now=None, *, trusted=None):
+def desk_review(root, state, now=None, *, trusted=None, snapshot=None):
     """打开账本时核对当天预案。模拟仓位不作为本人的可用余额和持仓。"""
-    from . import investment, million_jobs, minute, scorecard
+    from . import investment, million_jobs, minute, scorecard, session_review
     now = now or datetime.now(BJ)
     if now.tzinfo:
         now = now.astimezone(BJ).replace(tzinfo=None)
     at = now.isoformat(timespec='seconds')
     day = at[:10]
-    events, head = wealth_book.load(root, 'personal')
-    state = replay('personal', events) if events else dict(version=0)
+    if snapshot is None:
+        events, head = wealth_book.load(root, 'personal')
+        state = replay('personal', events) if events else dict(version=0)
+    else:
+        events, head = snapshot
     folder = root/'ai_million'
     result = dict(simulation=None, plans=[], opened_at=at, funds=personal_funds(state, at),
                   comparisons=scorecard.comparison_accounts(root), reminders=[])
+    pulse = session_review.latest(root, now.replace(tzinfo=BJ))
+    if pulse:
+        result['pulse'] = pulse
     trades = []
     if (folder/'account.json').is_file():
         book = json.loads((folder/'account.json').read_bytes())
         trades = book['trades']
         result['simulation'] = dict(close=book['days'][-1] if book['days'] else None,
+                                    cash=book.get('cash'), capital=book.get('capital'),
+                                    uncertain=book.get('uncertain_delivery', []),
                                     trades=trades[-10:], positions=book['positions'], pending=book['pending'],
                                     max_drawdown=book.get('max_drawdown'), recovery_days=book.get('recovery_days'),
                                     incomplete=book.get('incomplete'), fees=book.get('fees'))
@@ -258,21 +297,27 @@ def desk_review(root, state, now=None, *, trusted=None):
     booked = {t['message_id']:t for t in trades if t.get('message_id')}
     for path in history[:5]:
         record = json.loads(path.read_bytes())
-        if record.get('target')!=path.stem:
+        if record.get('target')!=path.stem or record.get('model')=='隔离验证':
             continue
         minute_log = folder/'monitor'/path.name
         monitor = json.loads(minute_log.read_bytes()) if minute_log.is_file() else {}
         current = million_jobs._current_reports(record, monitor)
         previous = [r for r,new in zip(record.get('reports', []), current) if r is not new]
-        messages = _reminders(folder, path.stem, current + previous, booked, monitor)
+        messages = _reminders(folder, path.stem, current + previous, booked, monitor, now)
+        active_ids = {r['plan']['message_id'] for r in current}
+        for message in messages:
+            message['current'] = message['message_id'] in active_ids
         if path==file:
             research, today = dict(record, reports=current), monitor
             by_id = {m['message_id']:m for m in messages}
         result['reminders'].extend(sorted(messages, key=lambda m: _local(m['reviewed_at']), reverse=True))
-    result['digests'] = _digests(day, at, research, today, (result['simulation'] or {}).get('close'))
+    routine = _digests(day, at, research, today, (result['simulation'] or {}).get('close'))
+    result['digests'] = _sent_digests(root,day,now,routine)
     if research is None:
-        return dict(result, research='今天暂无已封存预案')
+        return dict(result, research_status='缺事前预案', research='没有昨晚封存的当日预案')
     result['research_status'] = research['status']
+    result['study_status'] = research.get('study',{}).get('status')
+    result['ranked'] = research.get('study',{}).get('ranked',[])
     result['research'] = research.get('reason') or research['status']
     if research['status'] != '已有预案' or research['target'] != day:
         return result
@@ -324,7 +369,9 @@ def desk_review(root, state, now=None, *, trusted=None):
             elif investment._business_gaps(p) or investment._business_gaps(report):
                 change = '经营依据待核'
         if not change and action in ('首选','分批建仓','加仓'):
-            if excluded:
+            if c in pulse.get('blocked',{}):
+                change = '、'.join(pulse['blocked'][c])
+            elif excluded:
                 change = '、'.join(excluded)
             elif (p.get('exit_policy')!='dynamic-v1' and message['decision'] in ('需重评','已错过')
                   or today.get('revisions', {}).get(c, {}).get('status') in ('请求结果待核','复评失败')):
@@ -362,7 +409,8 @@ def desk_review(root, state, now=None, *, trusted=None):
                                     message_id=p['message_id'], check=plan['check'], plan_version=p.get('plan_version', 1),
                                     intent=action, qty_status=status, name=assets[c].get('name') or c,
                                     sellable=card.get('sellable',{}).get(c,0) if events else None,
-                                    gap_details=gaps, sources=sources, sizing=card.get('sizing'),
+                                     gap_details=gaps, sources=sources, sizing=card.get('sizing'),
+                                     estimate={k:card[k] for k in ('net','fee','loss','weight') if k in card} if card['qty'] else None,
                                     constraint=card.get('constraint',card['reason']),
                                     reviewed_at=p['reviewed_at'], collected_at=quotes.get(c,{}).get('collected_at'),
                                     quote_at=quoted, until=plan['until'],

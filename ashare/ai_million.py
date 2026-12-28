@@ -207,7 +207,8 @@ def push_trade(pre, order, url, allowed, quote_at=quote_at_acceptance, *, prices
     receipt = folder / (sha256(trade['message_id'].encode()).hexdigest() + '.json')
     if not receipt.exists():
         try:
-            pre.deliver_notice(receipt, trade['message_id'], f"AI模拟{trade['action']} {trade['code']}", url, allowed)
+            text = f"AI模拟{trade['action']}·点开核对条件" if url else f"AI模拟{trade['action']} {trade['code']}"
+            pre.deliver_notice(receipt, trade['message_id'], text, url, allowed)
         except (RuntimeError,ValueError,OSError) as exc:
             if not receipt.exists():
                 _save(receipt,dict(status='blocked' if isinstance(exc,ValueError) else 'unknown',

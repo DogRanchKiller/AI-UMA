@@ -270,6 +270,7 @@ class Ledger:
     def __init__(self, root, archives=None, *, personal_data=None):
         self.account = 'personal' if personal_data is not None else ACCOUNT
         self.root = personal_data if personal_data is not None else root
+        self.formal = self.account == 'personal' and (self.root.parent/'formal_enabled').is_file()
         self.archives = archives
         self.lock = threading.Lock()
         self.key = secrets.token_bytes(32)
@@ -277,9 +278,14 @@ class Ledger:
     def dispatch(self, raw, file=False):
         with self.lock:
             account = self.account
-            events, head = book.load(self.root, account)
             if file and account == 'personal':
                 raise ValueError('交割单原件保留在本机')
+            if self.formal and not all((self.root.parent/f'{flag}_enabled').is_file()
+                                       for flag in ('formal', 'independent', 'personal_book')):
+                # 只读工作台也从空账的 read 取得行情和模拟对照。
+                if json.loads(raw) != {'op':'read'} or any((self.root/'personal').glob('*.json')):
+                    raise ValueError('个人账本未启用')
+            events, head = book.load(self.root, account)
             if file:
                 return statement(events,raw)
             req = json.loads(raw)
@@ -290,7 +296,7 @@ class Ledger:
                 if account=='personal':
                     from .wealth_policy import desk_review
                     return dict(state=state, events=events, head=head, scenarios=False,
-                                **desk_review(self.root, state))
+                                 **desk_review(self.root, state, snapshot=(events, head)))
                 return dict(state=state, events=events, head=head, scenarios=bool(self.archives))
             if req['op']=='review':
                 from .wealth_review import read_review

@@ -41,6 +41,83 @@ def latest_reports(day):
     return _current_reports(json.loads(source.read_bytes()), json.loads(monitor.read_bytes()) if monitor.is_file() else {})
 
 
+def _study(scan, finance, root, now, ask):
+    from . import active_research, daily_picks, evo_store
+    path = root/'studies'/scan['day']/(finance['version']+'.json')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    model = 'decision' if ask is None else '隔离验证'
+    saved = json.loads(path.read_bytes()) if path.exists() else dict(model=model, attempts=[])
+    if saved['model'] != model:
+        raise ValueError('研究模型与初次封存不符')
+    if 'study' in saved:
+        return saved['study']
+    if saved.get('status') == '请求结果待核' or len(saved['attempts']) >= 2:
+        raise RuntimeError(saved['status'] + '，不再自动请求')
+    calls = []
+    saved['attempts'].append(calls)
+    saved.update(status='请求结果待核', at=now.isoformat(), version=finance['version'])
+
+    def save():
+        ledger._save(path, saved)
+
+    def request(prompt, data):
+        key = evo_store.digest([prompt, data])
+        for prior in saved['attempts'][:-1]:
+            for completed in prior:
+                if (completed['request'] == key and completed['stage'] == '发现'
+                        and completed is not prior[-1] and 'answer' in completed):
+                    return completed['answer']
+        call = dict(stage=data['stage'], model=model, request=key,
+                    started_at=(datetime.now(ledger.BJ) if ask is None else now).isoformat())
+        calls.append(call)
+        save()
+        if ask is not None:
+            answer = ask(prompt, data)
+        elif data['stage']=='深研':
+            from . import joint_research
+            members = call['members'] = {}
+            panel, answer = joint_research.consult(data, members, save)
+            saved['panel'] = {k:v for k,v in panel.items() if k!='calls'}
+        else:
+            answer = ai_relay.ask_decision('Cedar', prompt, data, receipt=call)
+        call['answer'] = answer
+        return answer
+
+    try:
+        study = active_research.discover(scan, finance, request)
+        if ask is None and datetime.now(ledger.BJ).date() != now.date():
+            raise ValueError('主动研究已过期')
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
+        if not isinstance(exc, OSError) and str(exc) != 'AI 中转连接失败或超时':
+            saved['status'] = '研究失败'
+        saved['error'] = type(exc).__name__
+        ledger._save(path, saved)
+        raise
+    # 规则精选可能在独立研究之后才封存，允许交付时再对照，不能预填空名单。
+    sealed = daily_picks._file(scan['day'])
+    chosen = None
+    if sealed.is_file():
+        try:
+            rule = json.loads(sealed.read_bytes())
+            seal = rule.pop('sha256')
+            if (seal == daily_picks._seal(rule) and rule['packet']['date'] == scan['day']
+                    and investment._instant(rule['at']) <= now):
+                chosen = rule['packet']['chosen']
+        except (KeyError, TypeError, ValueError, OSError, AttributeError):
+            saved['rule_issue'] = '规则原件待核'
+    study['rule'] = active_research.compare(study, chosen)
+    if 'panel' in saved:
+        panel = saved['panel']
+        study['decision'] = dict(id=panel['id'], status=panel['status'], verified=panel['verified'],
+                                 until=f'{exchange_calendar.next_session(now.date())}T15:00:00+08:00')
+        if panel['status'] in ('研究失败','缺答降级'):
+            study['status'] = panel['status']
+    study['screen'] = active_research.compare(study, [r['code'] for r in scan['research']['candidates']])
+    saved.update(study=study, status=study['status'], error=None)
+    ledger._save(path, saved)
+    return study
+
+
 def research(scan, now, ask=None):
     day = str(now.date())
     target = exchange_calendar.next_session(now.date())
@@ -50,7 +127,7 @@ def research(scan, now, ask=None):
     path = root / 'research' / f'{target}.json'
     record = json.loads(path.read_bytes()) if path.is_file() else None
     if record:
-        if record['status'] in ('已有预案','主动空仓'):
+        if record['status'] in ('已有预案','主动空仓','缺资料','无合适机会') or (record.get('study') and not record.get('attempts')):
             return record
         if record['status'] != '研究失败' or len(record.get('attempts', [])) >= 2:
             raise RuntimeError(record['status'] + '，不再自动请求')
@@ -70,7 +147,7 @@ def research(scan, now, ask=None):
         raise ValueError('当日模拟账本未核完')
     path.parent.mkdir(exist_ok=True)
     candidates = scan['research']['candidates']
-    # 同一行业各研究方向优先取证据最全的代表，原始全量榜另存。持仓始终进入复评。
+    # 旧封包仍按原分组选代表。新研究独立提名，持仓始终进入复评。
     selected = set(book['positions'])
     groups = {}
     cutoff = investment._instant(record['at']) if record else now
@@ -79,18 +156,40 @@ def research(scan, now, ask=None):
         if not sealed or sealed > cutoff or str(sealed.astimezone(ledger.BJ).date()) != day:
             raise ValueError('初筛封存时刻不符')
         cutoff = sealed
+    finance = study = None
+    if 'finance_version' in scan:
+        from . import finance_packet
+        finance = finance_packet.read(scan, cutoff)
+        if record and record['packet'].get('finance', {}).get('version') != finance['version']:
+            raise ValueError('研究资料与首次封存不符')
+        if not record or 'study' in record:
+            study = _study(scan, finance, root, now, ask)
+            selected.update(r['code'] for r in study['ranked'] if '正式收盘' not in r['gaps'])
     facts = {}
     for row in candidates:
         c = row['code']
+        if study and c not in selected:
+            continue
+        verified = finance['stocks'].get(c, {}) if finance else {}
+        if verified.get('conflict'):
+            if c in selected:
+                raise ValueError('持仓跨源行情冲突，待核')
+            continue
         if 'sources' in row:
             sources = []
             for e in row['sources']:
-                sources.append(e if investment._evidence_visible(e, day, cutoff) else dict(e, fact=None))
+                category = {'行情':'quote','当日下跌':'quote','全天净额':'flow','午后净额':'flow',
+                            '经营':'financial','归母利润非正':'financial'}.get(e['kind'])
+                visible = investment._evidence_visible(e, day, cutoff)
+                if finance and category and category not in verified:
+                    visible = False
+                sources.append(e if visible else dict(e, fact=None))
             row = dict(row, sources=sources, evidence={e['kind']:e['fact'] for e in sources if e['fact'] is not None})
         facts[c] = row
-        if not row['evidence'] and not row.get('sources'):
+        if study or not row['evidence'] and not row.get('sources'):
             continue
-        group = (scan['universe'][c]['industry'], tuple(row['themes']), row.get('volatility_band'))
+        industry = scan['universe'][c]['industry'] if not finance or 'industry' in verified else None
+        group = (industry, tuple(row['themes']), row.get('volatility_band'))
         score = (investment.source_counts(row['sources'])[1] if 'sources' in row else len(row['evidence']))
         groups.setdefault(group, []).append((score,c))
     for peers in groups.values():
@@ -129,6 +228,32 @@ def research(scan, now, ask=None):
         packet['last_exits'] = last_exits
     if 'at' in scan:
         packet['scan_at'] = scan['at']
+    if finance:
+        packet['finance'] = finance_packet.project(finance, selected)
+        if study:
+            packet['research'] = [r for r in study['ranked'] if r['code'] in selected]
+            if 'decision' in study:
+                packet['decision'] = study['decision']
+            # 原初筛可能有从过期行业、缺时刻资金推导的方向，只保留核准的逐项证据。
+            packet['facts'] = []
+        for c, stock in universe.items():
+            verified = finance['stocks'].get(c, {})
+            if verified.get('conflict'):
+                raise ValueError('持仓跨源行情冲突，待核')
+            if 'industry' not in verified:
+                stock['industry'] = None
+            if 'quote' not in verified:
+                stock.update(close=None, pct=None, volume=None)
+            if 'flow' not in verified:
+                stock.update(net=None, pm=None)
+            if study:
+                flow = verified.get('flow', {}).get('value', {})
+                stock.update(net=flow.get('net'), pm=flow.get('pm'))
+                universe[c] = {k:stock.get(k) for k in ('name','close','pct','volume','industry','net','pm',
+                                                       'available_at','collected_at','quote_source','market_sha256')}
+                sources = facts.get(c, {}).get('sources', [])
+                if sources:
+                    packet['facts'].append(dict(code=c, sources=[e for e in sources if e.get('fact') is not None]))
     if record:
         if record['packet'] != packet or record.get('exit_reference', {}) != exit_reference:
             raise ValueError('研究资料与首次封存不符')
@@ -138,6 +263,17 @@ def research(scan, now, ask=None):
     else:
         record = dict(at=now.isoformat(), day=day, target=str(target), packet=packet,
                       exit_reference=exit_reference, reports=[], attempts=[])
+        if study:
+            record['study'] = dict(version=study['version'], status=study['status'], ranked=study['ranked'])
+            if not universe:
+                status = '主动空仓' if study['status']=='无合适机会' and ask is None else study['status']
+                checked = datetime.now(ledger.BJ) if ask is None else now
+                record.update(status=status, reason=study['reason'], reviewed_at=checked.isoformat(),
+                              finished_at=checked.isoformat(), model='decision' if ask is None else '隔离验证',
+                              ranking=dict(status=study['status'], choices=[], excluded=study['excluded'], gaps={}),
+                              coverage=dict(scanned=study['scanned'], nominated=len(candidates), submitted=0, planned=0))
+                ledger._save(path, record)
+                return record
     model = ai_relay.settings()['model'] if ask is None else '隔离验证'
     attempt = dict(attempt=len(record['attempts'])+1, started_at=now.isoformat(), finished_at=None,
                    status='请求结果待核', error=None, model=model)
@@ -145,11 +281,14 @@ def research(scan, now, ask=None):
     record.update(attempt)
     ledger._save(path, record)
     try:
+        task = TASK
+        if study:
+            task += '\n按 research 研究顺序复核。无预案时必须提供 empty，取值「缺资料」或「无合适机会」。公告标题不能证明订单或上下游关系。'
         if ask is None:
             call = attempt['call'] = dict(model=model, started_at=attempt['started_at'])
-            answer = review_receipts.ask_logged(TASK, packet, call)
+            answer = review_receipts.ask_logged(task, packet, call)
         else:
-            answer = ask(TASK, packet)
+            answer = ask(task, packet)
         checked = datetime.now(ledger.BJ) if ask is None else now
         if (checked.date() != now.date() or not isinstance(answer, dict) or not isinstance(answer.get('reason'), str)
                 or not answer['reason'].strip() or not isinstance(answer.get('plans'), list)):
@@ -159,6 +298,9 @@ def research(scan, now, ask=None):
             c = p['code']
             if c not in universe or any(r['code']==c for r in reports):
                 raise ValueError('答卷股票重复或不在封包')
+            if study and p['action'] in ('买入','加仓') and (p.get('order_based') or
+                    c not in {r['code'] for r in study['ranked'] if '正式收盘' not in r['gaps']}):
+                raise ValueError('缺主动提名或订单原文依据')
             if not all(isinstance(p.get(k), str) and p[k].strip() for k in ('reason','against','period','check','invalidation')):
                 raise ValueError('缺少投资判断依据')
             if (any(type(p[k]) is not int or p[k] <= 0 for k in ('low','high','stop','objective'))
@@ -189,9 +331,14 @@ def research(scan, now, ask=None):
         if book['positions'].keys() - {r['code'] for r in reports}:
             raise ValueError('有持仓未复评')
         ranking = investment.rank(scan,reports,checked)
+        status = '已有预案' if reports else '主动空仓'
         if not reports:
-            ranking['status'] = '无合适机会' if universe else '数据缺失'
-        record.update(reason=answer['reason'], reports=reports, status='已有预案' if reports else '主动空仓',
+            if study and answer.get('empty') not in ('缺资料','无合适机会'):
+                raise ValueError('空预案缺少判断类别')
+            ranking['status'] = answer['empty'] if study else '无合适机会' if universe else '数据缺失'
+            if study and (answer['empty']=='缺资料' or ask is not None):
+                status = answer['empty']
+        record.update(reason=answer['reason'], reports=reports, status=status,
                       reviewed_at=checked.isoformat(), ranking=ranking,
                       coverage=dict(scanned=len(scan['universe']), nominated=len(candidates),
                                     submitted=len(universe), planned=len(reports)))
@@ -256,13 +403,16 @@ def _minute_result(plan, review, now, receipt, trade=None):
     return row
 
 
-def monitor(pre, now, *, clock=None, quote_at=ledger.quote_at_acceptance, reassess=None):
+def monitor(pre, now, *, clock=None, quote_at=ledger.quote_at_acceptance, reassess=None, session=None):
     day = str(now.date())
     root = paths.DATA / 'ai_million'
     path = root / 'research' / f'{day}.json'
     if not path.is_file():
         return
     research = json.loads(path.read_bytes())
+    if session and (session['day']!=day or session['at'][:16]!=now.isoformat()[:16]
+                    or session['plan']!='已有预案' or research.get('model')=='隔离验证'):
+        return
     if research['status'] != '已有预案' or research['target'] != day:
         return
     folder = paths.DATA / 'minute' / day
@@ -274,6 +424,8 @@ def monitor(pre, now, *, clock=None, quote_at=ledger.quote_at_acceptance, reasse
     state = json.loads(history.read_bytes()) if history.exists() else dict(samples=[], gaps=[], results={})
     if hm in state['results']:
         return
+    if session:
+        state.setdefault('session_versions',{})[hm] = session['id']
     reports, rows = [], {}
 
     def allowed(at):
@@ -307,6 +459,9 @@ def monitor(pre, now, *, clock=None, quote_at=ledger.quote_at_acceptance, reasse
             if q.get(key) is not None:
                 sample[key.replace('_volume','_qty')] = round(q[key]*100)
         state['samples'].append(sample)
+        if session and code in session['blocked']:
+            state['gaps'].append(dict(at=hm,code=code,issue=session['blocked'][code]))
+            continue
         original_id = r['plan']['message_id']
         previous = delivery_state(ledger.delivery_receipt(original_id))
         if (reassess and allowed(now) and research.get('model')=='隔离验证'
@@ -319,7 +474,7 @@ def monitor(pre, now, *, clock=None, quote_at=ledger.quote_at_acceptance, reasse
         stocks[code] = dict(stocks[code], **reference)
     packet = dict(scan=dict(day=research['day'], universe=stocks,
                             flow_source=research['packet'].get('source'), sealed_at=research.get('at')), reports=reports,
-                  observations=state['samples'])
+                  observations=state['samples'], session=session)
     state['results'][hm] = rows
     evidence_gaps = research.get('ranking', {}).get('gaps', {})
     missing = {g['code']:g['issue'] for g in state['gaps'] if g['at']==hm}
@@ -327,7 +482,8 @@ def monitor(pre, now, *, clock=None, quote_at=ledger.quote_at_acceptance, reasse
         c = report['code']
         if c in missing:
             why = missing[c]
-            review = dict(status='资料不足', issues=why if isinstance(why,list) else [why],
+            status = '需重评' if session and c in session['blocked'] else '资料不足'
+            review = dict(status=status, issues=why if isinstance(why,list) else [why],
                           evidence_gaps=evidence_gaps.get(c, []))
             rows[c] = _minute_result(report['plan'], review, now, {})
 
@@ -387,7 +543,8 @@ def evidence(day):
                 or plan['reviewed_at'][:10] != plan.get('day') or plan['day'] >= day
                 or str(exchange_calendar.next_session(date.fromisoformat(plan['day']))) != day
                 or plan.get('status') != ('已有预案' if reports else '主动空仓')):
-            issues.append('缺事前研究')
+            reason = plan.get('status')
+            issues.append('事前研究'+reason if reason in ('缺资料','缺答降级','研究失败','请求结果待核') else '缺事前研究')
         if plan.get('model') == '隔离验证' and (paths.HOME/'million_writer_enabled').is_file():
             issues.append('隔离样例不计正式验收')
         by_id = {t['message_id']: t for t in actual}

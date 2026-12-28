@@ -18,7 +18,7 @@ from . import board, daily, paths
 
 APP = ('requirements.txt', 'ashare/*.py', 'ashare/lab/*.py', 'ashare/assets/*.css', 'ashare/assets/*.js',
        'ashare/assets/allocation.json', 'ashare/assets/company.json', 'ashare/assets/wealth-push.webmanifest',
-       'ashare/assets/pick_rank.json',
+       'ashare/assets/pick_rank.json', 'ashare/assets/research-rounds.json',
        'deploy/systemd/ashare*.timer', 'deploy/systemd/ashare*.service',
        'docs/双环境运行.md', 'docs/仓位退出对照实验规格.md', 'docs/模拟账户方案-2026-12-07.md',
        'docs/模拟账户实现规格-2026-12-07.md', 'docs/模拟账户变更规格-2026-12-08.md',
