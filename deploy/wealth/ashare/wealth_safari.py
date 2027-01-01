@@ -6,6 +6,7 @@ from hashlib import pbkdf2_hmac, sha256
 from http import HTTPStatus
 from http.client import HTTPConnection, HTTPException
 from ipaddress import ip_address
+import gzip
 import json
 from math import ceil
 import re
@@ -24,7 +25,8 @@ _DELIVERY = '/trial-delivery'
 _TTL = 12 * 3600
 _WINDOW = 300
 _DESK = '/desk.html'
-_GET = {_DESK, '/quotes.js', '/wealth-push.webmanifest', '/wealth-push-sw.js', '/wealth-push.js', '/favicon.ico'}
+_RESOURCES = {'/desk.js', '/market-index.json'}
+_GET = {_DESK, '/quotes.js', '/wealth-push.webmanifest', '/wealth-push-sw.js', '/wealth-push.js', '/favicon.ico'} | _RESOURCES
 _POST = {'/office', '/book', '/wealth-push/subscription', '/exception'}
 _HTML = 'text/html; charset=utf-8'
 _PAGE = '''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
@@ -105,10 +107,10 @@ def _derive(password, salt):
     return pbkdf2_hmac('sha256', password.encode(), salt, 600_000)
 
 
-def _reply(start, code, body=b'', mime=_HTML, *, device_cookie=None, **headers):
+def _reply(start, code, body=b'', mime=_HTML, *, device_cookie=None, cache='no-store', **headers):
     start(f'{code} {HTTPStatus(code).phrase}', [
         ('Content-Type', mime), ('Content-Length', str(len(body))),
-        ('Cache-Control', 'no-store'), ('Referrer-Policy', 'same-origin'),
+        ('Cache-Control', cache), ('Referrer-Policy', 'same-origin'),
         ('X-Content-Type-Options', 'nosniff'),
         ('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; "
                                     "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
@@ -336,6 +338,21 @@ def private_app(server, address, record, *, clock=monotonic):
 
     def bridge(env, start):
         method, path = env['REQUEST_METHOD'], env['PATH_INFO']
+        # 仅通过会话核验后才可复用浏览器私有副本，退出后的条件请求同样返回 401。
+        if path in _RESOURCES:
+            asset = server.desk_assets.get(path)
+            if not asset:
+                return _reply(start, 404)
+            raw, mime = asset
+            tag = f'W/"{sha256(raw).hexdigest()}"'
+            headers = dict(cache='private, no-cache', ETag=tag, Vary='Accept-Encoding')
+            if env.get('HTTP_IF_NONE_MATCH') == tag:
+                start('304 Not Modified', [('ETag',tag), ('Cache-Control',headers['cache']), ('Vary','Accept-Encoding')])
+                return []
+            if 'gzip' in env.get('HTTP_ACCEPT_ENCODING','').split(', '):
+                raw = gzip.compress(raw, compresslevel=3, mtime=0)
+                headers['Content_Encoding'] = 'gzip'
+            return _reply(start, 200, raw, mime, **headers)
         headers = {'Cookie': cookie}
         body = None
         if method == 'POST':
@@ -358,7 +375,12 @@ def private_app(server, address, record, *, clock=monotonic):
                 response = conn.getresponse()
                 if response.status not in (200, 204):
                     return _reply(start, response.status if 400 <= response.status <= 599 else 502)
-                return _reply(start, response.status, response.read(), response.getheader('Content-Type', _HTML))
+                raw = response.read()
+                mime = response.getheader('Content-Type', _HTML)
+                if path == _DESK and 'gzip' in env.get('HTTP_ACCEPT_ENCODING','').split(', '):
+                    return _reply(start, response.status, gzip.compress(raw, compresslevel=3, mtime=0), mime,
+                                  Content_Encoding='gzip', Vary='Accept-Encoding')
+                return _reply(start, response.status, raw, mime)
         except (HTTPException, OSError):
             return _reply(start, 502)
 

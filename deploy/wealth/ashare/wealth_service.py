@@ -22,7 +22,7 @@ from .wealth_policy import close_protection
 from .wealth_statement import Ledger, PERSONAL_INSTRUMENTS, SAMPLE_ETFS
 from .wealth_tasks import Office
 from .wealth_trial import budget_comparison, message_replay
-from .web_wealth import dashboard
+from .web_wealth import dashboard, opening
 
 
 def _desk_tape(root, codes, market_day, now):
@@ -111,6 +111,15 @@ def _stock_index(root, data):
             data['summary'][code] = [row['name'], row.get('industry'), pct, net]
 
 
+def _stock_detail(folder, code, version):
+    # 正式发布文件由 hk_wealth 同批生成；只解析 JSON，不运行脚本。
+    raw = (folder/'quotes.js').read_text(encoding='utf8')
+    prefix, suffix = 'window.trialQuotes=', f';window.quoteVersion="{version}";'
+    if not raw.startswith(prefix) or not raw.endswith(suffix):
+        raise ValueError('行情批次已变')
+    return json.loads(raw[len(prefix):-len(suffix)])[code]
+
+
 def _stock_daily(root, code, day):
     source = root/'bars.csv.gz'
     if not source.is_file():
@@ -170,11 +179,22 @@ def local_server(folder, state, *, public_ai=False, archives=None, push=None, pr
         del data['messages']
     ledger = Ledger(state.parent, archives, personal_data=personal_data)
     def render(current):
+        assets = {}
         if personal_data is not None and current.get('marketDay'):
             _stock_index(personal_data, current)
-        return dashboard({k:v for k,v in current.items() if k not in ('replay','exits','industry')}).encode()
+        payload = {k:v for k,v in current.items() if k not in ('replay','exits','industry')}
+        if market_only and current['personalBook'] and current.get('marketDay'):
+            # 可复用的行情文件只含代码、名称、行业、涨跌和净额，不带分组、研究或账本。
+            quotes = {c:row[:4] for c,row in current['summary'].items()}
+            raw = json.dumps(dict(quoteVersion=current.get('quoteVersion'), marketDay=current['marketDay'],
+                                  summary=quotes), ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+            assets['/market-index.json'] = (raw.encode(), 'application/json')
+            payload['summary'] = {c:quotes[c] for group in current.get('groups', {}).values() for c in group}
+            payload['marketIndex'] = True
+        page = dashboard(payload, assets=assets).encode()
+        return page, assets
 
-    page = render(data)
+    page, assets = render(data)
     office = Office(state, data, history=not private)
     ticket = secrets.token_urlsafe(32)
     cookie = 'office_' + secrets.token_hex(6) + '=' + secrets.token_urlsafe(32)
@@ -310,10 +330,14 @@ def local_server(folder, state, *, public_ai=False, archives=None, push=None, pr
                     elif req['op']=='desk-tape' and personal_data is not None:
                         from . import wealth_policy
                         now = wealth_policy.datetime.now(wealth_policy.BJ)
-                        day = office.data['marketDay']
+                        current = office.data
+                        day = current['marketDay']
                         reply = _desk_tape(personal_data, req['codes'], day, now)
                         reply['panel'] = _desk_panel(personal_data, day, req['codes'], now)
-                        reply['quoteVersion'] = office.data.get('quoteVersion')
+                        reply['quoteVersion'] = current.get('quoteVersion')
+                        if market_only and 'marketDay' in req and (req['marketDay'],req.get('quoteVersion')) != (day,reply['quoteVersion']):
+                            reply['close'] = dict(marketDay=day, groups=current['groups'], opening=opening(current),
+                                                  industryFallback=current.get('industryFallback',False))
                         if not market_only:
                             reply['stars'] = office.state.get('stars', [])
                     elif req['op']=='desk-daily' and personal_data is not None:
@@ -321,6 +345,8 @@ def local_server(folder, state, *, public_ai=False, archives=None, push=None, pr
                         if (req['code'] not in current['summary'] or req['marketDay']!=current['marketDay']
                                 or req.get('quoteVersion')!=current.get('quoteVersion')):
                             reply = dict(error='行情批次已变，请刷新页面')
+                        elif market_only and any(req['code'] in group for group in current.get('groups',{}).values()):
+                            reply = _stock_detail(folder, req['code'], current['quoteVersion'])
                         else:
                             reply = dict(bars=_stock_daily(personal_data,req['code'],current['marketDay']))
                     elif req['op']=='desk-reading':
@@ -367,6 +393,7 @@ def local_server(folder, state, *, public_ai=False, archives=None, push=None, pr
     server.delivery = delivery
     server.delivery_error = ''
     server.page = page
+    server.desk_assets = assets
     server.archive_source = lambda: archives
     def refresh():
         current = server.archive_source()
@@ -374,9 +401,10 @@ def local_server(folder, state, *, public_ai=False, archives=None, push=None, pr
         if (updated.get('events'),updated.get('quoteVersion')) != (office.data.get('events'),office.data.get('quoteVersion')):
             updated.pop('messages',None)
             updated = {**data,**updated}
-            content = render(updated)
+            content, assets = render(updated)
             office.event(updated)
             ledger.archives = current
+            server.desk_assets = assets
             server.page = content
         return office.data
     server.refresh = refresh

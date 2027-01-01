@@ -1,6 +1,6 @@
 // 私站只保存自选代码，对话仍限本页。
 const desk={account:'个人账户',tab:'',code:'',page:0,mode:'分时',avg:true,ref:true,
-  stars:new Set(),tape:null,error:'',daily:'',run:0,threads:new Map()};
+  stars:new Set(),tape:null,error:'',daily:'',run:0,threads:new Map(),drafts:new Map()};
 const starKey='wealth:watch:v1';
 try{
   const codes=JSON.parse(localStorage.getItem(starKey)||'[]');
@@ -32,15 +32,50 @@ function deskOpen(code,page){
 }
 
 const searchForm=byId('stock-search');
+async function loadMarketIndex(close,run){
+  const version=data.quoteVersion;
+  try{
+    // 部分浏览器不保留 fetch 响应。只存公开行情，且每次都由已登录的服务端核对版本。
+    const url='/market-index.json';
+    const cache=await window.caches?.open('wealth-market-v1').catch(()=>null);
+    const saved=await cache?.match(url).catch(()=>null);
+    const tag=saved?.headers.get('ETag');
+    const res=await fetch(url,{headers:tag?{'If-None-Match':tag}:{},cache:'no-store',signal:AbortSignal.timeout(30000)});
+    if(!res.ok&&res.status!==304) throw Error();
+    const next=await (res.status===304?saved:res.clone()).json();
+    if(!byId('app')||version!==data.quoteVersion||close&&run!==desk.run) return false;
+    const expected=close||data;
+    if(next.marketDay!==expected.marketDay||next.quoteVersion!==expected.quoteVersion) throw Error();
+    if(res.ok) cache?.put(url,res).catch(()=>{});
+    if(close){
+      Object.assign(data,{groups:close.groups,industryFallback:close.industryFallback});
+      byId('close-summary').innerHTML=close.opening;
+      desk.tape=null;desk.daily='';desk.extra=null;
+    }
+    data.summary=next.summary;data.quoteVersion=next.quoteVersion;data.marketDay=next.marketDay;
+    desk.indexReady=true;desk.indexError=false;
+    if(searchForm.querySelector('input').value) searchForm.oninput();
+    if(own&&byId('own')&&!close) drawOwn();
+    return true;
+  }catch{
+    if(!byId('app')||version!==data.quoteVersion) return false;
+    if(!close) desk.indexError=true;
+    if(searchForm.querySelector('input').value) searchForm.oninput();
+    return false;
+  }
+}
 searchForm.oninput=()=>{
   const q=searchForm.querySelector('input').value.trim().toLowerCase();
   const results=byId('stock-matches');
   if(!q){results.replaceChildren();return}
   const codes=Object.keys(data.summary).filter(c=>c.includes(q)||data.summary[c][0].toLowerCase().includes(q));
-  results.innerHTML=codes.length?`${codes.length} 只${codes.length>8?'，显示前 8 只':''}`+codes.slice(0,8).map(c=>deskButton('find',c,esc(data.summary[c][0])+' '+c.slice(2))).join(''):'本批收盘资料中没有匹配的股票';
+  const pending=data.marketIndex&&!desk.indexReady;
+  results.innerHTML=codes.length?`${codes.length} 只${codes.length>8?'，显示前 8 只':''}`+codes.slice(0,8).map(c=>deskButton('find',c,esc(data.summary[c][0])+' '+c.slice(2))).join(''):pending?'':'本批收盘资料中没有匹配的股票';
+  if(pending) results.append(desk.indexError?'仅可查简报名单，点搜索重试':'正在核对名单外股票…');
 };
 searchForm.onsubmit=e=>{
   e.preventDefault();searchForm.oninput();
+  if(desk.indexError) loadMarketIndex();
   const hits=byId('stock-matches').querySelectorAll('button');
   if(hits.length===1) hits[0].click();else hits[0]?.focus();
 };
@@ -66,20 +101,21 @@ function deskBalance(a){
     <a href="#${sim?'results':'book'}">${esc(a.note)} ›</a></section>`;
 }
 
-function deskUniverse(a){
-  const ideas=own.pulse?own.pulse.ranked.map(r=>r.code):[...(own.ranked||[]).map(r=>r.code),...own.plans.filter(p=>BUY.includes(intentOf(p))).map(p=>p.code)];
-  const groups={'持仓':Object.keys(a.held),'AI 推荐':[...new Set(ideas)],'自选':[...desk.stars],'简报':[...new Set(Object.values(data.groups||{}).flat())]};
+function deskUniverse(a=own&&deskAccount()){
+  const ideas=!own?[]:own.pulse?own.pulse.ranked.map(r=>r.code):[...(own.ranked||[]).map(r=>r.code),...own.plans.filter(p=>BUY.includes(intentOf(p))).map(p=>p.code)];
+  const groups={'持仓':Object.keys(a?.held||{}),'AI 推荐':[...new Set(ideas)],'自选':[...desk.stars],'简报':[...new Set(Object.values(data.groups||{}).flat())]};
   if(desk.search) groups['搜索']=[desk.search];
-  if(!desk.tab) desk.tab=Object.keys(groups).find(k=>groups[k].length)||'持仓';
-  const list=groups[desk.tab];
+  const tab=desk.tab||Object.keys(groups).find(k=>groups[k].length)||'简报';
+  if(own) desk.tab=tab;
+  const list=groups[tab];
   desk.page=Math.min(desk.page,Math.max(0,Math.ceil(list.length/12)-1));
   const codes=list.slice(desk.page*12,desk.page*12+12);
   if(!codes.includes(desk.code)) desk.code=codes[0]||'';
-  return {groups,list,codes};
+  return {groups,list,codes,tab};
 }
 
-function deskList({groups,list,codes}){
-  const tabs=Object.keys(groups).map(t=>deskButton('tab',t,t,desk.tab===t)).join('');
+function deskList({groups,list,codes,tab}){
+  const tabs=Object.keys(groups).filter(t=>own||!['持仓','AI 推荐'].includes(t)).map(t=>deskButton('tab',t,t,tab===t)).join('');
   const rows=codes.map(c=>{
     const points=deskSamples(c),last=points.at(-1),ref=desk.tape?.refs[c];
     const pct=last?(ref?(last[2]/ref-1)*100:null):data.summary[c]?.[2];
@@ -87,20 +123,30 @@ function deskList({groups,list,codes}){
     return deskButton('stock',c,`<span>${esc(nameOf(c)||c.slice(2))}<small>${nameOf(c)?esc(c.slice(2)):''}</small></span>${points.length>1?deskLine(points,ref,true):'<span></span>'}<span class="${tone(pct)}">${deskPcts(pct)}<small>${stamp}</small></span>`,desk.code===c);
   }).join('');
   const empty={'持仓':'当前账户暂无可查看的持仓','AI 推荐':'本轮暂无可观察标的','自选':'在图表上方点「＋ 自选」即可收藏','简报':'尚未取得简报名单'};
-  return `<section class="ws-panel ws-list"><div class="ws-tabs">${tabs}</div><div class="ws-scroll">${rows||`<p>${empty[desk.tab]}</p>`}</div>
+  return `<section class="ws-panel ws-list"><div class="ws-tabs">${tabs}</div><div class="ws-scroll">${rows||`<p>${empty[tab]}</p>`}</div>
     ${list.length>12?`<div class="ws-head">${desk.page?deskButton('page',-1,'上一页'):''}<small>${desk.page+1} / ${Math.ceil(list.length/12)}</small>${(desk.page+1)*12<list.length?deskButton('page',1,'下一页'):''}</div>`:''}
     <small>${desk.tab==='AI 推荐'?'研究观察顺序，执行条件见今日机会':desk.tab==='自选'?desk.starIssue||(data.marketOnly?'自选保存在当前浏览器':desk.synced?'自选随私站同步':'正在读取私站自选'):desk.tape?`${desk.tape.day} 分时 · 缺报标注收盘日`:'价格以标注时间为准'}</small></section>`;
 }
 
 async function loadDeskTape(){
-  const run=++desk.run,host=byId('own'),codes=view==='ask'?[desk.code]:deskUniverse(deskAccount()).codes;
+  const run=++desk.run,host=byId('own'),codes=view==='ask'?[desk.code]:deskUniverse().codes;
   try{
-    const res=await fetch('/office',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(30000),body:JSON.stringify({op:'desk-tape',codes})});
+    const res=await fetch('/office',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(30000),body:JSON.stringify({op:'desk-tape',codes,marketDay:data.marketDay,quoteVersion:data.quoteVersion})});
     if(!res.ok) throw Error('tape');
     const tape=await res.json();
     if(run!==desk.run||host!==byId('own')) return;
     if(tape.error) throw Error('tape');
-    if((tape.quoteVersion||'')!==(data.quoteVersion||'')){
+    if(tape.close&&data.marketIndex){
+      const updated=await loadMarketIndex({...tape.close,quoteVersion:tape.quoteVersion},run);
+      if(run!==desk.run||host!==byId('own')) return;
+      if(!updated) throw Error('index');
+      if(own) ownCaption();
+      if(desk.tab==='简报'&&desk.code) deskSelect(desk.code);
+      if(desk.mode==='日 K') loadDeskDaily();
+      if(view==='home'&&deskUniverse().codes.join()!==codes.join()){
+        drawOwn();return loadDeskTape();
+      }
+    }else if((tape.quoteVersion||'')!==(data.quoteVersion||'')){
       desk.tape=null;desk.error='行情批次已变化，请刷新页面';drawOwn();return;
     }
     if(tape.stars&&!desk.saving){
@@ -110,25 +156,30 @@ async function loadDeskTape(){
       }
     }
     desk.tape=tape;desk.phase=tape.phase;desk.error='';
-  }catch{
+  }catch(err){
     if(run!==desk.run||host!==byId('own')) return;
-    desk.tape=null;desk.error='分时读取失败';
+    desk.tape=null;desk.error=err.message==='index'?'新版行情未取齐，仍显示上次收盘资料':'分时读取失败';
     if(!data.marketOnly) desk.starIssue='自选同步失败，请刷新核对';
   }
-  drawOwn();
+  if(own||view==='home') drawOwn();
+}
+
+async function readDeskStock(code){
+  const {marketDay,quoteVersion}=data;
+  const res=await fetch('/office',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'desk-daily',code,marketDay,quoteVersion})});
+  const stock=await res.json();
+  if(!res.ok||!stock.bars||quoteVersion!==data.quoteVersion||marketDay!==data.marketDay) throw Error();
+  desk.extra={code,stock,bars:stock.bars};
 }
 
 async function loadDeskDaily(){
   if(desk.daily==='读取中'||deskBars(desk.code).length) return;
   desk.daily='读取中';
-  const code=desk.code;
-  if(!Object.values(data.groups).flat().includes(code)){
+  const code=desk.code,version=data.quoteVersion;
+  if(data.marketIndex||!Object.values(data.groups).flat().includes(code)){
     try{
-      const res=await fetch('/office',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op:'desk-daily',code,marketDay:data.marketDay,quoteVersion:data.quoteVersion})});
-      const result=await res.json();
-      if(!res.ok||!result.bars) throw Error();
-      desk.extra={code,bars:result.bars};desk.daily='已读取';
-    }catch{desk.daily='日线读取失败，请刷新核对批次'}
+      await readDeskStock(code);desk.daily='已读取';
+    }catch{if(version!==data.quoteVersion) return;desk.daily='日线读取失败，请刷新核对批次'}
     if(view==='home'&&byId('own')){if(desk.code!==code&&desk.mode==='日 K') loadDeskDaily();drawOwn()}
     return;
   }
@@ -230,6 +281,12 @@ function deskBrief(a,phase,breadth){
     <b>表现</b><div><a href="#${deskSim()?'results':'book'}">${desk.account} · ${deskSim()?'日结':'累计'}盈亏 ${profit} ›</a><small>${esc(a.note)}</small></div></div>
     <details data-k="brief"><summary>市场与资金 · 预案依据</summary><p>${esc(data.marketDay)} 简报，${breadth}</p>
     <p>当档行业净额 · ${p?.sectors.map(s=>`${esc(s.industry)} ${deskFlow(s.net)}`).join('、')||'缺可比资金'}</p>${ownResearch()}</details></section>`;
+}
+
+function openingMarket(){
+  const list=deskUniverse();
+  return `<div class="ws-grid"><div class="ws-left">${deskList(list)}</div>
+    <div class="ws-main">${desk.code?deskChart(desk.code):''}</div><div class="ws-right">${deskMarket().html}</div></div>`;
 }
 
 function workspaceHome(priority,ideas){
@@ -337,8 +394,11 @@ function deskAnswer(q,thread,turn){
 }
 
 function deskThread(){
-  const key=[desk.account,desk.code,own.opened_at.slice(0,10),data.quoteVersion||data.marketDay,desk.tape?.panel?.id||'',desk.phase||''].join('/');
-  if(!desk.threads.has(key)) desk.threads.set(key,{draft:'',turns:[],topic:''});
+  // 批次切换只保留同一账户、个股的未发送文字，问答依据不能跨批次。
+  const stock=desk.account+'/'+desk.code;
+  const key=[stock,own.opened_at.slice(0,10),data.quoteVersion||data.marketDay,desk.tape?.panel?.id||'',desk.phase||''].join('/');
+  if(!desk.threads.has(key)) desk.threads.set(key,{turns:[],topic:'',
+    get draft(){return desk.drafts.get(stock)||''},set draft(value){desk.drafts.set(stock,value)}});
   return desk.threads.get(key);
 }
 
@@ -450,7 +510,7 @@ document.addEventListener('click',async event=>{
     case 'clear':Object.assign(deskThread(),{turns:[],topic:'',draft:'',editing:null});break;
     case 'tab':desk.tab=value;desk.page=0;reload=true;break;
     case 'page':desk.page+=Number(value);reload=true;break;
-    case 'stock':desk.code=value;break;
+    case 'stock':desk.code=value;if(!desk.tab) deskSelect(value);break;
     case 'star':{
       if(!data.marketOnly){
         if(!desk.synced){byId('status').textContent='尚未取得私站自选，请刷新核对';return}

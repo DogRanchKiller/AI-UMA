@@ -20,7 +20,7 @@ const noticeOf=p=>own.reminders.find(r=>r.message_id===p.message_id);
 const tone=n=>n>0?'up':n<0?'down':'';
 const signed=n=>n==null?'待核':(n>0&&!masked?'+':'')+money(n);
 const nameOf=code=>{
-  const name=data.summary[code]?.[0]||own.plans.find(p=>p.code===code)?.name;
+  const name=data.summary[code]?.[0]||own?.plans.find(p=>p.code===code)?.name;
   return name&&name!==code?name:'';
 };
 const titleOf=code=>[nameOf(code)||nameOf('sh'+code.slice(2))||nameOf('sz'+code.slice(2)),code.slice(2)].filter(Boolean).map(esc).join(' ');
@@ -335,7 +335,7 @@ function ownMore(){
 
 function drawOwn(){
   const host=byId('own');
-  const html=view==='ask'?deskConversation(desk.code,deskAccount()):ownPages[view]();
+  const html=!own&&view==='home'?openingMarket():view==='ask'?deskConversation(desk.code,deskAccount()):ownPages[view]();
   if(host.drawn===html) return;
   const open=[...host.querySelectorAll('details[open][data-k]')].map(d=>d.dataset.k);
   const held=host.contains(document.activeElement)&&document.activeElement,key=held&&held.closest('details[data-k]')?.dataset.k;
@@ -373,21 +373,26 @@ async function renderOwn(message='',resume=false,quiet=false){
     byId('content').innerHTML=({more:ownMore,drill:messages,ask})[view](nowCard());
     return;
   }
+  const direct=data.marketIndex&&view==='home';
   if(!resume){
     if(message) status.textContent=message;
-    byId('content').innerHTML=stockChat?ask(nowCard()):'<div id="own"><p role="status">正在读取账本…</p></div>'+(view==='market'?market():view==='messages'&&data.media&&!masked?block('助手进展','<div id="updates" role="status">正在读取…</div>'):'');
+    byId('content').innerHTML=direct?'<div id="own"></div>':stockChat?ask(nowCard()):'<div id="own"><p role="status">正在读取账本…</p></div>'+(view==='market'?market():view==='messages'&&data.media&&!masked?block('助手进展','<div id="updates" role="status">正在读取…</div>'):'');
     if(own&&!message){drawOwn();ownCaption()}
+    else if(direct){byId('caption').textContent='香港行情 · 只读';drawOwn()}
     else byId('caption').textContent='个人账本';
   }else if(own) drawOwn();
   try{
-    const result=await requestBook({op:'read'});
+    const book=requestBook({op:'read'});
+    const codes=direct?deskUniverse().codes.join():null;
+    if(direct) loadDeskTape();
+    const result=await book;
     // 退出时页面内容已移除，晚到的账本不再使用。
     if(run!==ownRun||!byId('own')) return;
     own=result;ownAt=result.opened_at;ownRead=asked;
     if(resume&&!quiet) status.textContent='已重新核对账本和报价。';
     else if(status.querySelector('[data-do=read-book]')) status.textContent='';
     drawOwn();ownCaption();
-    if((view==='home'||stockChat)&&data.marketDay) loadDeskTape();
+    if((view==='home'||stockChat)&&data.marketDay&&(!direct||deskUniverse().codes.join()!==codes)) loadDeskTape();
     if(view==='results'&&!byId('studies')?.hasChildNodes()) loadStudies();
     if(bookPrefill){
       if(own.state.version) bookForm('fill',bookPrefill);
@@ -397,7 +402,7 @@ async function renderOwn(message='',resume=false,quiet=false){
   }catch{
     if(run!==ownRun||!byId('own')) return;
     if(!quiet||!status.querySelector('[data-do=read-book]')) status.innerHTML=`没取到最新账本。${ownAt?`上次成功读取 ${when(ownAt)}，请勿按旧数据操作。`:''} ${btn('read-book','重试')}`;
-    if(!own) byId('own').replaceChildren();
+    if(!own&&!direct) byId('own').replaceChildren();
   }
 }
 

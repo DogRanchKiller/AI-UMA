@@ -202,6 +202,43 @@ class SafariTest(unittest.TestCase):
                                       CONTENT_TYPE='application/json')[0], 200)
         self.assertEqual(self.calls, ['/book'])
 
+    def test_direct_market_only_revalidates_public_assets_after_login(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            quote = ['示例</script>甲', '行业', 1.5, None]
+            payload = dict(cards=[dict(account='sample-office', label='仅演练')], gaps=0, unanswered=0,
+                           marketDay='2026-12-25', quoteVersion='one', groups={'short':['sh600000']*2},
+                           summary={'sh600000':quote, 'sh600004':['名单外', '', 0, 0]})
+            (root/'office.json').write_text(json.dumps(payload))
+            with wealth_service.local_server(root, root/'state.json', private=True, market_only=True,
+                                             personal_data=root/'data') as server:
+                thread = Thread(target=server.serve_forever, args=(0.02,))
+                thread.start()
+                try:
+                    self.gate = private_app(server, '192.0.2.8', self.record, clock=lambda: self.now)
+                    cookie = self.login()
+                    status, headers, raw = self.request(cookie=cookie)
+                    self.assertEqual((status, headers['Cache-Control']), (200, 'no-store'))
+                    html = raw.decode()
+                    self.assertIn('上涨 1', html)
+                    self.assertIn('示例&lt;/script&gt;甲', html)
+                    for marker in ('示例</script>', '名单外', 'trialBox', 'id="gate"'):
+                        self.assertNotIn(marker, html)
+                    for path in ('/desk.js', '/market-index.json'):
+                        status, headers, raw = self.request(path, cookie)
+                        self.assertEqual((status, headers['Cache-Control']), (200, 'private, no-cache'))
+                        self.assertNotIn('仅演练'.encode(), raw)
+                        tag = headers['ETag']
+                        self.assertEqual(self.request(path, cookie, HTTP_IF_NONE_MATCH=tag)[::2], (304, b''))
+                        self.assertEqual(self.request(path, HTTP_IF_NONE_MATCH=tag)[0], 401)
+                    self.assertEqual(json.loads(raw), dict(marketDay='2026-12-25', quoteVersion='one', summary=payload['summary']))
+                    (root/'market.json').write_text(json.dumps(dict(payload, quoteVersion='two')))
+                    server.refresh()
+                    self.assertEqual(self.request(path, cookie, HTTP_IF_NONE_MATCH=tag)[0], 200)
+                finally:
+                    server.shutdown()
+                    thread.join()
+
     def test_personal_book_through_private_gate(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

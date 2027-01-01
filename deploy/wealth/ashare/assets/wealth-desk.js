@@ -212,6 +212,7 @@ function ask(c) {
     <div class="actions">${btn('why','依据是什么？')}${btn('risk','还缺什么？')}</div><p id="answer" role="status"></p><small>仅查询样例与研究档案。连续对话、记忆和后台任务待接入。</small>`);
 }
 function render() {
+  if(data.marketOnly&&data.personalBook) byId('close-summary').hidden=view!=='home';
   if(!data.marketOnly) window.wealthPlanChanged?.(index, Boolean(busy)||data.cards!==originalCards);
   const c=nowCard();
   byId('caption').textContent=`模拟账户 · ${c.at.slice(0,10)} ${clock(c)} · ${cardLabel(c)}`;
@@ -262,9 +263,17 @@ function detail(code,span=0) {
   selected=code;
   if(data.personalBook) deskSelect(code);
   const title=data.summary[code][0]+' · '+code.slice(2);
-  const stock=(!data.quoteVersion||window.quoteVersion===data.quoteVersion)&&window.trialQuotes?.[code];
+  const stock=data.marketIndex?desk.extra?.code===code&&desk.extra.stock:(!data.quoteVersion||window.quoteVersion===data.quoteVersion)&&window.trialQuotes?.[code];
   if (!stock) {
     modal(title,'正在读取本地行情…');
+    if(data.marketIndex){
+      readDeskStock(code).then(()=>{
+        if(sheet.open&&selected===code&&byId('subject').textContent===title) detail(code,span);
+      }).catch(()=>{
+        if(sheet.open&&selected===code) modal(title,'<p>未能读取该股资料，请核对行情批次。</p>'+btn('retry','重试',true));
+      });
+      return;
+    }
     const script=document.createElement('script');
     script.src='quotes.js';
     script.onload=script.onerror=()=>{
@@ -359,7 +368,15 @@ function watchSession(){
   };
   verify();
 }
-byId('gate').onsubmit=async event=>{
+async function openDesk(payload){
+  data=payload;originalCards=data.cards;index=data.cards.length-1;
+  if(!data.marketOnly&&window.wealthPlanIndex) index=await window.wealthPlanIndex(index);
+  document.body.classList.remove('locked');byId('app').hidden=false;
+  route();performance.mark('desk-ready');
+  if(data.privateGate) watchSession();
+  if(data.marketIndex) loadMarketIndex();
+}
+if(byId('gate')) byId('gate').onsubmit=async event=>{
   event.preventDefault();
   const button=event.target.querySelector('button');
   button.disabled=true;
@@ -368,12 +385,9 @@ byId('gate').onsubmit=async event=>{
     const raw=await derive(byId('pin').value,trialBox.salt,trialBox.iter);
     data=await unseal(trialBox,raw);
     if (!data) {byId('hint').textContent='试用码不符，请重试。';return;}
-    originalCards=data.cards;index=data.cards.length-1;
-    if(!data.marketOnly&&window.wealthPlanIndex) index=await window.wealthPlanIndex(index);
     byId('pin').value='';byId('hint').textContent='';
-    document.body.classList.remove('locked');byId('gate').hidden=true;byId('app').hidden=false;
-    route();performance.mark('desk-ready');
-    if(data.privateGate) watchSession();
+    byId('gate').hidden=true;
+    await openDesk(data);
   } catch (e) {
     byId('hint').textContent='无法解锁，请用支持本地解密与解压的新版浏览器重试。';
     console.error(e);

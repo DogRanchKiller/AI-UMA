@@ -8,11 +8,8 @@ import os
 from .assets import text
 
 
-def dashboard(payload):
-    """虚构账户用公开试用码走现有解锁流程。行情明细另放同目录按需读取。"""
+def _trial(payload):
     from . import online
-    if not payload['cards'] or any(c['account'] != 'sample-office' for c in payload['cards']):
-        raise ValueError('仅限办公室样例')
     salt = os.urandom(16)
     iterations = 200000
     key = hashlib.pbkdf2_hmac('sha256', b'1217', salt, iterations)
@@ -21,6 +18,36 @@ def dashboard(payload):
     crypto, marker, _ = text('live-boot.js').partition('function savedKey()')
     if not marker:
         raise ValueError('需核对解锁脚本')
+    return f'{crypto}\nconst trialBox={json.dumps(box)};'
+
+
+def opening(payload):
+    codes = dict.fromkeys(code for group in payload.get('groups', {}).values() for code in group)
+    rows = [payload['summary'][code] for code in codes]
+    moves = [row[2] for row in rows if row[2] is not None]
+    up, down = sum(p > 0 for p in moves), sum(p < 0 for p in moves)
+    day = escape(payload.get('marketDay') or '日期待核')
+    counts = (f'<b class="up">上涨 {up}</b><span>平 {len(moves)-up-down}</span><b class="down">下跌 {down}</b>'
+              if moves else '涨跌待核')
+    missing = f' · {len(rows)-len(moves)} 只待核' if moves and len(moves)<len(rows) else ''
+    return (f'<section class="ws-first ws-head"><strong>简报名单 · {day} 收盘</strong>'
+            f'<span>{len(rows)} 只{missing}</span><div class="ws-head">{counts}</div></section>')
+
+
+def _first_stocks(payload):
+    stocks = []
+    for code, (name, _, pct, *_) in list(payload['summary'].items())[:6]:
+        change = '待核' if pct is None else f'{pct:+.2f}%'
+        tone = '' if not pct else 'up' if pct>0 else 'down'
+        stocks.append(f'<button class="ws-panel" data-desk="find" value="{escape(code)}">'
+                      f'<span>{escape(name)}<small>{escape(code[2:])}</small></span><b class="{tone}">{change}</b></button>')
+    return '<div class="ws-opening">'+''.join(stocks)+'</div>'
+
+
+def dashboard(payload, *, assets=None):
+    """独立登录的工作台直出收盘概况，离线样例仍用试用码。"""
+    if not payload['cards'] or any(c['account'] != 'sample-office' for c in payload['cards']):
+        raise ValueError('仅限办公室样例')
     css = '\n'.join(text(f) for f in ('site.css','site-light.css','site-mac.css','wealth-desk.css'))
     tabs = [('home','首页','M3 10L12 3L21 10V21H15V14H9V21H3Z'),
             ('market','市场','M3 19H21M5 15L10 9L14 12L21 4M16 4H21V9'),
@@ -42,27 +69,39 @@ def dashboard(payload):
         assistant += '\n'+text('wealth-own.js')+'\n'+text('wealth-workspace.js')
     if payload.get('budgets') and payload.get('ledger'):
         assistant += '\n'+text('wealth-exception.js')
-    if payload.get('privateGate'):
-        # 已经由独立登录层验证，试用码只负责打开公开的样例包。
-        assistant += "\nbyId('pin').value='1217';byId('gate').requestSubmit();"
+    script = text('wealth-desk.js')+'\n'+assistant
     push = ('<link rel="manifest" href="/wealth-push.webmanifest" crossorigin="use-credentials">'
             '<script src="/wealth-push.js" defer></script>') if payload.get('pushKey') else ''
     hide = ' hidden' if own else ''
-    lock = '<button id="lock">锁定</button>'
+    direct = assets is not None and payload.get('privateGate') and own and payload.get('marketOnly')
+    lock = '<button id="lock">退出</button>' if direct else '<button id="lock">锁定</button>'
+    if direct:
+        gate = ''
+        overview = opening(payload)
+        raw = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(',', ':')).replace('<', r'\u003c')
+        script += "\nopenDesk(JSON.parse(byId('desk-data').textContent));"
+        assets['/desk.js'] = (script.encode(), 'text/javascript; charset=utf-8')
+        boot = f'<script type="application/json" id="desk-data">{raw}</script><script src="/desk.js" defer></script>'
+    else:
+        overview = ''
+        gate = f'''<form id="gate"><h1>财富助手</h1><p{hide}>离线试用 · 虚构账户</p>
+<label for="pin"{hide}>输入公开试用码 1217</label><input id="pin" required inputmode="numeric" maxlength="4" autocomplete="off"{hide}>
+<button class="primary">{'打开' if own else '解锁样例'}</button><p role="status" id="hint"></p></form>'''
+        if payload.get('privateGate'):
+            script += "\nbyId('pin').value='1217';byId('gate').requestSubmit();"
+        boot = f'<script>{_trial(payload)}\n{script}</script>'
     return f'''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>财富助手{'' if own else ' · 离线试用'}</title>{push}<style>{css}</style>
-<body class="locked{' workspace' if own else ''}"><form id="gate"><h1>财富助手</h1><p{hide}>离线试用 · 虚构账户</p>
-<label for="pin"{hide}>输入公开试用码 1217</label><input id="pin" required inputmode="numeric" maxlength="4" autocomplete="off"{hide}>
-<button class="primary">{'打开' if own else '解锁样例'}</button><p role="status" id="hint"></p></form>
-<div id="app" hidden><nav class="site" aria-label="主导航"><div class="site-in"><strong>财富助手</strong><div class="views">{nav}</div></div></nav>
-<main><header><h1 tabindex="-1" id="title"></h1><button id="mask">隐藏金额</button><a href="#messages">消息</a>{'<a href="#ask">AI 助手</a><a href="#more">管理</a>' if own else lock}</header>
-<div id="caption"></div>
+<link rel="icon" href="data:,"><title>财富助手{'' if own else ' · 离线试用'}</title>{push}<style>{css}</style>
+<body class="{'' if direct else 'locked'}{' workspace' if own else ''}">{gate}
+<div id="app"{'' if direct else ' hidden'}><nav class="site" aria-label="主导航"><div class="site-in"><strong>财富助手</strong><div class="views">{nav}</div></div></nav>
+<main><header><h1 tabindex="-1" id="title">{'今天' if direct else ''}</h1><button id="mask">隐藏金额</button><a href="#messages">消息</a>{'<a href="#ask">AI 助手</a><a href="#more">管理</a>' if own else lock}</header>
+<div id="caption"></div><div id="close-summary">{overview}</div>
 {'<form id="stock-search" role="search"><input type="search" aria-label="搜索股票" placeholder="搜索股票名称或代码" autocomplete="off"><button>搜索</button><div id="stock-matches" role="status"></div></form>' if own else ''}
-<div role="status" id="status"></div><div id="content"></div>
-<footer><button id="chat">问问 AI</button><span>{'个人账本' if own else '本机样例 · 仅供演练'}</span>{lock if own else ''}</footer></main>
+<div role="status" id="status"></div><div id="content">{_first_stocks(payload) if direct else ''}</div>
+<footer><button id="chat"{hide}>问问 AI</button><span>{'行情只读' if direct else '个人账本' if own else '本机样例 · 仅供演练'}</span>{lock if own else ''}</footer></main>
 <dialog aria-labelledby="subject"><header><h2 id="subject"></h2><button id="close">返回</button></header><div id="sheet"></div></dialog></div>
-<script>{crypto}\nconst trialBox={json.dumps(box)};\n{text('wealth-desk.js')}\n{assistant}</script></body></html>'''
+{boot}</body></html>'''
 
 
 def page(cards, d1):
