@@ -63,7 +63,8 @@ def seal(path, value):
 
 
 class Book:
-    def __init__(self, *, data_root=None):
+    def __init__(self, *, data_root=None, as_of=None):
+        self._as_of = as_of
         self.head = ''
         self.tasks, self.cases, self.versions, self.reports = {}, {}, {}, {}
         self.log = []
@@ -75,6 +76,8 @@ class Book:
                 stamp = event.pop('digest')
                 if (path.name != f'{seq:08}.json' or event['prev'] != self.head or digest(event) != stamp):
                     raise ValueError('进化记录损坏或缺页')
+                if as_of is not None and datetime.fromisoformat(event['entry']['at']) > as_of:
+                    break
                 for name, changes in event['updates'].items():
                     self.tables()[name].update(changes)
                 self.log.append(event['entry'])
@@ -89,6 +92,8 @@ class Book:
                         for key, row in table.items()}
 
     def save(self, now, phase, actions, **meta):
+        if self._as_of is not None:
+            raise ValueError('历史时点只读')
         if self.log and now < datetime.fromisoformat(self.log[-1]['at']):
             raise ValueError('不能向过去补写研究记录')
         updates = {name: {k: v for k, v in table.items() if self._hashes.get((name, k)) != digest(v)}

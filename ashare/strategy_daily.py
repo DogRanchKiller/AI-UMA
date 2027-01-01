@@ -42,7 +42,8 @@ def _missing(last, day):
 def status(day, now):
     result = {'当日实验已接续':False, '当日实验已核':False, '当日实验输入缺口':None}
     try:
-        book = evo_store.Book()
+        cutoff = evo_store.datetime.fromisoformat(day+'T23:59:59.999999+08:00')
+        book = evo_store.Book(as_of=min(now,cutoff))
         dates = sorted({e['at'][:10] for e in book.log if e['phase'] == PHASE and e['at'][:10] <= day}
                        | {r['close'] for d,r in book.reports.items() if d <= day and r.get('close') and r['close'] <= d})
         versions = list(book.versions.values())

@@ -98,19 +98,27 @@ def _next_plan(data, clock):
     plans = [r['plan'] for r in record['reports']]
     if bool(plans)!=(record['status']=='已有预案'):
         raise ValueError('次日预案状态不符')
-    audit = close_proof.audit(data,record) if unified else ''
+    audit = ''
+    if unified:
+        audit, reports = close_proof.reviewed_reports(data,record)
+        plans = [r['plan'] for r in reports]
     watch = []
-    for p in ([] if audit else plans[:3]):
+    for p in plans[:3]:
         watch.append(f"{p['code']} {p['action']}复核区间 {p['low']/100:.2f}–{p['high']/100:.2f} 元，"
                      f"至 {p['until'][11:16]}。失效条件：{p['invalidation'][:55]}")
     status = '研究待核' if audit and record['status']!='缺资料' else record['status']
+    if audit and plans:
+        status = '仅保留原持仓复评'
     rows = [['次日计划',f"{target} · {status} · 共 {len(plans)} 项 · 版 {version[:10]}"],
             ['研究依据',record['reason'][:150]],['关注条件','\n'.join(watch) or '暂无操作预案，盘前重新核实'],
             ['有效期',f'{target} 当日按各项时限复核。公告、报价或资金变化后重评，未触发不执行。']]
     if audit or record['status']=='缺资料':
         rows[0][1] += ' · '+(audit or '资料待补')
-        rows[2][1] = '仅观察，不据此模拟成交。盘前重新核对资料和独立审核回执。'
-        rows[3][1] = '本档没有可执行的正式计划。'
+        if audit:
+            rows[1][1] = audit
+        if not plans:
+            rows[2][1] = '仅观察，不据此模拟成交。盘前重新核对资料和独立审核回执。'
+            rows[3][1] = '本档没有可执行的正式计划。'
     return version, [day,day,rows]
 
 

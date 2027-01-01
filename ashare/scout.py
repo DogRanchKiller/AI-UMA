@@ -187,6 +187,21 @@ def _industry_snapshot(day, rows):
     return frame.loc[valid, ['industry', 'updateDate']]
 
 
+def _industry_archive(day, cutoff, market_sha256):
+    import json
+    from . import evo_store, link_history
+    meta = json.loads((paths.DATA/'research-evidence'/day/'industry.json').read_bytes())
+    digest = meta.pop('digest')
+    at = link_history._instant(meta['received'])
+    if (meta['as_of'] != day or meta['source'] != 'BaoStock 证监会行业分类'
+            or str(at.date()) != day or at.hour < 15 or at > cutoff or not market_sha256
+            or meta['market_sha256'] != market_sha256 or digest != evo_store.digest(meta)):
+        raise ValueError('分类回执与收盘原件不符')
+    labels = {c:v for c,v in meta.pop('labels').items() if v and v != '-'
+              and date.fromisoformat(meta['updated'][c]) <= at.date()}
+    return meta, labels
+
+
 def build(day: str, *, query_industry=False, industry_at=None) -> dict:
     """返回全量分类记录，同一代码可以出现在不同组，供展示端按个人设置过滤。"""
     gaps = []
@@ -241,18 +256,9 @@ def build(day: str, *, query_industry=False, industry_at=None) -> dict:
     rows['current_industry'] = rows.industry.fillna('').isin(['', '-']).eq(False) if 'industry' in rows else False
     archive = paths.DATA/'research-evidence'/day/'industry.json'
     if industry_at and not rows.current_industry.any() and archive.is_file():
-        import json
-        from . import evo_store, link_history
+        from . import link_history
         try:
-            meta = json.loads(archive.read_bytes())
-            digest = meta.pop('digest')
-            at = link_history._instant(meta['received'])
-            if (meta['as_of'] != day or meta['source'] != 'BaoStock 证监会行业分类'
-                    or str(at.date()) != day or at.hour < 15 or at > industry_at
-                    or meta['market_sha256'] != close.rows.attrs['market_sha256'] or digest != evo_store.digest(meta)):
-                raise ValueError('分类回执与收盘原件不符')
-            labels = {c:v for c,v in meta.pop('labels').items() if v and v != '-'
-                      and date.fromisoformat(meta['updated'][c]) <= when}
+            meta, labels = _industry_archive(day,industry_at,close.rows.attrs['market_sha256'])
             rows['industry'] = pd.Series(labels, dtype=object)
             rows['current_industry'] = rows.industry.notna()
             result['classification'] = meta

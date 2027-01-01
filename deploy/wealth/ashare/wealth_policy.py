@@ -222,7 +222,9 @@ def _reminders(folder, day, reports, trades, monitor, now):
         c, p = report['code'], report['plan']
         mid = p['message_id']
         legacy = None if p.get('supersedes') else mid
-        history = [row[c] for _,row in checks if c in row and row[c].get('message_id', legacy)==mid]
+        history = [row[c] for hm,row in checks if c in row and row[c].get('message_id', legacy)==mid
+                   and _local(row[c].get('at') or day+'T'+hm)<=now
+                   and (not row[c].get('finished_at') or _local(row[c]['finished_at'])<=now)]
         # 受理后的缺档属于后续行情覆盖，不能盖掉发出时的复评与报价。
         latest = next((r for r in history if (r.get('decision') or r.get('status'))=='已受理'),
                       history[0] if history else {})
@@ -233,6 +235,8 @@ def _reminders(folder, day, reports, trades, monitor, now):
         plan_file = folder/'plans'/path.name
         if not frozen and plan_file.is_file():
             frozen = json.loads(plan_file.read_bytes())
+        if frozen and frozen.get('created') and _local(frozen['created'])>now:
+            frozen = None
         if frozen and (frozen['order']['message_id'] != mid or frozen['order']['code'] != c):
             raise ValueError('模拟定量与预案不符')
         if (folder.parent.parent/'unified_enabled').is_file() or 'message_sha256' in receipt:
@@ -288,13 +292,15 @@ def desk_review(root, state, now=None, *, trusted=None, snapshot=None):
     trades = []
     if (folder/'account.json').is_file():
         book = json.loads((folder/'account.json').read_bytes())
-        trades = book['trades']
-        result['simulation'] = dict(close=book['days'][-1] if book['days'] else None,
-                                    cash=book.get('cash'), capital=book.get('capital'),
-                                    uncertain=book.get('uncertain_delivery', []),
-                                    trades=trades[-10:], positions=book['positions'], pending=book['pending'],
-                                    max_drawdown=book.get('max_drawdown'), recovery_days=book.get('recovery_days'),
-                                    incomplete=book.get('incomplete'), fees=book.get('fees'))
+        trades = [t for t in book['trades'] if not t.get('finish') or _local(t['finish'])<=now]
+        # 余额与持仓是整账快照，不能只过滤流水再展示含后续成交的余额。
+        if len(trades)==len(book['trades']) and (not book['days'] or book['days'][-1]['day']<=day):
+            result['simulation'] = dict(close=book['days'][-1] if book['days'] else None,
+                                        cash=book.get('cash'), capital=book.get('capital'),
+                                        uncertain=book.get('uncertain_delivery', []),
+                                        trades=trades[-10:], positions=book['positions'], pending=book['pending'],
+                                        max_drawdown=book.get('max_drawdown'), recovery_days=book.get('recovery_days'),
+                                        incomplete=book.get('incomplete'), fees=book.get('fees'))
     file = folder/'research'/f'{day}.json'
     history = sorted((p for p in file.parent.glob('????-??-??.json') if p.stem<=day), reverse=True)
     research, today = None, {}
@@ -303,16 +309,18 @@ def desk_review(root, state, now=None, *, trusted=None, snapshot=None):
         record = json.loads(path.read_bytes())
         if record.get('target')!=path.stem or record.get('model')=='隔离验证':
             continue
-        if path==file and (root.parent/'unified_enabled').is_file():
+        unified = path==file and (root.parent/'unified_enabled').is_file()
+        if unified:
             from . import close_proof
-            issue = close_proof.audit(root, record)
+            issue, reports = close_proof.reviewed_reports(root, record)
             if issue:
-                research = dict(record, status='缺资料' if record['status'] in ('已有预案','主动空仓') else record['status'],
-                                reason=issue, reports=[], study=dict(record.get('study',{}),ranked=[]))
-                continue
+                record = dict(record, reason=issue, reports=reports, study=dict(record.get('study',{}),ranked=[],first=None))
+                if not reports:
+                    research = dict(record, status='缺资料' if record['status'] in ('已有预案','主动空仓') else record['status'])
+                    continue
         minute_log = folder/'monitor'/path.name
         monitor = json.loads(minute_log.read_bytes()) if minute_log.is_file() else {}
-        current = million_jobs._current_reports(record, monitor)
+        current = record['reports'] if unified else million_jobs._current_reports(record, monitor)
         previous = [r for r,new in zip(record.get('reports', []), current) if r is not new]
         messages = _reminders(folder, path.stem, current + previous, booked, monitor, now)
         active_ids = {r['plan']['message_id'] for r in current}

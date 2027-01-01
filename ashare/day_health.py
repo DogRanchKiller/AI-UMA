@@ -17,7 +17,8 @@ def _session(day, slots, now):
             if (row['day'] != day or row['slot'] != hm or str(at.date()) != day
                     or at.strftime('%H:%M') < hm or at > now):
                 raise ValueError
-            inputs[key] = (at,evo_store.digest(row))
+            funds = row if 'flow' in row or '新浪资金待核' in row.get('gaps',[]) else None
+            inputs[key] = (at,evo_store.digest(row),funds)
             if hm == '08:05':
                 morning = row.get('study') or {}
         except (ValueError,KeyError,TypeError,AttributeError):
@@ -32,6 +33,7 @@ def _session(day, slots, now):
     counts['研究输入'] = len(inputs)
     directory = paths.DATA/'minute'/day
     comparable = fixed = rotating = 0
+    universe = previous = None
     for hm in slots['capture']:
         key = hm.replace(':','')
         row = automation._read(folder/f'{key}.json')
@@ -39,8 +41,9 @@ def _session(day, slots, now):
             at = hk_probe.stamp(row['at'])
             if at.strftime('%Y-%m-%d %H:%M') != day+' '+hm or at > now:
                 raise ValueError
-            quotes, tiers, _ = session_review._minute_quotes(directory,hm,at)
+            quotes, tiers, conflicts = session_review._minute_quotes(directory,hm,at)
         except (OSError,ValueError,KeyError,TypeError,AttributeError,IndexError):
+            previous = None
             gaps['报价时点或原件'].append(hm)
             gaps['盘中复评'].append(hm)
             continue
@@ -55,13 +58,31 @@ def _session(day, slots, now):
             layers = row['layers']
             if not m and (tiers['radar'] or layers['radar']['expected']):
                 gaps['轮巡报价'].append(hm)
-            refs = {k:v for k,v in row['refs'].items() if k != 'midday'}
-            if (row.pop('id') != evo_store.digest(row) or row['day'] != day
-                    or layers['slots']['quoted'] != n or layers['radar']['quoted'] != m
-                    or row['covered'] <= 0 or not refs or any(inputs[k][1] != v or inputs[k][0] > at for k,v in refs.items())):
+            if universe is None:
+                prior, version, universe = session_review._universe(paths.DATA,at)
+            refs, funds = {}, None
+            for name,(received,digest,batch) in sorted(inputs.items()):
+                if received <= at:
+                    refs[name] = digest
+                    if batch is not None:
+                        funds = batch
+            snapshot = session_review._flow_snapshot(quotes,at,funds)
+            flow = snapshot['flow']
+            coverage = session_review._coverage(dict(snapshot,quotes=quotes,tiers=tiers,conflicts=conflicts),
+                                                 row['focus'],row['holdings'],hm)
+            expected = dict(day=day,prior=prior,version=version,universe=len(universe),refs=refs,layers=coverage,
+                            covered=len(quotes.keys() & universe.keys()),flow_count=len(flow),
+                            flow_zero=sum(v==0 for v in flow.values()),
+                            **{k:snapshot[k] for k in ('flow_status','flow_rows','source','flow_at')})
+            stamp = row.pop('id')
+            if (stamp != evo_store.digest(row) or not refs or not expected['covered']
+                    or any(row[k]!=v for k,v in expected.items())
+                    or previous and hm not in ('09:30','13:00') and row['previous']!=previous):
                 raise ValueError
-            comparable += row['flow_count'] > 0
-        except (ValueError,KeyError,TypeError,AttributeError):
+            previous = stamp
+            comparable += bool(flow)
+        except (OSError,ValueError,KeyError,TypeError,AttributeError,ZeroDivisionError):
+            previous = None
             gaps['盘中复评'].append(hm)
     counts.update(固定报价=fixed,轮巡报价=rotating,
                   盘中复评=len(slots['capture'])-len(gaps['盘中复评']),可比资金档=comparable)
@@ -105,9 +126,16 @@ def inspect(now, plan, records, checks):
         receipt = automation._read(folder/(hm.replace(':','')+'-recover.json'))
         try:
             start, end = hk_probe.stamp(receipt['start']), hk_probe.stamp(receipt['end'])
+            before, after = receipt['before'], receipt['after']
+            pending = [k for k,(ok,_) in after.items() if not ok]
+            if start.hour*60+start.minute in hk_schedule.LATE_RECOVERY[1:] and receipt.get('report_pending') != []:
+                pending.append('report')
             finished = (receipt['day'] == day and start.strftime('%Y-%m-%d %H:%M') == day+' '+hm
-                        and start <= end <= now and isinstance(receipt['pending'],list))
-        except (KeyError,ValueError,TypeError):
+                        and start <= end <= now and isinstance(receipt['steps'],dict)
+                        and {'bars','paper','d1','feed','wealth'} <= before.keys() == after.keys()
+                        and all(type(ok) is bool for checks_at in (before,after) for ok,_ in checks_at.values())
+                        and receipt['pending'] == pending)
+        except (KeyError,ValueError,TypeError,AttributeError):
             finished = False
         recovery[hm] = dict(finished=finished, pending=receipt.get('pending'), steps=receipt.get('steps',{}))
         if not finished:

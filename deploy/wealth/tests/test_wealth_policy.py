@@ -168,6 +168,45 @@ def test_private_reminders_separate_channel_booking_and_personal_state(tmp_path)
     assert later['reminders']==view['reminders'] and not later['plans']
 
 
+def test_desk_retains_only_verified_exit_after_strategy_change(tmp_path,monkeypatch):
+    from ashare import close_proof, research_levels
+    root = tmp_path/'data'
+    c = 'sh600001'
+    desk(root,dict(action='清仓'),{c:QUOTE},positions={c:{'qty':100}})
+    folder = root/'ai_million'
+    file = folder/'research'/f'{DAY}.json'
+    record = json.loads(file.read_bytes())
+    record['study'] = dict(first='sh600002',ranked=[dict(code='sh600002')])
+    record['reports'].append(dict(code='sh600002',plan=dict(action='买入')))
+    file.write_text(json.dumps(record))
+    (folder/'account.json').write_text(json.dumps(dict(positions={c:{'qty':100}},trades=[],days=[],pending=[])))
+    (tmp_path/'unified_enabled').touch()
+    monkeypatch.setattr(close_proof,'audit',lambda *_:research_levels.STRATEGY_CHANGED)
+    view = wealth_policy.desk_review(root,{},datetime.fromisoformat(AT))
+    assert [m['code'] for m in view['reminders']]==[c] and [p['code'] for p in view['plans']]==[c]
+    assert '停止新增' in view['research'] and not view['ranked'] and view['first'] is None
+    monkeypatch.setattr(close_proof,'audit',lambda *_:research_levels.UNPROVEN)
+    view = wealth_policy.desk_review(root,{},datetime.fromisoformat(AT))
+    assert view['research_status']=='缺资料' and not view['reminders'] and not view['plans']
+
+
+def test_reminder_does_not_anticipate_a_later_fill(tmp_path):
+    c = 'sh600001'
+    desk(tmp_path,dict(action='买入',qty=100),{c:QUOTE})
+    folder = tmp_path/'ai_million'
+    finish = DAY+'T10:15:00+08:00'
+    trade = dict(finish=finish,qty=100,message_id='p1')
+    (folder/'account.json').write_text(json.dumps(dict(positions={},trades=[trade],days=[],pending=[])))
+    (folder/'monitor').mkdir()
+    results = {'10:13':{c:dict(at=AT,status='复评中')},'10:15':{c:dict(at=finish,status='已受理')}}
+    (folder/'monitor'/f'{DAY}.json').write_text(json.dumps(dict(results=results)))
+    early = wealth_policy.desk_review(tmp_path,{},datetime.fromisoformat(AT))
+    item, = early['reminders']
+    assert early['simulation'] is None and item['qty'] is None and item['decision']=='复评中'
+    later, = wealth_policy.desk_review(tmp_path,{},datetime.fromisoformat(finish))['reminders']
+    assert later['qty']==100 and later['decision']=='已受理'
+
+
 def test_desk_keeps_replaced_notice_and_uses_partial_booking(tmp_path):
     c = 'sh600001'
     desk(tmp_path, dict(action='买入', qty=500), {c:QUOTE})

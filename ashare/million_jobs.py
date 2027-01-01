@@ -585,7 +585,7 @@ def monitor(pre, now, *, clock=None, quote_at=ledger.quote_at_acceptance, reasse
     return state
 
 
-def _booking_issue(receipt, frozen, original, trade, unified):
+def _booking_issue(receipt, frozen, original, trade, unified, sellable):
     # 原件的 qty 是指定股数，流水的 qty 则是按含费预算实际记入的股数。
     order = frozen.get('order',{})
     planned = frozen.get('planned_qty')
@@ -606,8 +606,12 @@ def _booking_issue(receipt, frozen, original, trade, unified):
     if (qty<0 or unfilled is None or unfilled<0 or qty+unfilled!=planned or trade['fee']!=fee
             or trade['cash_after']!=trade['cash_before']+(amount if sell else -amount)-fee):
         return '入账数量、费用或现金不符'
-    if unified and qty and trade.get('execution',{}).get('executable_qty') is None:
-        return '受理盘口可成交数量待核'
+    if unified and qty:
+        budget = frozen.get('budget')
+        available = trade['cash_before'] if budget is None else min(budget,trade['cash_before'])
+        execution = ledger._liquidity(original,qty,sellable,trade['held_before'],available=available)
+        if execution['executable_qty'] is None or execution != trade.get('execution'):
+            return '受理盘口可成交数量、费用或限制待核'
 
 
 def evidence(day):
@@ -629,6 +633,22 @@ def evidence(day):
     by_digest = {sha256(mid.encode()).hexdigest():t for mid,t in by_id.items()}
     channels, accepted = {}, set()
     unified = paths.unified()
+    # 按账本入账顺序还原可卖量；渠道文件按摘要排列，当日买入和当日送股均不能增加可卖量。
+    sellable, remaining = {}, {}
+    if unified:
+        for action in book.get('actions',[]):
+            if action['day'] < day:
+                code = action['code']
+                remaining[code] = remaining.get(code,0) + action.get('bonus_qty',0)
+        for t in book.get('trades',[]):
+            code = t['code']
+            balance = remaining.get(code,0)
+            if t['finish'][:10] < day:
+                remaining[code] = balance + (-t['qty'] if t['action'] in ledger.SELL else t['qty'])
+            elif t['finish'][:10] == day:
+                sellable[t['message_id']] = balance
+                if t['action'] in ledger.SELL:
+                    remaining[code] = max(0,balance-t['qty'])
     reports = plan.get('reports',[]) if unified else _current_reports(plan, evidence)
     replaced = {sha256(r['plan']['supersedes'].encode()).hexdigest() for r in reports if r['plan'].get('supersedes')}
     for when, file, receipt, frozen, channel in ledger.deliveries(root):
@@ -644,7 +664,7 @@ def evidence(day):
         accepted.add(file.stem)
         trade = by_digest.get(file.stem)
         original = read(root/'receipts'/file.name)
-        issue = _booking_issue(receipt,frozen,original,trade,unified)
+        issue = _booking_issue(receipt,frozen,original,trade,unified,sellable.get(order.get('message_id'),0))
         if issue:
             issues.append(f'{code} {issue}')
         if trade and trade.get('reason'):

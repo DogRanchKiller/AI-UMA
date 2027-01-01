@@ -15,7 +15,9 @@ def plan_verified(call):
 
 def screen_verified(call):
     return (plan_verified(call) and call['model'] == RESEARCH_MODELS['Cedar'] and bool(call.get('answer'))
-            and call.get('reasoning_effort') == 'high' and call.get('reviewer') == 'Cedar')
+            and call.get('reasoning_effort') == 'high' and call.get('reviewer') == 'Cedar'
+            and call.get('scope') == 'decision' and all(call.get('trace',{}).get(k)
+                                                       for k in ('request_sha256','response_sha256')))
 
 
 def research_issues(calls, digest, screens=()):
@@ -40,7 +42,10 @@ def research_issues(calls, digest, screens=()):
         ids = {c[key] for c in calls.values() if c.get(key)}
         if len(ids) != 3:
             issues.append(label+'凭证缺失或重复')
-        if ids.intersection(c.get(key) for c in screens):
+        screen_ids = {c[key] for c in screens if c.get(key)}
+        if len(screen_ids) != len(screens):
+            issues.append('初研批次'+label+'凭证缺失或重复')
+        if ids & screen_ids:
             issues.append('发现与深研复用'+label+'凭证')
     return issues
 

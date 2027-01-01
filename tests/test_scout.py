@@ -39,6 +39,26 @@ def archive(tmp_path, monkeypatch):
     return folder
 
 
+def test_partial_industry_only_supplements_missing_facts(archive):
+    from ashare import evo_store, finance_packet
+    frame = pd.read_csv(archive/'market.csv')
+    frame.loc[frame.code==PEER,'industry'] = '-'
+    frame.to_csv(archive/'market.csv',index=False)
+    scan = scout.build(DAY)
+    at = datetime.fromisoformat(DAY+'T20:40:00+08:00')
+    receipt = dict(as_of=DAY,received=at.isoformat(),source='BaoStock 证监会行业分类',
+                   market_sha256=scan['market_sha256'],labels={LEADER:'制造业',PEER:'银行'},updated={LEADER:DAY,PEER:DAY})
+    path = paths.DATA/'research-evidence'/DAY/'industry.json'
+    evo_store.seal(path,dict(receipt,digest=evo_store.digest(receipt)))
+    final = scout.build(DAY,industry_at=at)
+    assert final['industries']==scan['industries'] and final['universe'][LEADER]['industry']=='电子'
+    assert 'industry' not in finance_packet.build(final,at-timedelta(seconds=1))['stocks'][PEER]
+    rows = finance_packet.build(final,at)['stocks']
+    assert rows[PEER]['industry']==dict(source=receipt['source'],value='银行',published=DAY,received=at.isoformat(),quality='原档')
+    assert rows[LEADER].get('industry',{}).get('source') != receipt['source']
+    assert 'industry' not in finance_packet.build(dict(final,market_sha256='错版'),at)['stocks'][PEER]
+
+
 def _bars():
     # 甲除权前的原始价比当前高，按复权价才是新高。下一交易日大跌不能影响判断。
     end = date.fromisoformat(DAY)

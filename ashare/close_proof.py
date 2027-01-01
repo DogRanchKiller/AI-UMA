@@ -69,7 +69,8 @@ def _verified_receipts(saved, scan, decision):
             and not review_receipts.research_issues(calls, proof['digest'], screens)
             and all('ranked' in c['answer'] and 'excluded' in c['answer'] for c in calls.values())
             and calls['Maple']['answer']['checks'].keys()==proof['decisions'].keys()
-            and len(screens)>=len(study['rounds'])
+            and [(c['codes'],c['answer']['codes'],c['answer']['reason']) for c in screens]
+                == [(r['codes'],r['selected'],r['reason']) for r in study['rounds']]
             and decision['cost_fen']==qualification['cost_fen']==sum(c['cost_fen'] for c in [*screens,*calls.values()]))
 
 

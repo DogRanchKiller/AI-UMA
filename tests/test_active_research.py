@@ -199,6 +199,32 @@ def test_readback_rechecks_discovery_ids(formal,key):
     assert million_jobs.research(scan,now)['status']=='缺资料' and plan.read_bytes()==original
 
 
+@pytest.mark.parametrize('key',['context_id','response_id'])
+def test_two_discovery_batches_must_have_distinct_receipts(formal,key):
+    from ashare import close_proof, review_receipts
+    scan,now,_,path = formal
+    plan = million_jobs.research(scan,now)
+    saved = json.loads(path.read_bytes())
+    first,deep = saved['attempts'][0]
+    second = dict(first,context_id='another',response_id='another',request='another',codes=[A])
+    screens = [first,second]
+    assert not review_receipts.research_issues(deep['members'],saved['panel']['digest'],screens)
+    second[key] = first[key]
+    assert any('初研批次' in x for x in review_receipts.research_issues(deep['members'],saved['panel']['digest'],screens))
+    saved['attempts'][0].insert(1,second)
+    assert not close_proof.verified_study(saved,scan,plan['packet']['decision'])
+
+
+def test_active_empty_requires_original_finance_packet(formal):
+    from ashare import close_proof
+    scan,now,_,path = formal
+    plan = million_jobs.research(scan,now)
+    assert plan['status']=='主动空仓' and not close_proof.audit(paths.DATA,plan)
+    (paths.DATA/'finance-packets'/DAY/path.name).write_bytes(b'{}')
+    assert close_proof.audit(paths.DATA,plan)
+    assert million_jobs.research(scan,now)['status']=='缺资料'
+
+
 def test_timely_empty_product_does_not_clear_missing_original(formal,monkeypatch):
     from ashare import day_health
     from deploy import hk_probe
@@ -376,7 +402,7 @@ def test_in_use_strategy_rechecks_originals_and_revocation(eligible):
 
 def test_revoked_opening_keeps_only_a_verified_existing_exit(eligible,monkeypatch):
     import shutil
-    from ashare import ai_relay, close_proof, review_receipts, session_review
+    from ashare import ai_relay, close_proof, review_receipts, session_review, wechat_brief
     from test_strategy_admission import seal
     scan,now,cert = eligible
     home = paths.DATA
@@ -409,9 +435,13 @@ def test_revoked_opening_keeps_only_a_verified_existing_exit(eligible,monkeypatc
     assert '停止新增' in base['audit'] and not base['formal'] and base['plan']=='已有预案'
     assert list(base['plans'])==[A] and base['plans'][A]['action']=='清仓'
     assert [r['code'] for r in million_jobs.latest_reports(target)]==[A]
+    _, message = wechat_brief.scheduled(root,now.replace(hour=22,minute=0))
+    assert '仅保留原持仓复评' in str(message) and A in str(message) and B not in str(message)
     assert not close_proof.reviewed_reports(root,dict(record,attempts=[]))[1]
     account.write_text(json.dumps(dict(book,positions={})))
     assert not million_jobs.latest_reports(target)
+    _, message = wechat_brief.scheduled(root,now.replace(hour=22,minute=0))
+    assert '共 0 项' in str(message) and A not in str(message) and B not in str(message)
     account.write_text(json.dumps(book))
     file = next((root/'evolution/registrations').glob('*.json'))
     file.rename(file.with_suffix('.missing'))

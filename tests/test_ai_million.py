@@ -732,6 +732,12 @@ def test_execution_budget_includes_fees_at_ask():
     trade = ai.update(at(18,10),receipt=order)['trades'][0]
     assert trade['qty']==1009 and trade['execution']['executable_qty']==900
     assert trade['execution']['executable_fee']==509 and '对手价含费预算不足' in trade['execution']['issues']
+    frozen = trade['plan']
+    original = json.loads((paths.DATA/'ai_million/receipts'/(sha256(b'budget').hexdigest()+'.json')).read_bytes())
+    assert not jobs._booking_issue(order,frozen,original,trade,True,0)
+    for key in ('executable_qty','executable_fee','slippage_fen_per_share','unfilled','depth'):
+        changed = dict(trade,execution={**trade['execution'],key:10000})
+        assert jobs._booking_issue(order,frozen,original,changed,True,0),key
 
 
 def test_s3_unknown_keeps_other_exits_blocks_buys_across_minutes():

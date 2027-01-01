@@ -31,7 +31,7 @@ def latest(root, now):
     return {}
 
 
-def _base(root, now):
+def _universe(root, now):
     from . import board, finance_packet, link_router, sources
     day = str(now.date())
     prior = link_router.previous(day)
@@ -45,9 +45,15 @@ def _base(root, now):
                     industry = getattr(q,'industry',None)
                     universe[q.code] = dict(name=q.name, close=q.close, pct=q.pct,
                                             industry=industry if isinstance(industry,str) else None)
+    return prior, scan.get('finance_version'), universe
+
+
+def _base(root, now):
+    day = str(now.date())
+    prior, version, universe = _universe(root, now)
     plan = _read(root/'ai_million/research'/f'{day}.json')
     if plan and (plan.get('model')=='隔离验证' or plan.get('target')!=day or plan.get('day')!=prior
-                 or plan.get('study',{}).get('version') != scan.get('finance_version')
+                 or plan.get('study',{}).get('version') != version
                  or (plan.get('finished_at') or plan.get('reviewed_at') or plan.get('at',''))[:10]!=prior):
         plan = {}
     book = _read(root/'ai_million/account.json')
@@ -67,7 +73,7 @@ def _base(root, now):
     return dict(prior=prior, universe=universe, plans=plans, held=list(book.get('positions',{})),
                 plan='缺资料' if review_issue and not plans and plan.get('status') in ('主动空仓','已有预案') else plan.get('status','缺事前预案'),
                 ranked=ranked, audit=review_issue, formal=[r['code'] for r in ranked] if unified else None,
-                version=scan.get('finance_version'), decision=plan.get('packet',{}).get('decision',{}).get('id'))
+                version=version, decision=plan.get('packet',{}).get('decision',{}).get('id'))
 
 
 def _shortlist(universe):
@@ -289,16 +295,25 @@ def _inputs(folder, now):
         directory = paths.DATA/'minute'/day
         slot = '11:30' if '11:30'<=hm<'13:00' else hm
         prices,tiers,conflicts = _minute_quotes(directory,slot,now)
-    flow, source, flow_at, rows, rejected = {}, None, None, {}, {}
-    status = '未到盘中' if hm<'09:30' else '未收到'
-    midday = '11:35'<=hm<'13:00'
-    if midday:
+    if '11:35'<=hm<'13:00':
         noon = noon or _noon(daily,now)
         if noon.get('issue'):
             gaps.append(noon['issue'])
         elif datetime.fromisoformat(noon['at'])<=now:
-            source,flow_at,rows = noon['source'],noon['at'],noon['rows']
             refs['midday'] = noon['digest']
+    return dict(study=morning, quotes=prices, books=books, tiers=tiers, conflicts=conflicts,
+                notices=notices, gaps=list(dict.fromkeys(gaps)), refs=refs,
+                **_flow_snapshot(prices, now, funds, noon if 'midday' in refs else None))
+
+
+def _flow_snapshot(prices, now, funds, noon=None):
+    hm = now.strftime('%H:%M')
+    flow, source, flow_at, rows, rejected = {}, None, None, {}, {}
+    status = '未到盘中' if hm<'09:30' else '未收到'
+    midday = '11:35'<=hm<'13:00'
+    if midday:
+        if noon:
+            source,flow_at,rows = noon['source'],noon['at'],noon['rows']
             status = '午间快照'
     elif funds and hm>='09:30':
         source,flow_at = funds.get('flow_source','新浪'),funds['at']
@@ -324,9 +339,7 @@ def _inputs(folder, now):
             issues[c] = '资金与行情价额冲突'
         else:
             flow[c] = net
-    return dict(study=morning, quotes=prices, flow=flow, source=source, flow_at=flow_at, books=books,
-                tiers=tiers, conflicts=conflicts, flow_issues=issues, flow_status=status, flow_rows=len(rows),
-                notices=notices, gaps=list(dict.fromkeys(gaps)), refs=refs)
+    return dict(flow=flow, source=source, flow_at=flow_at, flow_issues=issues, flow_status=status, flow_rows=len(rows))
 
 
 def _coverage(inputs, focus, held, hm):

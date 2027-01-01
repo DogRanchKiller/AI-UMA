@@ -101,9 +101,6 @@ def issue(data, saved, scan):
     """在用时按原金融包重算，撤回、替换、证据丢失均不能沿用原 L4/L5。"""
     study = saved['study']
     q = study['qualification']
-    if not q.get('formal'):
-        return '' if (q.get('formal') == [] and q.get('certificates') == {} and q.get('first') is None
-                      and not any(level in ('L4','L5') for level in q['levels'].values())) else UNPROVEN
     try:
         version = scan['finance_version']
         day = date.fromisoformat(scan['day'])
@@ -121,7 +118,7 @@ def issue(data, saved, scan):
         if classify(scan, finance, study, saved, until, data=data) == q:
             return ''
         # 只为区分事后失效与原件缺失重放封存时点，不将旧资格交还新增入口。
-        if classify(scan, finance, study, saved, until, data=data, replay=True) == q:
+        if q.get('formal') and classify(scan, finance, study, saved, until, data=data, replay=True) == q:
             return STRATEGY_CHANGED
         return UNPROVEN
     except (KeyError, TypeError, ValueError, OSError, AttributeError, OverflowError):

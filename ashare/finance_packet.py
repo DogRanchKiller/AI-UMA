@@ -371,6 +371,19 @@ def _compare_close(day, cutoff, stocks, bars):
 def _snapshot(scan, cutoff, stocks, gaps):
     day = scan['day']
     classification = scan.get('classification', {})
+    # 部分缺行业时，仅给缺档股附上独立分类原件，不混入收盘源的同行计算。
+    supplemental = {}
+    stocks_seen = scan.get('universe', {})
+    missing = {c for c,q in stocks_seen.items() if not q.get('current_industry')}
+    if (not classification and 0 < len(missing) < len(stocks_seen)
+            and (paths.DATA/'research-evidence'/day/'industry.json').is_file()):
+        from . import scout
+        try:
+            meta, labels = scout._industry_archive(day,cutoff,scan.get('market_sha256'))
+            supplemental = {c:_fact(meta['source'],meta['updated'][c],meta['received'],labels[c])
+                            for c in missing & labels.keys()}
+        except history.BAD:
+            gaps['当日行业补采原件或时点待核'] += 1
     received = {}
     market = {}
     for name in ('market','midday'):
@@ -420,7 +433,9 @@ def _snapshot(scan, cutoff, stocks, gaps):
                             row['valuation'] = _fact('腾讯', q['available_at'], q['collected_at'], ratios, '收盘快照')
             except history.BAD:
                 gaps['收盘字段待核'] += 1
-        if q.get('industry') and not q.get('current_industry'):
+        if code in supplemental:
+            row['industry'] = supplemental[code]
+        elif q.get('industry') and not q.get('current_industry'):
             gaps['行业过期'] += 1
         if q.get('current_industry') and q.get('industry'):
             at = investment._instant(classification.get('received')) if classification else received.get('market')

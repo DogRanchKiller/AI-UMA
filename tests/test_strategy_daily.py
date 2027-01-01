@@ -65,6 +65,11 @@ def test_only_current_session_and_existing_version(home,monkeypatch):
     assert report['当日实验已接续'] and not report['当日实验已核']
     assert report['当日实验输入缺口']==book.log[-1]['gaps']
     assert all(gap in report['策略进化'] for gap in book.log[-1]['gaps'])
+    before = strategy_daily.status(day,home.at.replace(hour=20))
+    assert not before['当日实验已接续'] and '截至 2026-12-29' in before['策略进化']
+    assert '历史/独立/前向 0/0/0' in before['策略进化']
+    with pytest.raises(ValueError,match='只读'):
+        evo_store.Book(as_of=home.at).save(home.at,'晚间',['不得追加'])
 
 
 def test_skipped_and_missing_sessions_are_not_batches(home,monkeypatch):
