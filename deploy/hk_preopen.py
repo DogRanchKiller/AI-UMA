@@ -35,7 +35,7 @@ def read(path):
 
 def dump(path, data):
     tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(data, ensure_ascii=False))
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf-8')
     tmp.replace(path)
 
 
@@ -225,7 +225,8 @@ def deliver_notice(receipt, message_id, text, url, allowed, *, retry_rejection=F
                        data={'notice':{'value':text}})
         if url:
             payload['url'] = url
-        record.update(time=clock.isoformat(),status='attempt')
+        record.update(time=clock.isoformat(),status='attempt',
+                      message_sha256=hashlib.sha256(message_id.encode()).hexdigest())
         dump(receipt,record)
         submit(receipt,record,token,payload)
         if record['status']=='accepted':

@@ -27,7 +27,7 @@ from .web_wealth import dashboard, opening
 
 def _desk_tape(root, codes, market_day, now):
     """可见名单共读一遍分钟档，保留漏采间隔，绝不从账本估值补报价。"""
-    from . import minute, wealth_market, exchange_calendar
+    from . import minute, wealth_market, exchange_calendar, evo_store, session_review, wechat_brief
     from .wealth_trial import ROUTINE
     if (not isinstance(codes, list) or len(codes) > 12 or
             any(not isinstance(c, str) or not re.fullmatch(r'(sh|sz|bj)[0-9]{6}', c) for c in codes)):
@@ -35,9 +35,22 @@ def _desk_tape(root, codes, market_day, now):
     now = now.astimezone(minute.BJ)
     session = exchange_calendar.is_session(now.date())
     hm = now.strftime('%H:%M')
-    day = str(now.date()) if session and hm >= '09:30' else market_day
-    phase = ('日历待核' if session is None else '休市' if not session else '盘前' if hm < '09:30'
-             else '收盘' if hm >= '15:00' else '午间' if '11:30' <= hm < '13:00' else '盘中')
+    day = str(now.date()) if session and hm >= '09:15' else market_day
+    pulse = session_review.latest(root,now) if session else {}
+    phase = '日历待核' if session is None else '休市' if not session else session_review.phase_at(hm)
+    unified = (root.parent/'unified_enabled').is_file()
+    if not unified and not pulse and phase in ('上午','下午','尾盘'):
+        phase = '盘中'
+    routine = {k[:2]+':'+k[2:]:v for k,v in wechat_brief.SLOTS.items()} if unified else ROUTINE
+    auction = {}
+    if '竞价' in phase and pulse.get('phase')==phase:
+        for code in codes:
+            item = pulse.get('watch',{}).get(code,{})
+            if item.get('tier')=='auction' and item.get('price') is not None:
+                auction[code] = dict(price=item['price'], at=pulse['at'])
+            elif item.get('auction'):
+                stamp,bid,ask,_ = item['auction'][-1]
+                auction[code] = dict(at=day+'T'+stamp+'+08:00',bid=bid,ask=ask)
     rows = {code: [] for code in codes}
     last, refs = {}, {}
     folder = root/'minute'/day
@@ -58,11 +71,13 @@ def _desk_tape(root, codes, market_day, now):
                 if type(ref) in (float, int) and math.isfinite(ref) and ref > 0:
                     refs[code] = ref
                 rows[code].append([i, slot, row['price'], row.get('delta_volume'), row['volume'], row['amount']])
-    return dict(day=day, phase=phase, routine=ROUTINE if session else {}, rows=rows, refs=refs)
+    versions = {c:evo_store.digest([day,c,refs.get(c),points,auction.get(c)]) for c,points in rows.items()}
+    return dict(day=day, phase=phase, routine=routine if session else {}, rows=rows, refs=refs,
+                auction=auction, samples=versions, pulse=pulse.get('id'))
 
 
-def _desk_panel(root, day, codes, now):
-    from . import evo_store, finance_packet
+def _desk_panel(root, day, codes, now, *, market=None):
+    from . import close_proof, evo_store, finance_packet
     try:
         source = finance_packet.scan_at(root, day, now)
         version = source.get('finance_version')
@@ -72,9 +87,10 @@ def _desk_panel(root, day, codes, now):
         if not path.is_file():
             return None
         saved = json.loads(path.read_bytes())
-        if saved.get('model')=='隔离验证':
+        if saved.get('model')!='decision':
             return None
-        if saved['version'] != version or datetime.fromisoformat(saved['at']) > now:
+        if (saved['version'] != version or not datetime.fromisoformat(source['at'])<=datetime.fromisoformat(saved['at'])<=now
+                or market and market.get('financeVersion') and market['financeVersion']!=version):
             raise ValueError('研究回执版本或时点待核')
         if 'panel' not in saved or 'study' not in saved:
             return dict(status=saved['status'], version=version)
@@ -85,10 +101,17 @@ def _desk_panel(root, day, codes, now):
         decision = study['decision']
         if (panel['version'] != version or study['day'] != day or study['version'] != version
                 or key != decision['id'] or evo_store.digest(proof) != key
-                or datetime.fromisoformat(panel['cutoff']) > now):
+                or panel['cutoff']!=source['at'] or any(datetime.fromisoformat(c['started_at'])>now for c in calls.values())
+                or market and market.get('decisionId') and market['decisionId']!=key):
             raise ValueError('研究资料或时点不符')
+        status = panel['status']
+        if (root.parent/'unified_enabled').is_file():
+            if not close_proof.verified_study(saved,source,decision,data=root):
+                status = (study['status'] if study['status'] in ('缺答降级','研究失败') else '研究回执待核')+'，仅供回看'
+            elif study['status']=='缺资料':
+                status = '缺资料，仅观察'
         return dict(id=key, version=version, cutoff=panel['cutoff'], until=decision['until'],
-                    expired=now>=datetime.fromisoformat(decision['until']), status=panel['status'],
+                    expired=now>=datetime.fromisoformat(decision['until']), status=status,
                     members={k:{f:c.get(f) for f in ('role','model','status','returned','actual_model','version',
                              'ms','cost_fen','total_tokens','error','http')} for k,c in calls.items()},
                     stocks={c:panel['decisions'][c] for c in codes if c in panel['decisions']})
@@ -333,7 +356,7 @@ def local_server(folder, state, *, public_ai=False, archives=None, push=None, pr
                         current = office.data
                         day = current['marketDay']
                         reply = _desk_tape(personal_data, req['codes'], day, now)
-                        reply['panel'] = _desk_panel(personal_data, day, req['codes'], now)
+                        reply['panel'] = _desk_panel(personal_data, day, req['codes'], now,market=current)
                         reply['quoteVersion'] = current.get('quoteVersion')
                         if market_only and 'marketDay' in req and (req['marketDay'],req.get('quoteVersion')) != (day,reply['quoteVersion']):
                             reply['close'] = dict(marketDay=day, groups=current['groups'], opening=opening(current),
@@ -352,22 +375,21 @@ def local_server(folder, state, *, public_ai=False, archives=None, push=None, pr
                     elif req['op']=='desk-reading':
                         if not can_read_market():
                             return self.send_error(403)
-                        from . import session_review, wealth_policy
+                        from . import wealth_policy
                         current = office.data
-                        if set(req) - {'quoteVersion','decision','pulse'} != {'op','code','topic','day','phase','marketDay'}:
+                        if set(req) - {'quoteVersion','decision','pulse','sample'} != {'op','code','topic','day','phase','marketDay'}:
                             raise ValueError('仅接受标的、行情主题和资料时段')
                         now = wealth_policy.datetime.now(wealth_policy.BJ)
                         tape = _desk_tape(personal_data, [req['code']], current['marketDay'], now)
-                        panel = _desk_panel(personal_data, current['marketDay'], [req['code']], now)
-                        pulse = session_review.latest(personal_data, now)
+                        panel = _desk_panel(personal_data, current['marketDay'], [req['code']], now,market=current)
                         if ((req['day'], req['phase'], req['marketDay']) != (str(now.date()), tape['phase'], current['marketDay'])
                                 or req.get('quoteVersion') != current.get('quoteVersion')
-                                or req.get('pulse') != pulse.get('id')
+                                or req.get('pulse') != tape['pulse'] or req.get('sample')!=tape['samples'][req['code']]
                                 or req.get('decision') != (panel or {}).get('id')):
                             reply = dict(error='决策、时段或收盘资料已更新，请刷新后再问。')
                         else:
                             reply = desk_reading(current, tape, req['code'], req['topic'], now)
-                            reply['pulse'] = pulse.get('id')
+                            reply['pulse'] = tape['pulse']
                     elif req['op']=='interpret':
                         if not public_ai:
                             self.send_error(403)

@@ -214,8 +214,10 @@ def test_booked_notice_drops_only_the_stale_booking_issue(tmp_path, trade, booki
 
 def test_desk_shows_sent_version_and_only_matching_phone_evidence(tmp_path):
     from ashare import evo_store
+    from hashlib import sha256
     root = tmp_path/'session-review'/DAY
-    receipt = dict(status='accepted',time=DAY+'T08:30:10+08:00',sha256='a'*64)
+    receipt = dict(status='accepted',time=DAY+'T08:30:10+08:00',sha256='a'*64,finish=DAY+'T08:30:13+08:00',
+                   http=200,errcode=0,has_msgid=True,message_sha256=sha256(b'ai-sample').hexdigest())
     entry = dict(receipt=receipt,version='version-one',at=DAY+'T08:30:00+08:00',title='盘前',
                  report=[DAY,'2026-12-16',[['上日收盘','原判断']]])
     evo_store.seal(root/'notices/sample.json',entry)
@@ -229,6 +231,30 @@ def test_desk_shows_sent_version_and_only_matching_phone_evidence(tmp_path):
     evo_store.seal(root/'confirmed'/f'{evo_store.digest(receipt)}.json',proof)
     assert snapshot('08:36')==(proof['received'],None)
     assert snapshot('08:40')==(proof['received'],proof['read'])
+
+
+def test_desk_channel_as_of_submission_and_result(tmp_path):
+    from hashlib import sha256
+    from ashare import evo_store
+    key = '20261217-wealth-0830'
+    file = tmp_path/'session-review'/DAY/'notices'/(key+'.json')
+    receipt = dict(time=DAY+'T08:30:10+08:00',finish=DAY+'T08:30:15+08:00',sha256='a'*64,
+                   message_sha256=sha256(('ai-'+key).encode()).hexdigest(),status='accepted',http=200,errcode=0,has_msgid=True)
+    entry = dict(at=DAY+'T08:30:01+08:00',version='a'*64,title='盘前',report=None,receipt=receipt)
+    evo_store.seal(file,entry)
+    def read(second):
+        row, = wealth_policy.desk_review(tmp_path,{},datetime.fromisoformat(DAY+'T08:30:'+second))['digests']
+        assert not row['received'] and not row['read']
+        return row['delivery_state'],row['submitted_at'],row['finished_at']
+    assert read('09')==('结果未知',None,None)
+    assert read('11')==('结果未知',receipt['time'],None)
+    assert read('15')==('已受理',receipt['time'],receipt['finish'])
+    for patch in [dict(message_sha256='b'*64),dict(has_msgid=False),dict(errcode=False),dict(http=503),
+                  dict(finish=None),dict(status='attempt'),dict(status='unknown')]:
+        file.write_text(json.dumps(dict(entry,receipt=dict(receipt,**patch))))
+        assert read('20')[0]=='结果未知'
+    file.write_text(json.dumps(dict(entry,receipt=dict(receipt,status='rejected',errcode=42001,has_msgid=False))))
+    assert read('11')[0]=='结果未知' and read('20')[0]=='明确拒绝'
 
 
 def test_desk_summaries_only_count_observed_codes_in_each_window(tmp_path):

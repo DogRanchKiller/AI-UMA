@@ -325,6 +325,8 @@ def _qq(codes: list[str], window: tuple[str, str] | None = None, *, timed=False)
                      'amount': amount[2] if len(amount) == 3 else None, 'turnover': v[38], 'vol_ratio': v[49],
                      'trade_date': stamp[:8]})
         if timed:
+            if stamp[8:] >= '150000':
+                rows[-1].update(pe=v[39], pb=v[46])
             rows[-1]['quote_time'] = f'{stamp[8:10]}:{stamp[10:12]}:{stamp[12:]}'
             rows[-1]['collected_at'] = received.isoformat()
     return rows
@@ -363,7 +365,7 @@ def snapshot_qq(codes: list[str], window: tuple[str, str] | None = None) -> pd.D
     if not rows:
         return pd.DataFrame(columns=['code', 'name', *NUMERIC, 'industry', 'trade_date'])
     df = pd.DataFrame(rows)
-    for col in NUMERIC:
+    for col in (*NUMERIC, 'pe', 'pb'):
         if col in df:
             df[col] = pd.to_numeric(df[col], errors='coerce')
     df['net_main'] = float('nan')

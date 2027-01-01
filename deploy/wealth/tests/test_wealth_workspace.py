@@ -7,6 +7,33 @@ from ashare import wealth_assistant, wealth_service
 from ashare.wealth_service import _desk_tape
 
 
+def test_auction_and_late_pulse_follow_visible_second(tmp_path):
+    from ashare import evo_store, wechat_brief
+    root = tmp_path/'data'
+    (tmp_path/'unified_enabled').touch()
+    day,code='2026-12-31','sh600519'
+    def at(hms):
+        return datetime.fromisoformat(day+'T'+hms+'+08:00')
+    def seal(hms,phase):
+        now=at(hms)
+        row=dict(day=day,at=now.isoformat(),prior='2026-12-30',phase=phase,plan='缺资料',ranked=[],
+                 watch={code:dict(tier='auction',price=1567.9)},holdings={},sectors=[],covered=1,universe=2,gaps=[],research='缺资料')
+        row['id']=evo_store.digest(row)
+        evo_store.seal(root/'session-review'/day/f'{now:%H%M}.json',row)
+        return row['id']
+    auction=seal('09:27:02','竞价揭晓')
+    tail=seal('14:29:32','尾盘')
+    new=seal('14:30:33','尾盘')
+    for hms,version in [('09:29:01',auction),('14:30:01',tail),('14:30:33',new)]:
+        tape=_desk_tape(root,[code],'2026-12-30',at(hms))
+        assert tape['day']==day and tape['pulse']==version==wechat_brief.scheduled(root,at(hms))[0]
+        assert list(tape['routine'])==['08:30','09:29','11:35','14:30','16:30','22:00']
+        if version==auction:
+            assert tape['phase']=='竞价揭晓' and tape['auction'][code]['price']==1567.9 and not tape['rows'][code]
+        else:
+            assert tape['phase']=='尾盘' and not tape['auction']
+
+
 def test_verified_samples_only(tmp_path):
     day = '2026-12-24'
     folder = tmp_path/'minute'/day/'slots'

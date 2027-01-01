@@ -1,5 +1,6 @@
 import json
 from datetime import datetime
+from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
@@ -472,6 +473,45 @@ def test_unified_monitor_sends_versioned_sized_detail_once(tmp_path):
     assert sent==[rec['reports'][0]['plan']['message_id']] and len(ai.update(now)['trades'])==1
 
 
+@pytest.mark.parametrize('change',[{'qualified':False},{'net':None},{'tier':'radar'},
+                                   {'quote_at':'20261221095959'},{'issues':['新公告待核原文']},{}])
+def test_unified_entry_requires_matching_session_and_price(tmp_path,monkeypatch,change):
+    from ashare import close_proof, evo_store
+    c, now = 'sh600000', at(21,10)
+    rec = _review_day(_order(c))
+    rec.update(model='fixture',study=dict(version='isolated'))
+    rec['packet']['decision'] = dict(id='isolated-decision')
+    ai._save(paths.DATA/'ai_million/research/2026-12-21.json',rec)
+    for flag in ('core_only','private_jobs','formal','independent','unified'):
+        (paths.HOME/(flag+'_enabled')).touch()
+    monkeypatch.setattr(close_proof,'audit',lambda *_:'')  # 单独测盘中执行，研究凭证由 test_active_research 覆盖。
+    watch = dict(qualified=True,issues=[],net=0,flow_at=now.isoformat(),tier='slots',price=10,
+                 quote_at='20261221100000',received=now.isoformat())
+    session = dict(day='2026-12-21',at=now.isoformat(),plan='已有预案',version='isolated',
+                   decision='isolated-decision',blocked={},watch={c:dict(watch,**change)})
+    session['id'] = evo_store.digest(session)
+    slot = paths.DATA/'minute/2026-12-21/slots/1000.json'
+    ai._save(slot,dict(day=session['day'],minute='10:00',source='腾讯',rows={c:dict(price=10,issues=[],
+        quote_at=watch['quote_at'],collected_at=now.isoformat(),suspended=False,ask=10.01,ask_volume=5,limit_up=11)}))
+    (tmp_path/'reader.bin').write_bytes(b'fixture')
+    def send(path,mid,*_):
+        assert not change
+        ai._save(path,dict(status='accepted',http=200,has_msgid=True,errcode=0,time=now.isoformat(),
+                           finish=now.isoformat(),message_sha256=sha256(mid.encode()).hexdigest()))
+    pre = SimpleNamespace(ROOT=tmp_path,link=lambda *_:'private',deliver_notice=send,read=lambda p:json.loads(p.read_bytes()))
+    def quote(code,stamp):
+        return dict(source='腾讯',code=code,quote_at=stamp.isoformat(),price_fen=1000,suspended=False,
+                    ask=1001,ask_qty=500,limit_up=1100)
+    row = jobs.monitor(pre,now,clock=lambda:now,quote_at=quote,session=session)['results']['10:00'][c]
+    if change:
+        assert row['delivery_state']=='未发送' and row['issues'] and not ai.update(now)['trades']
+    else:
+        assert row['booking_state']=='已入账' and row['qty']==100 and row['fee']==501
+        close(21,10)
+        ai.update(at(21))
+        assert not jobs.evidence(session['day'])['issues']
+
+
 def test_null_business_only_blocks_the_incomplete_order():
     held, candidate = 'sh600000', 'sh600001'
     close(18,10)
@@ -605,6 +645,93 @@ def test_s3_delivery_saved_before_error(status,label):
     _minute(0,{c:{}},send)
     _minute(1,{c:{}},send)
     assert len(calls)==1 and not ai.update(at(21,11))['trades']
+
+
+@pytest.mark.parametrize('status,channel', [('accepted','已受理'),('unknown','结果未知'),
+                                            ('blocked','发送前受阻'),('rejected','明确拒绝')])
+def test_channel_without_research_is_not_an_empty_decision(status,channel):
+    for flag in ('core_only','private_jobs','formal','independent','unified'):
+        (paths.HOME/(flag+'_enabled')).touch()
+    order = push('orphan',day=21,qty=200)
+    ai.prepare(order,at(21,9))
+    key = sha256(b'orphan').hexdigest()
+    path = paths.DATA/'ai_million/delivery'/(key+'.json')
+    raw = dict(time=at(21,10).isoformat(),finish=order['finish'],status=status,message_sha256=key,
+               http=200,errcode=0 if status=='accepted' else 40003,has_msgid=status=='accepted')
+    ai._save(path,raw)
+    book = ai.update(at(21))
+    assert book==ai.update(at(21)) and book['cash']==ai.CAPITAL and not book['positions']
+    assert book['days'][0]['pnl']==0 and not book['days'][0]['uncertain_delivery']
+    proof = jobs.evidence('2026-12-21')
+    assert proof['research']=='缺事前研究' and proof['channels']=={channel:1} and proof['executed']==0
+    assert proof['accepted']==int(status=='accepted') and proof['received'] is proof['read'] is None
+    if status=='accepted':
+        assert proof['bookings'][0]['reason']=='推送价待核'
+        assert '推送价待核' in str(proof['issues']) and '定量或入账待核' not in str(proof['issues'])
+    if status in ('accepted','unknown'):
+        assert book['incomplete'] and book['days'][-1]['pnl'] is book['days'][-1]['daily_return'] is None
+        assert proof['equity'] is None and '日结待核' in proof['issues']
+        assert proof['delivery']==('渠道受理' if status=='accepted' else '渠道回执待核')
+    else:
+        assert proof['delivery']==channel and not book['incomplete'] and not book['trades']
+
+
+@pytest.mark.parametrize('change',[{'has_msgid':False},{'errcode':False},{'http':502},
+                                   {'message_sha256':'wrong'},{'time':at(18,11).isoformat()}])
+def test_invalid_acceptance_cannot_create_booking(change):
+    for flag in ('core_only','private_jobs','formal','independent','unified'):
+        (paths.HOME/(flag+'_enabled')).touch()
+    order = push('wrong',qty=100)
+    ai.prepare(order,at(18,9))
+    key = sha256(b'wrong').hexdigest()
+    raw = dict(time=order['finish'],finish=order['finish'],status='accepted',message_sha256=key,
+               http=200,errcode=0,has_msgid=True)
+    ai._save(paths.DATA/'ai_million/delivery'/(key+'.json'),dict(raw,**change))
+    with pytest.raises(ValueError,match='受理原件'):
+        ai.update(at(18),receipt=order)
+    book = ai.update(at(18))
+    assert book['uncertain_delivery']==[order['code']] and not book['trades']
+    assert jobs.evidence('2026-12-18')['accepted']==0
+
+
+def test_partial_booking_checks_original_size_and_actual_cost():
+    code = 'sh600000'
+    _review_day(dict(_order(code),qty=31000,low=3100,high=3400,objective=3600))
+    def deliver(path,mid,*_):
+        ai._save(path,dict(status='accepted',finish=at(21,10).isoformat()))
+    _minute(0,{code:dict(price=32.48,ask=32.48,limit_up=35)},deliver,quote_at=lambda *_:3248)
+    close(21,32.48)
+    book = ai.update(at(21))
+    proof = jobs.evidence('2026-12-21')
+    assert not proof['issues'] and proof['accepted']==proof['executed']==1
+    t, = proof['bookings']
+    assert (t['state'],t['planned_qty'],t['qty'],t['unfilled'],t['fee'],book['cash'])==(
+        '部分入账',31000,30780,220,25993,567)
+    for key in ('unfilled','fee','cash_after'):
+        trade = book['trades'][0]
+        ai._save(paths.DATA/'ai_million/account.json',dict(book,trades=[{**trade,key:trade[key]+1}]))
+        assert '入账数量、费用或现金不符' in str(jobs.evidence('2026-12-21')['issues'])
+
+
+def test_constrained_quantity_fee_and_same_day_lock():
+    market = dict(quote_at=at(18,10).isoformat(),suspended=False,ask=1001,ask_qty=250,limit_up=1100)
+    entry = ai.update(at(18,10),receipt=push('buy',qty=500,market=market))['trades'][0]
+    assert (entry['qty'],entry['fee'])==(500,505)
+    check = entry['execution']
+    assert (check['executable_qty'],check['unfilled'],check['executable_fee'])==(200,300,502)
+    bid = dict(quote_at=at(18,11).isoformat(),suspended=False,bid=999,bid_qty=500,limit_down=900)
+    sale = ai.update(at(18,11),receipt=push('sell',hour=11,action='清仓',market=bid))['trades'][-1]
+    assert sale['qty']==500 and 'T+1 可卖不足' in sale['execution']['issues']
+    assert sale['execution']['executable_qty']==sale['execution']['executable_fee']==0
+
+
+def test_execution_budget_includes_fees_at_ask():
+    market = dict(quote_at=at(18,10).isoformat(),suspended=False,ask=1000,ask_qty=1000,limit_up=1100)
+    order = push('budget',price=990,buy_pct=1,market=market)
+    ai.prepare(order,at(18,9),{'sh600000':990})
+    trade = ai.update(at(18,10),receipt=order)['trades'][0]
+    assert trade['qty']==1009 and trade['execution']['executable_qty']==900
+    assert trade['execution']['executable_fee']==509 and '对手价含费预算不足' in trade['execution']['issues']
 
 
 def test_s3_unknown_keeps_other_exits_blocks_buys_across_minutes():

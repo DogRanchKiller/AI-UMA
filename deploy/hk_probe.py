@@ -13,6 +13,22 @@ JOBS = {'01': 'auction', '02': 'midday', '03': 'close', '04': 'close', '05': 're
 STAGES = {'11': 'am', '12': 'noon', '13': 'close', '14': 'final'}
 NOTICES = {'20':'0830','21':'1135','22':'1430','23':'1630','24':'0845'}
 UNIFIED_NOTICES = {'30':'0929','31':'2200'}
+UNIFIED_CHECKS = {'收盘原件','竞价、午间','封存','交单','结算','次日预案','成绩单','财富收盘','次日独立审核','百万模拟'}
+UNIFIED_SWITCHES = ('notify','relay','research_jobs','scout_local','million_writer','million_relay')
+
+
+def consistent_report(state, day):
+    if not isinstance(state,dict) or state.get('day') != day:
+        return False
+    checks = state.get('checks')
+    if not isinstance(checks,dict) or not UNIFIED_CHECKS <= checks.keys():
+        return False
+    if any(not isinstance(row,dict) or type(row.get('ok')) is not bool for row in checks.values()):
+        return False
+    missing = {k for k,row in checks.items() if not row['ok']}
+    status = '失败' if missing & {'收盘原件','结算','日终时限'} else '部分缺失' if missing else '正常'
+    return (state.get('status') == status and isinstance(state.get('missing'),list)
+            and len(state['missing']) == len(missing) and set(state['missing']) == missing)
 
 
 def stamp(text):
@@ -89,8 +105,9 @@ def success(key, due, data, wealth, wx):
         result = json.loads((data/'ai_million/research'/f'{target}.json').read_bytes())
         window = 60 if (data.parent/'unified_enabled').is_file() else 12
         if window == 60:
-            scan = json.loads((data/'automation'/day/'2045-scout-local.json').read_bytes())
-            if (not scan.get('finance_version') or result.get('study',{}).get('version') != scan['finance_version']
+            from ashare import close_proof
+            scan = close_proof.final_scan(data,day,due+timedelta(minutes=window))
+            if (result.get('study',{}).get('version') != scan['finance_version']
                     or not due <= stamp(scan['at']) <= stamp(result['reviewed_at'])):
                 return None
         if (result['day']==day and result['target']==str(target) and result['reason'].strip()
@@ -107,9 +124,18 @@ def success(key, due, data, wealth, wx):
         report = 'morning' if slot=='0845' else name
         date_text,source,rows = json.loads((wx.parent/'ashare-preopen/reports'/f'{day}-{report}.json').read_bytes())
         if (data.parent/'unified_enabled').is_file() and slot!='0845':
+            from ashare import wechat_brief
             entry = json.loads((data/'session-review'/day/'notices'/f'{due:%Y%m%d}-{name}.json').read_bytes())
-            if (entry['receipt']!=receipt or entry['report']!=[date_text,source,rows]
-                    or not entry['version'] or entry['version'][:10] not in rows[0][1]):
+            at = stamp(entry['at'])
+            if (not due<=at<=start or at>=due+timedelta(minutes=1) or entry['title']!=wechat_brief.SLOTS[slot]
+                    or entry['receipt']!=receipt or entry['report']!=[date_text,source,rows]
+                    or wechat_brief.channel_state(receipt,f'ai-{due:%Y%m%d}-{name}',end,notice_at=at)[0]!='已受理'):
+                return None
+            version,expected = wechat_brief.scheduled(data,at)
+            # 16:30 日结与通知并行，稍后完成的日结不能替换当时的待核状态。
+            if slot=='1630' and rows and rows[0][1].endswith('。模拟日结待核'):
+                expected[2][0][1] = expected[2][0][1].partition('。模拟当日盈亏')[0].removesuffix('。模拟日结待核')+'。模拟日结待核'
+            if entry['version']!=version or entry['report']!=expected:
                 return None
         window = 40 if slot=='0845' else 1
         if (date_text==day and complete_report(due,slot,source,rows)
@@ -177,6 +203,17 @@ def success(key, due, data, wealth, wx):
                 if state.get('day') != day or state.get('status') != '正常' or state.get('missing') != []:
                     return None
                 checked = stamp(state['at'])
+                if (data.parent/'unified_enabled').is_file():
+                    first_path = folder/'status.json'
+                    if not first_path.is_file():
+                        return None
+                    first = state if latest == first_path else json.loads(first_path.read_bytes())
+                    if (not consistent_report(first,day) or not consistent_report(state,day)
+                            or not start <= stamp(first['at']) <= end or stamp(first['at']) > checked
+                            or stamp(first['at']) >= due+timedelta(minutes=1)
+                            or latest != first_path and (checked <= stamp(first['at']) or checked.strftime('%H:%M') not in ('22:20','22:31'))
+                            or checked.date() != due.date()):
+                        return None
                 if independent and not (due <= checked and checked.date() == end.date() == due.date()):
                     return None
                 return max(end, checked)
@@ -208,6 +245,19 @@ def success(key, due, data, wealth, wx):
     if key in STAGES:
         stage = STAGES[key]
         done = wealth/day/(stage+'.done')
+        if (data.parent/'unified_enabled').is_file():
+            from ashare import close_proof
+            digest, issues = close_proof.seal(wealth/day,day,stage)
+            if issues:
+                return None
+            if stage=='final':
+                office = data.parent.parent/'office'
+                record = json.loads((office/'close-research'/f'{day}.json').read_bytes())
+                market = json.loads((office/'market.json').read_bytes())
+                if (record['day']!=day or record['mode']!='live' or record['final']!=digest or record['issues']
+                        or market['marketDay']!=day or not market['quoteVersion']
+                        or any(record[k]!=market[k] for k in ('quoteVersion','decisionUpdated','financeVersion','decisionId'))):
+                    return None
         if done.read_text(encoding='utf8').startswith(f'{day} {stage} '):
             return datetime.fromtimestamp(done.stat().st_mtime, BJ)
     if key == '10':
@@ -223,7 +273,7 @@ def collect(plan, data, wealth, wx):
         due = stamp(text)
         try:
             end = success(key, due, data, wealth, wx)
-        except (OSError, ValueError, KeyError, AttributeError, TypeError, csv.Error):
+        except (OSError, ValueError, KeyError, AttributeError, TypeError, EOFError, csv.Error):
             end = None
         result[key] = [text, end.isoformat() if end else None]
     return result

@@ -115,11 +115,13 @@ function deskUniverse(a=own&&deskAccount()){
 }
 
 function deskList({groups,list,codes,tab}){
-  const tabs=Object.keys(groups).filter(t=>own||!['持仓','AI 推荐'].includes(t)).map(t=>deskButton('tab',t,t,tab===t)).join('');
+  const tabs=Object.keys(groups).filter(t=>own||!['持仓','AI 推荐'].includes(t)).map(t=>deskButton('tab',t,t==='AI 推荐'?'AI 观察':t,tab===t)).join('');
   const rows=codes.map(c=>{
     const points=deskSamples(c),last=points.at(-1),ref=desk.tape?.refs[c];
-    const pct=last?(ref?(last[2]/ref-1)*100:null):data.summary[c]?.[2];
-    const stamp=last?`${deskPrice(last[2])} · ${last[1]}`:pct!=null?`${data.marketDay.slice(5)} 收盘`:'缺报价';
+    const auction=desk.tape?.auction?.[c];
+    const pct=last?(ref?(last[2]/ref-1)*100:null):auction?null:data.summary[c]?.[2];
+    const stamp=last?`${deskPrice(last[2])} · ${last[1]}`:auction?`竞价 ${auction.at.slice(11,16)}`:pct!=null?`${data.marketDay.slice(5)} 收盘`:'缺报价';
+    if(auction) return deskButton('stock',c,`<span>${esc(nameOf(c)||c.slice(2))}<small>${esc(c.slice(2))}</small></span><span></span><span>${auction.price!=null?deskPrice(auction.price):'买一 '+deskPrice(auction.bid)}<small>${stamp}</small></span>`,desk.code===c);
     return deskButton('stock',c,`<span>${esc(nameOf(c)||c.slice(2))}<small>${nameOf(c)?esc(c.slice(2)):''}</small></span>${points.length>1?deskLine(points,ref,true):'<span></span>'}<span class="${tone(pct)}">${deskPcts(pct)}<small>${stamp}</small></span>`,desk.code===c);
   }).join('');
   const empty={'持仓':'当前账户暂无可查看的持仓','AI 推荐':'本轮暂无可观察标的','自选':'在图表上方点「＋ 自选」即可收藏','简报':'尚未取得简报名单'};
@@ -128,7 +130,18 @@ function deskList({groups,list,codes,tab}){
     <small>${desk.tab==='AI 推荐'?'研究观察顺序，执行条件见今日机会':desk.tab==='自选'?desk.starIssue||(data.marketOnly?'自选保存在当前浏览器':desk.synced?'自选随私站同步':'正在读取私站自选'):desk.tape?`${desk.tape.day} 分时 · 缺报标注收盘日`:'价格以标注时间为准'}</small></section>`;
 }
 
-async function loadDeskTape(){
+function alignDeskTape(tape){
+  if(!tape) return;
+  desk.stale=!!own&&(tape.pulse??null)!==(own.pulse?.id??null);
+  if(desk.stale){
+    desk.tape=null;desk.phase='';desk.threads.clear();
+    desk.error='简报与分时版本不同，已暂停问答。请重新读取。';
+  }else{
+    desk.tape=tape;desk.phase=tape.phase;desk.error='';
+  }
+}
+
+async function loadDeskTape(book){
   const run=++desk.run,host=byId('own'),codes=view==='ask'?[desk.code]:deskUniverse().codes;
   try{
     const res=await fetch('/office',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(30000),body:JSON.stringify({op:'desk-tape',codes,marketDay:data.marketDay,quoteVersion:data.quoteVersion})});
@@ -136,6 +149,11 @@ async function loadDeskTape(){
     const tape=await res.json();
     if(run!==desk.run||host!==byId('own')) return;
     if(tape.error) throw Error('tape');
+    // 并行刷新时，新分时先到不能与上一轮账本比较。首次打开仍可先显示行情。
+    if(book&&own){
+      await book;
+      if(run!==desk.run||host!==byId('own')) return;
+    }
     if(tape.close&&data.marketIndex){
       const updated=await loadMarketIndex({...tape.close,quoteVersion:tape.quoteVersion},run);
       if(run!==desk.run||host!==byId('own')) return;
@@ -155,7 +173,7 @@ async function loadDeskTape(){
         drawOwn();return loadDeskTape();
       }
     }
-    desk.tape=tape;desk.phase=tape.phase;desk.error='';
+    alignDeskTape(tape);
   }catch(err){
     if(run!==desk.run||host!==byId('own')) return;
     desk.tape=null;desk.error=err.message==='index'?'新版行情未取齐，仍显示上次收盘资料':'分时读取失败';
@@ -237,6 +255,7 @@ function deskChart(c){
   let chart;
   if(daily) chart=bar?candles(bars,0):`<p>${desk.daily==='已读取'?'本批没有这只股票的日线':desk.daily}</p>`;
   else if(last) chart=deskLine(points,ref)+`<div class="ws-head"><small>${desk.avg?`<b class="ws-gold">均价 ${deskPrice(deskAverage(last))}</b>　`:''}累计 ${last[4].toLocaleString('zh-CN')} 手</small><small>${desk.tape.day} ${last[1]}</small></div><small>${desk.mode==='5 分钟'?'每 5 分钟取点，含末次报价 · ':''}下图为逐分钟增量 · 漏采断线 · ${points.length} 个采样点</small>`;
+  else if(desk.tape?.phase.includes('竞价')) chart=`<p>${deskAuction(c)}开盘后显示分时。</p>`;
   else chart=`<p>${desk.error||(!desk.tape?'正在读取分时…':`${desk.tape.day} 没取到有效分时，可切换日 K 查看归档。`)}${desk.error?deskButton('retry','','重试'):''}</p>`;
   return `<section class="ws-panel ws-chart"><div class="ws-head"><h2>${titleOf(c)} <small>${esc(data.summary[c]?.[1]||'')}</small></h2>${deskButton('star',c,desk.stars.has(c)?'已自选':'＋ 自选',desk.stars.has(c))}</div>
     <div class="ws-head"><div class="ws-price ${tone(pct)}">${deskPrice(price)} <b>${deskPcts(pct)}</b></div><div class="ws-controls">${controls}</div></div>
@@ -262,15 +281,20 @@ function deskSchedule(){
   const {phase,routine}=desk.tape||{},hm=own.opened_at.slice(11,16);
   const items=Object.entries(routine||{}),next=items.find(([time])=>time>hm)?.[0];
   const body=items.map(([time,title])=>{
-    const digest=own.digests?.find(d=>d.at.slice(11,16)===time);
+    const digest=own.digests?.find(d=>d.at.slice(11,16)===time&&d.title===title);
     return `<li${time===next?' class="ws-next"':''}><b>${time}　${title}${time===next?' · 下一项':''}</b><small>${digest?esc(digest.text):time<=hm?'暂无对应摘要':'计划复核'}</small></li>`;
   }).join('');
   return `<section class="ws-panel ws-schedule"><div class="ws-head"><h2>重要日程</h2><small>${own.opened_at.slice(5,10)}</small></div>${body?`<ol>${body}</ol>`:`<p>${phase==='休市'?'今天休市，可回看最近的收盘简报。':phase||desk.error||'正在核对交易时段…'}</p>`}<a href="#messages">查看消息与摘要 ›</a></section>`;
 }
 
+function deskReason(row){
+  // 旧封存档曾对缺少依据的重点股套用轮巡理由。
+  return row.reason==='当档上涨且资金净流入，需独立研究'&&!(row.pct>0&&row.net>0)?'观察依据待核':row.reason;
+}
+
 function deskBrief(a,phase,breadth){
-  const p=own.pulse,first=(p?.ranked||own.ranked)?.[0],swap=p?.change;
-  const opportunity=first?deskButton('find',first.code,titleOf(first.code)+' ›')+esc(first.reason):p?'本档暂无首选':esc(own.study_status||own.research_status||'当日研究待核');
+  const p=own.pulse,first=p?p.ranked.find(r=>r.code===p.first&&r.qualified===true):own.ranked?.find(r=>r.code===own.first),swap=p?.change;
+  const opportunity=first?deskButton('find',first.code,titleOf(first.code)+' ›')+esc(deskReason(first)):p?'本档暂无首选':esc(own.study_status||own.research_status||'当日研究待核');
   const issues=Object.entries(p?.watch||{}).filter(([c,w])=>w.issues.length&&(a.held[c]||p.blocked[c]));
   const risk=issues.map(([c,w])=>`${titleOf(c)} ${esc(w.issues.join('、'))}`).join('；')||esc(p?.gaps.join('、')||first?.invalidation||'暂无可核对的失效条件');
   const change=swap?`${esc(swap.at)} ${swap.previous?titleOf(swap.previous)+' → ':''}${swap.current?titleOf(swap.current):'暂无首选'} · ${esc(swap.reason)}`:p?'本日未记录首选变化':'未取得动态复核';
@@ -299,11 +323,18 @@ function workspaceHome(priority,ideas){
     <div class="ws-right">${deskSchedule()}${market.html}</div></div>`;
 }
 
+function deskAuction(c){
+  const q=desk.tape.auction?.[c];
+  if(!q) return '本档缺少竞价报价。';
+  const quote=q.price!=null?`竞价 ${deskPrice(q.price)} 元`:`买一 ${deskPrice(q.bid)} 元，卖一 ${deskPrice(q.ask)} 元`;
+  return `${desk.tape.day} ${q.at.slice(11,16)} ${quote}。`;
+}
+
 function deskReading(c){
   const last=deskSamples(c).at(-1),ref=desk.tape?.refs[c],row=data.summary[c];
   const minute=last?`${desk.tape.day} ${last[1]} 采样价 ${deskPrice(last[2])} 元${ref?'，较昨收 '+deskPcts((last[2]/ref-1)*100):'，昨收待核'}，成交均价 ${deskPrice(deskAverage(last))} 元。`:'';
   const close=row?`${data.marketDay} 收盘涨跌 ${deskPcts(row[2])}，资金净额 ${deskFlow(row[3])}。`:'';
-  return (minute||(desk.error?desk.error+'。':'暂无可核对的分时。'))+(close||'收盘行情待核。');
+  return (desk.tape?.phase.includes('竞价')?deskAuction(c):minute||(desk.error?desk.error+'。':'暂无可核对的分时。'))+(close||'收盘行情待核。');
 }
 
 function deskPosition(c,a){
@@ -325,7 +356,7 @@ function deskPosition(c,a){
 
 function deskPlan(c){
   const p=own.pulse,item=p?.ranked.find(r=>r.code===c),watch=p?.watch[c];
-  const facts=[item&&`${item.origin} · ${item.reason}。放弃条件为${item.invalidation}`,watch?.issues.join('、'),
+  const facts=[item&&`${item.origin} · ${deskReason(item)}。放弃条件为${item.invalidation}`,watch?.issues.join('、'),
     p?.change?.previous===c&&`首选已于 ${p.change.at} 调整，${p.change.reason}`].filter(Boolean);
   const current=p?`${when(p.at)} 决策 ${p.id.slice(0,10)} · ${facts.join('。')||(watch?'继续观察':'本档未列为重点')}。`:'尚无当日动态复核。';
   return current+'\n'+deskOriginal(c);
@@ -396,7 +427,8 @@ function deskAnswer(q,thread,turn){
 function deskThread(){
   // 批次切换只保留同一账户、个股的未发送文字，问答依据不能跨批次。
   const stock=desk.account+'/'+desk.code;
-  const key=[stock,own.opened_at.slice(0,10),data.quoteVersion||data.marketDay,desk.tape?.panel?.id||'',desk.phase||''].join('/');
+  const key=[stock,own.opened_at.slice(0,10),data.quoteVersion||data.marketDay,desk.tape?.panel?.id||'',
+    desk.phase||'',own.pulse?.id||'',desk.tape?.samples?.[desk.code]||''].join('/');
   if(!desk.threads.has(key)) desk.threads.set(key,{turns:[],topic:'',
     get draft(){return desk.drafts.get(stock)||''},set draft(value){desk.drafts.set(stock,value)}});
   return desk.threads.get(key);
@@ -434,7 +466,7 @@ function deskReceipt(r){
 }
 
 async function deskSend(q,quick=false){
-  if(!q||masked) return;
+  if(!q||masked||desk.stale) return;
   const thread=deskThread(),turn={q,version:own.pulse?.id,stamp:when(own.opened_at)+' · 本页资料'};
   if(thread.turns.at(-1)?.pending) return;
   if(!quick&&thread.editing){thread.editing.corrected=true;thread.editing=null}
@@ -449,7 +481,7 @@ async function deskSend(q,quick=false){
   if(!turn.pending) return;
   try{
     const res=await fetch('/office',{method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(30000),
-      body:JSON.stringify({op:'desk-reading',code:desk.code,topic:turn.request,day:own.opened_at.slice(0,10),phase:desk.phase||'',marketDay:data.marketDay,quoteVersion:data.quoteVersion,decision:desk.tape?.panel?.id,pulse:turn.version})});
+      body:JSON.stringify({op:'desk-reading',code:desk.code,topic:turn.request,day:own.opened_at.slice(0,10),phase:desk.phase||'',marketDay:data.marketDay,quoteVersion:data.quoteVersion,decision:desk.tape?.panel?.id,pulse:turn.version,sample:desk.tape?.samples?.[desk.code]})});
     if(!res.ok) throw Error();
     const result=await res.json();
     turn.reply=result.text||`${result.error}\n本页资料：${local}`;

@@ -195,7 +195,6 @@ def _digests(day, at, research, monitor, close):
 
 def _sent_digests(root, day, now, routine):
     from . import wechat_brief
-    from .million_jobs import delivery_state
     rows = {(r['at'][11:16],r['title']):r for r in routine}
     for path in (root/'session-review'/day/'notices').glob('*.json'):
         entry = json.loads(path.read_bytes())
@@ -203,18 +202,20 @@ def _sent_digests(root, day, now, routine):
         if str(at.date())!=day or at>now:
             continue
         receipt, report = entry['receipt'],entry['report']
-        received, read = wechat_brief.confirmation(root,receipt,now.replace(tzinfo=BJ))
+        clock = now.replace(tzinfo=BJ)
+        state, visible = wechat_brief.channel_state(receipt,'ai-'+path.stem,clock,notice_at=at.replace(tzinfo=BJ))
+        received, read = wechat_brief.confirmation(root,visible,clock)
         title = entry['title']
         rows[at.strftime('%H:%M'),title] = dict(at=entry['at'],title=title,version=entry['version'],
             text=report[2][0][1] if report else '本档资料待核',details=report[2] if report else [],
-            delivery_state=delivery_state(receipt),received=received,read=read)
+            delivery_state=state,submitted_at=visible.get('time'),finished_at=visible.get('finish'),received=received,read=read)
     return [rows[key] for key in sorted(rows)]
 
 
 def _reminders(folder, day, reports, trades, monitor, now):
     """按提醒编号核对原回执与模拟流水，不能从受理推断收件人已读。"""
     from .million_jobs import delivery_state
-    from .wechat_brief import confirmation
+    from .wechat_brief import channel_state, confirmation
     checks = sorted(monitor.get('results', {}).items(), reverse=True)
     messages = []
     for report in reports:
@@ -234,7 +235,10 @@ def _reminders(folder, day, reports, trades, monitor, now):
             frozen = json.loads(plan_file.read_bytes())
         if frozen and (frozen['order']['message_id'] != mid or frozen['order']['code'] != c):
             raise ValueError('模拟定量与预案不符')
-        notice = delivery_state(receipt)
+        if (folder.parent.parent/'unified_enabled').is_file() or 'message_sha256' in receipt:
+            notice, receipt = channel_state(receipt,mid,now.replace(tzinfo=BJ))
+        else:
+            notice = delivery_state(receipt,mid)
         received, read = confirmation(folder.parent,receipt,now.replace(tzinfo=BJ))
         version = monitor.get('session_versions',{}).get(latest.get('at','')[11:16])
         if trade:
@@ -299,6 +303,13 @@ def desk_review(root, state, now=None, *, trusted=None, snapshot=None):
         record = json.loads(path.read_bytes())
         if record.get('target')!=path.stem or record.get('model')=='隔离验证':
             continue
+        if path==file and (root.parent/'unified_enabled').is_file():
+            from . import close_proof
+            issue = close_proof.audit(root, record)
+            if issue:
+                research = dict(record, status='缺资料' if record['status'] in ('已有预案','主动空仓') else record['status'],
+                                reason=issue, reports=[], study=dict(record.get('study',{}),ranked=[]))
+                continue
         minute_log = folder/'monitor'/path.name
         monitor = json.loads(minute_log.read_bytes()) if minute_log.is_file() else {}
         current = million_jobs._current_reports(record, monitor)
@@ -318,6 +329,7 @@ def desk_review(root, state, now=None, *, trusted=None, snapshot=None):
     result['research_status'] = research['status']
     result['study_status'] = research.get('study',{}).get('status')
     result['ranked'] = research.get('study',{}).get('ranked',[])
+    result['first'] = research.get('study',{}).get('first') if research['status']=='已有预案' else None
     result['research'] = research.get('reason') or research['status']
     if research['status'] != '已有预案' or research['target'] != day:
         return result

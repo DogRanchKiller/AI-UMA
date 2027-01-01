@@ -341,6 +341,30 @@ def test_local_scan_does_not_enable_legacy_research(state,monkeypatch):
         hk_runtime.run('scout-local')
 
 
+def test_unified_collects_after_seal_once_and_continues_on_timeout(state,monkeypatch):
+    from ashare import scout
+    for flag in ('research_jobs','scout_local','unified'):
+        (state/f'{flag}_enabled').touch()
+    monkeypatch.setenv('UMA_SCHEDULE','independent')
+    monkeypatch.setattr(hk_runtime,'NOW',at('20:15'))
+    day = '2027-01-04'
+    folder = paths.DATA/'automation'/day
+    monkeypatch.setattr(scout,'build',lambda *a,**kw:dict(day=day,market_sha256='a'*64,universe={'sh600000':{}}))
+    steps = []
+    def run(cmd, **kwargs):
+        assert (folder/'2015-scout-local.json').exists() and cmd[-2] == day
+        steps.append(cmd[-1])
+        if cmd[-1]=='links':
+            raise hk_runtime.subprocess.TimeoutExpired(cmd,kwargs['timeout'])
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr(hk_runtime.subprocess,'run',run)
+    for _ in range(2):
+        hk_runtime.run('scout-local')
+    assert steps == ['industry','links','commodities','context','notice']
+    result = json.loads((folder/'2015-finance.json').read_bytes())
+    assert result['steps']['links']==124 and result['steps']['notice']==0
+
+
 def test_s3_local_resume_sealed_input(state,monkeypatch):
     from ashare import million_jobs, scout
     monkeypatch.setenv('UMA_SCHEDULE','independent')
@@ -432,8 +456,42 @@ def test_unified_research_uses_completed_feed_and_keeps_early_scan(state, monkey
                 wechat_brief.scheduled(paths.DATA,at('22:00'))
             assert base['plan']=='缺事前预案'
         else:
-            assert '主动空仓' in wechat_brief.scheduled(paths.DATA,at('22:00'))[1][2][0][1]
-            assert base['plan']=='主动空仓' and base['version']==version
+            summary = wechat_brief.scheduled(paths.DATA,at('22:00'))[1][2][0][1]
+            assert '研究待核' in summary and '主动空仓' not in summary
+            assert base['plan']=='缺资料' and base['version']==version and base['audit']
+
+
+@pytest.mark.parametrize('status',['请求结果待核','研究失败','缺答降级','缺资料'])
+def test_failure_before_plan_keeps_actual_status_in_report_and_evidence(state,status):
+    from ashare import evo_store, million_jobs, wechat_brief
+    (state/'unified_enabled').touch()
+    day, target, version = '2027-01-04','2027-01-05','a'*64
+    evo_store.seal(paths.DATA/'automation'/day/'2045-scout-local.json',
+                   dict(day=day,at=at('20:49').isoformat(),finance_version=version))
+    evo_store.seal(paths.DATA/'ai_million/studies'/day/(version+'.json'),
+                   dict(model='decision',status=status,version=version,at=at('20:50').isoformat()))
+    _, report = wechat_brief.scheduled(paths.DATA,at('22:00'))
+    assert status in report[2][0][1] and '模拟成交' in report[2][1][1]
+    assert not hk_probe.complete_report(at('22:00'),'2200',report[1],report[2])
+    proof = million_jobs.evidence(target)
+    assert proof['research']==status and '事前研究'+status in proof['issues']
+    assert not (paths.DATA/'ai_million/research'/f'{target}.json').exists()
+
+
+def test_unverified_empty_plan_is_not_a_qualified_day(state):
+    from ashare import evo_store, million_jobs, wechat_brief
+    (state/'unified_enabled').touch()
+    day, target, version = '2027-01-04','2027-01-05','a'*64
+    evo_store.seal(paths.DATA/'automation'/day/'2045-scout-local.json',
+                   dict(day=day,at=at('20:49').isoformat(),finance_version=version))
+    evo_store.seal(paths.DATA/'ai_million/research'/f'{target}.json',dict(day=day,target=target,status='主动空仓',
+        model='decision',study=dict(version=version),packet=dict(decision=dict(id='d'*64,verified=False)),
+        reviewed_at=at('21:00').isoformat(),finished_at=at('21:01').isoformat(),reports=[],reason='观察'))
+    evo_store.seal(paths.DATA/'ai_million/account.json',dict(days=[dict(day=target,equity=100000000,pnl=0)]))
+    proof = million_jobs.evidence(target)
+    assert proof['research']=='缺资料' and proof['issues']==['三模型身份及独立性待核']
+    version,report = wechat_brief.scheduled(paths.DATA,at('22:00'))
+    assert version=='d'*64 and '独立性待核' in report[2][0][1] and '不据此模拟成交' in report[2][2][1]
 
 
 def test_inspect_million_requires_close_and_finished_research(state):
@@ -497,6 +555,64 @@ def test_inspect_independent_receipts_and_switches(state,monkeypatch):
     hk_runtime.run('inspect')
     opened = json.loads((folder/'incidents.json').read_bytes())['open']
     assert {'05','18'} <= opened.keys() <= observer.CORE_KEYS
+
+
+def test_unified_status_requires_first_and_latest_consistent_checks(state):
+    (state/'unified_enabled').touch()
+    day, due = '2027-01-04', at('22:15')
+    folder = paths.DATA/'mainline'/day
+    folder.mkdir(parents=True)
+    job = paths.DATA/'automation'/day/'2215-report.json'
+    job.parent.mkdir(parents=True)
+    job.write_text(json.dumps(dict(job='report',start=due.isoformat(),end=at('22:16').isoformat(),code=0)))
+    first, latest = folder/'status.json',folder/'status-222000000000.json'
+    checks = {k:dict(ok=True) for k in hk_probe.UNIFIED_CHECKS}
+    report = dict(day=day,status='正常',missing=[],at=due.isoformat(),checks=checks)
+    def result():
+        return hk_probe.success('05',due,paths.DATA,None,None)
+    first.write_text(json.dumps(report))
+    assert result() == at('22:16')
+    checks['次日独立审核']['ok'] = False
+    first.write_text(json.dumps(report))
+    assert result() is None and day_status._streak(day,checks) == 0
+    first.write_text(json.dumps(dict(report,status='部分缺失',missing=['次日独立审核'])))
+    fixed = dict(report,at=at('22:20').isoformat())
+    checks['次日独立审核']['ok'] = True
+    for key in hk_probe.UNIFIED_CHECKS:
+        latest.write_text(json.dumps(dict(fixed,checks={k:v for k,v in checks.items() if k!=key})))
+        assert result() is None
+    latest.write_text(json.dumps({k:v for k,v in fixed.items() if k!='checks'}))
+    assert result() is None
+    latest.write_text(json.dumps(fixed))
+    assert result() == at('22:20')
+    first.unlink()
+    assert result() is None
+
+
+@pytest.mark.parametrize('flag',hk_probe.UNIFIED_SWITCHES)
+def test_unified_health_keeps_denominator_when_switch_missing(state,monkeypatch,flag):
+    now = at('23:50')
+    for name in ('unified',*hk_probe.UNIFIED_SWITCHES):
+        (state/f'{name}_enabled').touch()
+    (state/f'{flag}_enabled').unlink()
+    folder = paths.DATA/'automation'/str(now.date())
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(hk_runtime,'NOW',now)
+    monkeypatch.setattr(hk_runtime.subprocess,'run',MagicMock())
+    monkeypatch.setattr(hk_recovery,'inspect_day',lambda day:{})
+    monkeypatch.setattr(hk_probe,'snapshot',lambda plan,home:dict({k:[v,v] for k,v in plan.items()},
+                        runtime=True,**{'00':[now.isoformat()]*2}))
+    hk_runtime.run('inspect')
+    record = json.loads((folder/'2350-inspect.json').read_bytes())
+    assert set(record['plan']) >= {'20','21','22','23','26','27','28','29','30','31'}
+    assert flag in record['details']['switches'] and not record['checks']['统一版必要开关']
+    health = record['health']
+    assert '统一版必要开关' in health['missing'] and health['products']['29']['ok']
+    assert {'次日独立审核','百万模拟','策略进化'} <= set(health['missing'])
+    assert health['expected']['capture']==len(health['gaps']['报价时点或原件'])==242
+    assert health['originals']['固定报价']==health['originals']['轮巡报价']==0
+    assert health['expected']['session-review']==len(health['gaps']['研究输入'])==24
+    assert {'health','switches'} <= json.loads((folder/'incidents.json').read_bytes())['open'].keys()
 
 
 @pytest.mark.parametrize('active',[False,True])

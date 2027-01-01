@@ -1,30 +1,71 @@
 """微信与私人消息中心共用当时的决策快照。仅加密正文包含模拟明细。"""
 from datetime import datetime, timedelta
+from hashlib import sha256
 import json
 
-from . import evo_store, exchange_calendar, session_review
+from . import close_proof, evo_store, exchange_calendar, session_review
 
 
 SLOTS = {'0830':'盘前','0929':'竞价','1135':'午间','1430':'尾盘','1630':'收盘','2200':'次日计划'}
+
+
+def channel_state(receipt, message_id, now, *, notice_at=None):
+    """只给出查看时已经可见、且属于这条消息的渠道证据。"""
+    from .ai_million import delivery_state
+    if not receipt or receipt.get('status') in ('authorizing','blocked'):
+        return delivery_state(receipt), {}
+    try:
+        start = datetime.fromisoformat(receipt['time'])
+        if (not start.tzinfo or start > now or notice_at and start < notice_at
+                or receipt.get('message_sha256') != sha256(message_id.encode()).hexdigest()):
+            return '结果未知', {}
+    except (KeyError, ValueError, TypeError):
+        return '结果未知', {}
+    submitted = dict(time=receipt['time'],status='attempt')
+    try:
+        finish = datetime.fromisoformat(receipt['finish'])
+        if not start <= finish <= now:
+            return '结果未知', submitted
+    except (KeyError, ValueError, TypeError):
+        return '结果未知', submitted
+    if receipt.get('status')=='rejected' and not (receipt.get('http')==200
+            and type(receipt.get('errcode')) is int and receipt['errcode'] and receipt.get('has_msgid') is False):
+        return '结果未知', submitted
+    return delivery_state(receipt,message_id), receipt
 
 
 def confirmation(data, receipt, now):
     """按原始回执摘要匹配本人单独确认的时间，渠道受理和网页访问均不代签。"""
     if receipt.get('status') not in ('attempt','unknown','accepted') or not receipt.get('sha256'):
         return None,None
-    start = datetime.fromisoformat(receipt['time'])
-    path = data/'session-review'/str(start.date())/'confirmed'/f'{evo_store.digest(receipt)}.json'
-    if not path.is_file():
+    try:
+        start = datetime.fromisoformat(receipt['time'])
+        path = data/'session-review'/str(start.date())/'confirmed'/f'{evo_store.digest(receipt)}.json'
+        if not path.is_file():
+            return None,None
+        proof = json.loads(path.read_bytes())
+        received = proof.get('received')
+        when = datetime.fromisoformat(received)
+        if proof.get('source')!='本人微信确认' or not start<=when<=now:
+            return None,None
+    except (OSError, KeyError, ValueError, TypeError, AttributeError):
         return None,None
-    proof = json.loads(path.read_bytes())
-    if proof.get('source')!='本人微信确认':
-        return None,None
-    received, read = proof.get('received'),proof.get('read')
-    if not received or not start<=datetime.fromisoformat(received)<=now:
-        return None,None
-    if not read or not datetime.fromisoformat(received)<=datetime.fromisoformat(read)<=now:
+    try:
+        read = proof.get('read')
+        return received,read if when<=datetime.fromisoformat(read)<=now else None
+    except (ValueError, TypeError):
         return received,None
-    return received,read
+
+
+def _failure_report(data, clock, reason=None):
+    day = str(clock.date())
+    target = exchange_calendar.next_session(clock.date())
+    status = reason or close_proof.study_failure(data,day,clock)
+    version = evo_store.digest([day,str(target),status])
+    rows = [['研究待核',f'{target or "下个交易日"} · {status} · 版 {version[:10]}'],
+            ['影响','未形成可核的次日预案，不计作主动空仓，不能据此模拟成交。'],
+            ['下一步','盘前核对当晚资料版本和模型回执，未核实前仅观察。']]
+    return version, [day,day,rows]
 
 
 def _next_plan(data, clock):
@@ -33,12 +74,19 @@ def _next_plan(data, clock):
     if not target:
         raise ValueError('下个交易日待核')
     file = data/'ai_million/research'/f'{target}.json'
+    unified = (data.parent/'unified_enabled').is_file()
+    if unified and not file.is_file():
+        return _failure_report(data,clock)
     record = json.loads(file.read_bytes())
-    if (data.parent/'unified_enabled').is_file():
-        scan = json.loads((data/'automation'/day/'2045-scout-local.json').read_bytes())
-        if (scan['day'] != day or not scan.get('finance_version')
-                or scan['finance_version'] != record.get('study',{}).get('version')
-                or datetime.fromisoformat(scan['at']) > datetime.fromisoformat(record['reviewed_at'])):
+    if unified:
+        scan = close_proof.final_scan(data,day,clock)
+        if scan['finance_version'] != record.get('study',{}).get('version'):
+            raise ValueError('次日计划与末次补数版本不符')
+        if (record.get('day')==day and record.get('target')==str(target) and record.get('model')!='隔离验证'
+                and record.get('status') in ('缺答降级','研究失败','请求结果待核')
+                and datetime.fromisoformat(scan['at'])<=datetime.fromisoformat(record['at'])<=clock):
+            return _failure_report(data,clock,record['status'])
+        if datetime.fromisoformat(scan['at']) > datetime.fromisoformat(record['reviewed_at']):
             raise ValueError('次日计划与末次补数版本不符')
     if (record['day']!=day or record['target']!=str(target) or record['model']=='隔离验证'
             or record['status'] not in ('已有预案','主动空仓','缺资料','无合适机会')
@@ -50,13 +98,19 @@ def _next_plan(data, clock):
     plans = [r['plan'] for r in record['reports']]
     if bool(plans)!=(record['status']=='已有预案'):
         raise ValueError('次日预案状态不符')
+    audit = close_proof.audit(data,record) if unified else ''
     watch = []
-    for p in plans[:3]:
+    for p in ([] if audit else plans[:3]):
         watch.append(f"{p['code']} {p['action']}复核区间 {p['low']/100:.2f}–{p['high']/100:.2f} 元，"
                      f"至 {p['until'][11:16]}。失效条件：{p['invalidation'][:55]}")
-    rows = [['次日计划',f"{target} · {record['status']} · 共 {len(plans)} 项 · 版 {version[:10]}"],
+    status = '研究待核' if audit and record['status']!='缺资料' else record['status']
+    rows = [['次日计划',f"{target} · {status} · 共 {len(plans)} 项 · 版 {version[:10]}"],
             ['研究依据',record['reason'][:150]],['关注条件','\n'.join(watch) or '暂无操作预案，盘前重新核实'],
             ['有效期',f'{target} 当日按各项时限复核。公告、报价或资金变化后重评，未触发不执行。']]
+    if audit or record['status']=='缺资料':
+        rows[0][1] += ' · '+(audit or '资料待补')
+        rows[2][1] = '仅观察，不据此模拟成交。盘前重新核对资料和独立审核回执。'
+        rows[3][1] = '本档没有可执行的正式计划。'
     return version, [day,day,rows]
 
 
@@ -71,9 +125,12 @@ def scheduled(data, clock):
     version = review['id']
     hm = review['at'][11:16]
     ranked = review['ranked']
-    first = ranked[0] if ranked else {}
+    first = next((r for r in ranked if r['code']==review.get('first')), {})
     focus = '、'.join((r.get('name') or r['code']) for r in ranked[:3]) or '暂无首选'
-    summary = f"{hm} 版 {version[:10]} · {review['plan']} · 观察 {focus}"
+    summary = f"{hm} 版 {version[:10]} · {review['plan']} · "
+    summary += ('首选 '+(first.get('name') or first['code']) if first else '暂无首选')
+    if ranked:
+        summary += ' · 观察 '+focus
     change = review.get('change')
     changed = (f"{change['at']} 从 {change['previous'] or '空缺'} 到 {change['current'] or '空缺'}，{change['reason']}"
                if change else '首选未变')
@@ -128,6 +185,8 @@ def send(pre, data, clock, key, title, version, report, allowed):
     if report:
         pre.dump(pre.ROOT/'reports'/f'{clock.date()}-{key[9:]}.json',report)
     text = f'{clock:%m/%d}{title}·点开核对详情' if report else f'{title}·本档资料待核'
+    if report and report[2][0][0]=='研究待核':
+        text = f'{clock:%m/%d}研究待核·点开查看原因'
     try:
         pre.deliver_notice(receipt,'ai-'+key,text,url,allowed)
     finally:

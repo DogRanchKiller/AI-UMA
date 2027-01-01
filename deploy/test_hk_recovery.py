@@ -234,6 +234,45 @@ def test_wealth_busy_retry_skips_without_claiming_success(wealth,home,monkeypatc
     assert 'ALERT' in capsys.readouterr().out and not (dest/DAY/'close.done').exists()
 
 
+def test_unified_recovery_rechecks_wealth_and_keeps_original_gaps(home,monkeypatch):
+    for name in ('formal','private_jobs','core_only','independent','unified'):
+        (paths.HOME/f'{name}_enabled').touch()
+    monkeypatch.setattr(recovery,'datetime',SimpleNamespace(now=lambda tz:clock('16:56')))
+    monkeypatch.setattr(day_status,'repair',lambda now,attempt:None)
+    monkeypatch.setattr(day_status,'close_check',lambda day:(True,'已核'))
+    monkeypatch.setattr(day_status,'books',lambda day:{key:(True,'') for key in ('A1','A2','D1')})
+    calls = []
+    monkeypatch.setattr(recovery,'unified_status',lambda day,now:(False,'封存有缺口：资金' if calls else '缺简报'))
+    monkeypatch.setattr(recovery,'sync_close',lambda now:calls.append(now))
+    recovery.run(clock('16:55'))
+    receipt = json.loads((paths.DATA/'automation'/DAY/'1655-recover.json').read_bytes())
+    assert calls==[clock('16:56')] and receipt['steps']=={'wealth':'执行完成'}
+    assert receipt['before']['wealth']==[False,'缺简报'] and receipt['after']['wealth']==[False,'封存有缺口：资金']
+    assert 'wealth' in receipt['pending']
+
+
+def test_wealth_probe_requires_seal_receipt_and_clean_business_result(home):
+    import gzip
+    from hashlib import sha256
+    (paths.HOME/'unified_enabled').touch()
+    dest = paths.DATA/'acceptance/wealth/W02/hongkong'
+    folder = dest/DAY
+    folder.mkdir(parents=True)
+    raw = b'{}'
+    revision = sha256(raw).hexdigest()
+    (folder/(revision+'.json')).write_bytes(raw)
+    seal = json.dumps(dict(day=DAY,stage='close',receipt=revision,mode='live',issues=['LATE'])).encode()
+    digest = sha256(seal).hexdigest()
+    (folder/f'close-{digest}.json.gz').write_bytes(gzip.compress(seal))
+    plan = {'13':clock('16:26').isoformat()}
+    assert hk_probe.collect(plan,paths.DATA,dest,None)['13'][1] is None
+    (folder/'close.done').write_text(f'{DAY} close {digest[:12]}')
+    assert hk_probe.success('13',clock('16:26'),paths.DATA,dest,None) is None
+    (folder/(revision+'.json')).write_bytes(b'changed')
+    with pytest.raises(ValueError,match='封存'):
+        hk_probe.success('13',clock('16:26'),paths.DATA,dest,None)
+
+
 def test_market_without_brief_reads_numeric_split_flows(wealth):
     folder = paths.day_dir(DAY)
     office = paths.HOME.parent/'office'

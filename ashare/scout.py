@@ -187,7 +187,7 @@ def _industry_snapshot(day, rows):
     return frame.loc[valid, ['industry', 'updateDate']]
 
 
-def build(day: str, *, query_industry=False) -> dict:
+def build(day: str, *, query_industry=False, industry_at=None) -> dict:
     """返回全量分类记录，同一代码可以出现在不同组，供展示端按个人设置过滤。"""
     gaps = []
     result = dict(day=day, coverage='未完成收盘初筛', gaps=gaps, industries=[], candidates=[])
@@ -239,6 +239,25 @@ def build(day: str, *, query_industry=False) -> dict:
         gaps.append(f'全天资金缺口 {rows.net.isna().sum()} 只，午后缺口 {rows.pm.isna().sum()} 只，均未补零。')
     prior = list(islice(brief_changes._prior_days(day), 60))
     rows['current_industry'] = rows.industry.fillna('').isin(['', '-']).eq(False) if 'industry' in rows else False
+    archive = paths.DATA/'research-evidence'/day/'industry.json'
+    if industry_at and not rows.current_industry.any() and archive.is_file():
+        import json
+        from . import evo_store, link_history
+        try:
+            meta = json.loads(archive.read_bytes())
+            digest = meta.pop('digest')
+            at = link_history._instant(meta['received'])
+            if (meta['as_of'] != day or meta['source'] != 'BaoStock 证监会行业分类'
+                    or str(at.date()) != day or at.hour < 15 or at > industry_at
+                    or meta['market_sha256'] != close.rows.attrs['market_sha256'] or digest != evo_store.digest(meta)):
+                raise ValueError('分类回执与收盘原件不符')
+            labels = {c:v for c,v in meta.pop('labels').items() if v and v != '-'
+                      and date.fromisoformat(meta['updated'][c]) <= when}
+            rows['industry'] = pd.Series(labels, dtype=object)
+            rows['current_industry'] = rows.industry.notna()
+            result['classification'] = meta
+        except link_history.BAD:
+            gaps.append('当日行业补采原件或时点待核。')
     if query_industry and not rows.current_industry.any():
         try:
             snapshot = _industry_snapshot(day, rows)

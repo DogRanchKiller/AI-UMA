@@ -92,6 +92,12 @@ def _latest(folder):
 
 
 def _streak(day, checks):
+    # 只表示主线的连续性，不参与正式五日验收。统一版不继承旧流程的连续数。
+    unified = paths.unified()
+    if unified:
+        from deploy.hk_probe import UNIFIED_CHECKS
+        if not UNIFIED_CHECKS <= checks.keys() or any(row.get('ok') is not True for row in checks.values()):
+            return 0
     million = '百万模拟' in checks
     if (million and not checks['百万模拟']['ok']) or not all(checks[key]['ok'] for key in ('收盘原件','封存','结算','成绩单')):
         return 0
@@ -99,6 +105,10 @@ def _streak(day, checks):
     while exchange_calendar.is_session(prior) is False or (not million and paths.paused(prior)):
         prior -= timedelta(days=1)
     previous = _latest(paths.DATA/'mainline'/str(prior))
+    if unified:
+        from deploy.hk_probe import consistent_report
+        if previous.get('missing') != [] or not consistent_report(previous,str(prior)):
+            return 1
     if not million and '百万模拟' in previous.get('checks', {}):
         return 1
     if million and (not exchange_calendar.is_session(prior) or paths.paused(prior)
@@ -125,7 +135,7 @@ def minute_summary(day):
     return note
 
 
-def inspect(day):
+def inspect(day, *, now=None):
     checks = {}
 
     def check(name, ok, detail, impact, repair):
@@ -163,6 +173,22 @@ def inspect(day):
     check('次日预案', *next_plan(day), 'D1 缺次日依据', '当晚可补，过期不补录')
     extras = {}
     check('成绩单', *card_check(day, extras=extras), '对照或结论不完整', '可按原账重算，失败保留上期')
+    if paths.unified():
+        from . import close_proof, strategy_daily
+        now = now or datetime.now(decision_feed.BJ)
+        extras.update(strategy_daily.status(day,now))
+        from deploy.hk_recovery import unified_status
+        check('财富收盘', *unified_status(day,now),
+              '简报、财富研究或末版同步待核', '只接续同日派生结果，原档缺口保留')
+        target = exchange_calendar.next_session(date.fromisoformat(day))
+        plan = automation._read(paths.DATA/'ai_million/research'/f'{target}.json')
+        if plan.get('day')!=day or plan.get('target')!=str(target):
+            issue = close_proof.study_failure(paths.DATA,day,now)
+        elif plan.get('status')!=('已有预案' if plan.get('reports') else '主动空仓'):
+            issue = plan.get('status') or '预案状态待核'
+        else:
+            issue = close_proof.audit(paths.DATA,plan)
+        check('次日独立审核', not issue, issue or plan['status'], '不能计作已核研究', '核对当晚资料和三方独立回执')
     if (paths.HOME/'million_writer_enabled').is_file():
         from . import million_jobs
         proof = million_jobs.evidence(day)
@@ -202,6 +228,9 @@ def repair(now, attempt):
         if not ledger['D1'][0] or (not planned and (clock >= '20:45' or not fresh)):
             args = ['settle'] if planned or fresh and stamp.strftime('%H:%M') >= '20:45' else []
             attempt('feed', automation._call, 'ashare.decision_feed', *args)
+        if clock >= '21:40' and paths.unified() and paths.enabled('research_jobs'):
+            from . import strategy_daily
+            attempt('strategy', strategy_daily.advance, day)
     if clock >= '21:40':
         if not card_check(day, allow_partial=True)[0]:
             attempt('scorecard', scorecard.run)
@@ -269,7 +298,7 @@ def run(job, now):
         def attempt(name, fn, *args, **kwargs):
             try:
                 result = fn(*args, **kwargs)
-                steps[name] = result if name == 'scorecard' else '完成'
+                steps[name] = result if name == 'scorecard' else '未补入' if result is False else '完成'
             except Exception as exc:
                 steps[name] = type(exc).__name__
             daily._write_text(json.dumps(steps,ensure_ascii=False), folder/'repairs.json')

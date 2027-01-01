@@ -1,30 +1,30 @@
 """对同版深研原件独立作答。保留分歧，研究意见不能替代成交条件。"""
 from datetime import datetime, timezone, timedelta
 
-from . import active_research, ai_relay, evo_store
+from . import active_research, ai_relay, evo_store, review_receipts
 from .lab.review import ROLES
 
 
-CHALLENGE = '''你是独立反方。只读本批 stocks 中各股原件，不借助外部信息，逐股找最强反证。
-行业不证明供需，标题不证明订单或回款，历史分钟不能代替正式收盘。只返回 JSON 对象，唯一字段 checks，
+CHALLENGE = active_research.REVIEW + '''
+先按以上要求独立给出完整研究，再站在反方逐股找最强反证。除上述字段外，在同一 JSON 对象中另加 checks。
 checks 是每只股票完整代码到对象的映射，不得遗漏。每项包含 verdict（只能填「保留观察」「存疑」「否决」）、
 against（带事实的反证）、invalidation（放弃条件）、refs（用到的该股原始字段名数组，如 ["minute"]，不含 profile）。'''
 BJ = timezone(timedelta(hours=8))
 
 
-def consult(packet, calls, save, ask=None):
+def consult(packet, calls, save, ask=None, *, screens=()):
     ask = ask or ai_relay.ask_decision
     stocks = packet['stocks']
     for name, role in ROLES.items():
         prompt = CHALLENGE if role == 'challenge' else active_research.REVIEW
-        call = calls[name] = dict(role=role, started_at=datetime.now(BJ).isoformat(), status='请求结果待核')
+        call = calls[name] = dict(role=role, started_at=datetime.now(BJ).isoformat(), status='请求结果待核',
+                                  packet_digest=evo_store.digest(packet))
         save()
         try:
             answer = ask(name, prompt, packet, receipt=call)
             call['answer'] = answer
-            if role == 'analyst':
-                active_research.validate_review(answer, stocks)
-            else:
+            active_research.validate_review(answer, stocks)
+            if role == 'challenge':
                 checks = answer['checks']
                 if not isinstance(checks, dict) or checks.keys() != stocks.keys():
                     raise ValueError('反方未覆盖全批')
@@ -42,20 +42,22 @@ def consult(packet, calls, save, ask=None):
             if isinstance(exc, ValueError) and str(exc).startswith('AI 中转 HTTP '):
                 call['http'] = str(exc).partition('HTTP ')[2][:3]
         save()
-    return combine(packet, calls)
+    return combine(packet, calls, screens=screens)
 
 
-def combine(packet, calls):
+def combine(packet, calls, *, screens=()):
     accepted = {k:v['answer'] for k,v in calls.items() if v['status']=='已答'}
     ranks = {k:{r['code']:dict(r, rank=i) for i,r in enumerate(a['ranked'],1)}
-             for k,a in accepted.items() if ROLES[k]=='analyst'}
+             for k,a in accepted.items() if 'ranked' in a}
     checks = accepted.get('Maple',{}).get('checks',{})
-    verified = (len(accepted)==3 and all(c.get('version') and c.get('actual_model') == c.get('returned') == c.get('model')
-                and c.get('trace',{}).get('response_sha256')
-                for c in calls.values()) and all(len({c.get(k) for c in calls.values() if c.get(k)})==3
-                for k in ('actual_model','response_id','context_id')))
-    status = ('研究失败' if not ranks else '缺答降级' if len(accepted)<3 else
-              '三方已答，身份或独立上下文待核' if not verified else '三方回执已核')
+    digest = evo_store.digest(packet)
+    issues = review_receipts.research_issues(calls, digest, screens)
+    complete = len(ranks)==3 and checks.keys()==packet['stocks'].keys()
+    if not complete:
+        issues.append('三路独立分析或反方逐股答卷不全')
+    verified = not issues
+    status = ('研究失败' if not ranks else '缺答降级' if not complete else
+              '三方已答，回执待核' if not verified else '三方回执已核')
     decisions, ranked, excluded = {}, [], {}
     for code in packet['stocks']:
         opinions = {k:r.get(code) or dict(reason=accepted[k]['excluded'][code]) for k,r in ranks.items()}
@@ -67,14 +69,14 @@ def combine(packet, calls):
             reason = '反方否决，仅保留研究记录'
         elif len(picks)<len(ranks):
             reason = '提名分歧，暂不采纳'
-        elif len(picks)<2 or not challenge:
+        elif not complete:
             reason = '缺答，仅保留观察'
         elif challenge['verdict']=='存疑':
             reason = '反方存疑，等待补证'
         elif max(p['low'] for p in picks)>min(p['high'] for p in picks):
             reason = '观察区间无交集，暂不采纳'
         else:
-            reason = '共同提名，取区间交集' + ('，独立身份待核' if not verified else '')
+            reason = '共同提名，取区间交集' + ('，回执待核' if not verified else '')
             ranked.append(dict(code=code, low=max(p['low'] for p in picks), high=min(p['high'] for p in picks),
                                reason='；'.join(p['reason'] for p in picks), against=challenge['against'],
                                invalidation='；'.join(p['invalidation'] for p in [*picks,challenge]),
@@ -85,9 +87,11 @@ def combine(packet, calls):
     ranked.sort(key=lambda r:r['rank_sum'])
     for row in ranked:
         del excluded[row['code']]
-    panel = dict(version=packet['version'], cutoff=packet['cutoff'], digest=evo_store.digest(packet),
+    costs = [c.get('cost_fen') for c in calls.values()]
+    cost = sum(costs) if len(costs)==3 and all(type(v) is int and v>=0 for v in costs) else None
+    panel = dict(version=packet['version'], cutoff=packet['cutoff'], digest=digest, issues=issues, cost_fen=cost,
                  status=status, verified=verified, decisions=decisions, calls=calls)
     panel['id'] = evo_store.digest(panel)
     empty = ('无合适机会' if verified and all(accepted[k].get('empty')=='无合适机会' for k in ranks) else '缺资料')
-    return panel, dict(reason=status+'。双研究按名次之和排序，反方存疑或否决不纳入。', ranked=ranked,
+    return panel, dict(reason=status+'。三路共同提名按名次之和排序，反方存疑或否决不纳入。', ranked=ranked,
                        excluded=excluded, empty=empty)

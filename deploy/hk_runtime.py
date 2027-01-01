@@ -462,7 +462,7 @@ def close_scan(source, at, *, after_feed, research):
         scan = json.loads(receipt.read_bytes())
     else:
         batch = finance_packet.closing_feed(day, NOW.replace(second=0, microsecond=0), at) if after_feed else None
-        local = scout.build(day,query_industry=False)
+        local = scout.build(day,query_industry=False,industry_at=at if after_feed else None)
         if local.get('universe'):
             local = finance_packet.bind(local, at, feed=batch)
         scan = dict(local,at=at.isoformat(),ready=bool(local.get('universe')))
@@ -541,12 +541,15 @@ def run(mode, args=()):
         core = (FORMAL/'core_only_enabled').is_file()
         plan = observer.schedule(NOW,formal=True,core=core)
         extra = set()
+        unified = (FORMAL/'unified_enabled').is_file()
         if core and (FORMAL/'independent_enabled').is_file():
             os.environ['ASHARE_HOME'] = str(FORMAL)
-            additions = observer.independent_plan(NOW,FORMAL)
+            additions = observer.independent_plan(NOW,FORMAL,required=unified)
             plan.update(additions)
             extra.update(additions)
             extra.add('resources')
+            if unified:
+                extra.update(('wealth','switches','health'))
         records = hk_probe.snapshot(plan,lambda: current_home(operational=True))
         checks = observer.assess(NOW,plan,records)
         # 本机自检不能证明外部连通性或校时。
@@ -554,6 +557,10 @@ def run(mode, args=()):
             checks.pop(key,None)
         folder = FORMAL/'data/automation'/str(NOW.date())
         details = {}
+        if unified and '26' in plan:
+            absent = [k for k in hk_probe.UNIFIED_SWITCHES if not (FORMAL/f'{k}_enabled').is_file()]
+            checks['switches'] = not absent
+            details['switches'] = '未开启：'+'、'.join(absent) if absent else '必要开关已核'
         if checks.get('runtime') and NOW.hour >= 16 and '03' in plan:
             from deploy import hk_recovery
             try:
@@ -566,8 +573,21 @@ def run(mode, args=()):
             except Exception as exc:
                 checks['quality'] = False
                 details['quality'] = type(exc).__name__
+        health = None
+        if 'switches' in checks and NOW.strftime('%H:%M') in ('22:35','23:50'):
+            from ashare import day_health
+            try:
+                health = day_health.inspect(NOW,plan,records,checks)
+            except Exception as exc:
+                health = dict(status='原件复核中断',missing=[type(exc).__name__])
+            checks['health'] = not health['missing']
+            details['health'] = health['status']+'：'+'、'.join(health['missing']) if health['missing'] else health['status']
+            if '策略进化' in health['missing']:
+                details['health'] += '。'+health['strategy']['策略进化']
         events = observer.record(folder/'incidents.json',NOW,checks,core=core,extra=extra)
         result = dict(at=NOW.isoformat(),checks={observer.LABELS[k]:v for k,v in checks.items()},plan=plan,details=details,events=events)
+        if health is not None:
+            result['health'] = health
         (folder/f'{NOW:%H%M}-inspect.json').write_text(json.dumps(result,ensure_ascii=False),encoding='utf8')
         print(result['at'],[name for name,ok in result['checks'].items() if not ok])
         if (FORMAL/'notify_enabled').is_file() and (FORMAL/'formal_enabled').is_file():
@@ -595,6 +615,12 @@ def run(mode, args=()):
             raise RuntimeError('未开启统一版交易日研究')
         from ashare import exchange_calendar, paths, session_review
         if exchange_calendar.is_session(NOW.date()) and not paths.paused(NOW.date()):
+            if '09:15' <= NOW.strftime('%H:%M') <= '09:25':
+                # 整分启动时腾讯五档多为上分钟，沿用固定行情采样秒数，每档仍只取一次。
+                from ashare.minute import SAMPLE_SECOND
+                delay = (NOW.replace(second=SAMPLE_SECOND,microsecond=0)-datetime.now(NOW.tzinfo)).total_seconds()
+                if delay > 0:
+                    time.sleep(delay)
             session_review.collect(NOW)
         return
     if mode=='million':
@@ -632,8 +658,28 @@ def run(mode, args=()):
         from ashare import exchange_calendar, paths
         if NOW.strftime('%H:%M') != '20:15' or exchange_calendar.is_session(NOW.date()) is not True or paths.paused(NOW.date()):
             return
-        return close_scan(source, NOW, after_feed=False,
-                          research=not pulse and million and (source/'million_relay_enabled').is_file())
+        day = str(NOW.date())
+        folder = source/'data/automation'/day
+        early = folder/'2015-scout-local.json'
+        fresh = not early.exists()
+        close_scan(source, NOW, after_feed=False,
+                   research=not pulse and million and (source/'million_relay_enabled').is_file())
+        if pulse and fresh and json.loads(early.read_bytes()).get('market_sha256'):
+            # 12 分钟的既有任务内串行限时，各源失败只影响末版对应字段。
+            results = {}
+            for task, seconds in [('industry',60), ('links',165), ('commodities',30), ('context',180), ('notice',105)]:
+                try:
+                    proc = subprocess.run([sys.executable,'-B','-m','ashare.finance_collect',day,task],
+                                          cwd=ROOT/'app',timeout=seconds,stderr=subprocess.DEVNULL)
+                    results[task] = proc.returncode
+                except subprocess.TimeoutExpired:
+                    results[task] = 124
+                except OSError as exc:
+                    results[task] = type(exc).__name__
+                print(day, '公开资料补采', task, results[task], flush=True)
+            from ashare import evo_store
+            evo_store.seal(folder/'2015-finance.json', dict(day=day, steps=results, finished=datetime.now(NOW.tzinfo).isoformat()))
+        return
     if mode=='preopen':
         import fcntl
         sys.path.insert(0,str(PRE))
@@ -659,7 +705,9 @@ def run(mode, args=()):
                 pre.main('morning',deliver=send_brief)
         return
     if mode=='wealth':
-        subprocess.run([sys.executable,'-B',str(ROOT/'hk_wealth.py'),'live'],check=True,timeout=600)
+        with (ROOT/'wealth.log').open('ab') as log:
+            subprocess.run([sys.executable,'-B',str(ROOT/'hk_wealth.py'),'live'],check=True,timeout=600,
+                           stdout=log,stderr=subprocess.STDOUT)
         return
     os.environ['PATH'] = str(ROOT/'bin')+os.pathsep+os.environ['PATH']
     os.environ.update(GIT_AUTHOR_NAME='AI-UMA Hong Kong', GIT_COMMITTER_NAME='AI-UMA Hong Kong',
@@ -694,8 +742,18 @@ def run(mode, args=()):
             from ashare import paths
             at = datetime.now(NOW.tzinfo)
             if not paths.paused(NOW.date()) and at < NOW.replace(hour=21,minute=45,second=0,microsecond=0):
-                close_scan(source, at, after_feed=True,
-                           research=million and (source/'million_relay_enabled').is_file())
+                try:
+                    close_scan(source, at, after_feed=True,
+                               research=million and (source/'million_relay_enabled').is_file())
+                finally:
+                    finished = datetime.now(NOW.tzinfo)
+                    if ((source/'data/automation'/str(at.date())/'2045-scout-local.json').is_file()
+                            and finished.date()==at.date()):
+                        from deploy import hk_recovery
+                        try:
+                            hk_recovery.sync_close(finished)
+                        except Exception as exc:
+                            print('末版财富同步待接续',type(exc).__name__,flush=True)
         if 'window' in jobs and not codes[jobs.index('window')] and NOW.strftime('%H:%M') == '09:28':
             # 竞价补采完成后先锁名单，独立进程使用财富树；失败不以午后账户补写。
             subprocess.run([sys.executable,'-B',str(ROOT/'hk_wealth.py'),'freeze'],check=True,timeout=85)

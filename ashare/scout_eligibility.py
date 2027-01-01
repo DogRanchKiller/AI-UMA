@@ -3,7 +3,8 @@
 strategy 文件.json  逐策略追加凭证。id 为小写英文数字和连字符，name、revision、group、
 status（active/limited/paused/retired）、reason 必填。active 还需 owner、expires（含时区）、
 criteria、history/holdout/forward（各含 start、end、n、passed、report）、stress 和 review
-（各含 passed、report，review 另含 reviewer）。报告记载实际依据，样本期按日先后不重叠。
+（各含 passed、report，review 另含 reviewer）。统一版 revision 是进化版本，criteria 和 report
+必须是登记标准与对应原件的摘要，详见 docs/模块.md。样本期按日先后不重叠。
 prepare 日 版本 代码 id  取最新凭证、双回执、目标日盘口摘要，输出待填写的整批计划 JSON。
 plan 文件.json  填好并合并同版本各股 plans 后整批追加，空 plans 撤回。以最新一批为准。
 rank 为综合顺位，price/stop 为分，fee 为含滑点每手总费用分，until 为带时区截止。
@@ -14,12 +15,15 @@ import argparse
 import json
 import math
 import re
+from hashlib import sha256
+from unicodedata import normalize
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
-from . import board, paths, scout_archive as store
+from . import board, evo_governance, paths
+from .evo_store import BJ
 
-BAD = (*store.BAD, OverflowError, RecursionError)
+BAD = (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, RecursionError)
 
 
 class _Blocked(ValueError):
@@ -50,7 +54,7 @@ def _text(row, *keys):
 def _time(value):
     at = datetime.fromisoformat(value)
     _require(at.tzinfo is not None, '时间缺时区')
-    return at.astimezone(store.BJ)
+    return at.astimezone(BJ)
 
 
 def _unique(pairs):
@@ -68,7 +72,7 @@ def _latest(folder, kind, now, *, replay=False):
         at = _time(record['at'])
         if replay and at > now:
             continue
-        _require(file.stem == store._digest(raw) and record['schema'] == 1 and at <= now,
+        _require(file.stem == sha256(raw).hexdigest() and record['schema'] == 1 and at <= now,
                  f'{kind}摘要、格式或时点待核')
         _require(at not in seen, f'{kind}同一时点记录冲突')
         seen.add(at)
@@ -90,12 +94,13 @@ def _plan_dir(data):
     return paths.DATA / 'scout-eligibility' / 'plans' / data['day'] / data['version']
 
 
-def _validate_strategy(s, at):
+def _validate_strategy(s, at, *, data=None, as_of=None):
     _require(_text(s, 'name', 'revision', 'group', 'reason') and
              s['status'] in ('active', 'paused', 'limited', 'retired'), '策略信息或状态待核')
     if s['status'] != 'active':
         return
     _require(_text(s, 'owner', 'criteria') and at < _time(s['expires']), '缺事前标准、负责人或凭证已过期')
+    gates = evo_governance.criteria()
     end = date.min
     for field, title in [('history', '历史验证'), ('holdout', '独立样本'), ('forward', '前向模拟'),
                          ('stress', '压力测试'), ('review', '独立审核')]:
@@ -104,14 +109,19 @@ def _validate_strategy(s, at):
                  f'{title}缺报告或未通过')
         if field in ('history', 'holdout', 'forward'):
             start, finish = date.fromisoformat(step['start']), date.fromisoformat(step['end'])
-            _require(end < start <= finish < at.date() and type(step['n']) is int and step['n'] > 0,
+            _require(end < start <= finish < at.date() and type(step['n']) is int and step['n'] >= gates[field+'_n'],
                      f'{title}样本数、日期或独立性待核')
             end = finish
     _require(_text(s['review'], 'reviewer') and
-             s['review']['reviewer'].strip().casefold() != s['owner'].strip().casefold(), '策略审核不独立')
+             normalize('NFKC', s['review']['reviewer']).strip().casefold() !=
+             normalize('NFKC', s['owner']).strip().casefold(), '策略审核不独立')
+    if data is not None or (paths.DATA.parent/'unified_enabled').is_file() or (paths.HOME/'unified_enabled').is_file():
+        from . import strategy_admission
+        strategy_admission.verify(s, at, data if data is not None else paths.DATA, as_of=as_of)
 
 
 def _receipts(data, result, code):
+    from . import scout_archive as store
     packet = store.packet(data, code)
     _require(not packet['gaps'], '、'.join(packet['gaps']))
     state = result['states'].get(code, {})
@@ -164,7 +174,7 @@ def _quote(data, code, slot, now):
              f'{hm} 行情缺失、异常或与封存冲突')
     _original(snap)
     _original(row)
-    quoted = datetime.strptime(row['quote_at'], '%Y%m%d%H%M%S').replace(tzinfo=store.BJ)
+    quoted = datetime.strptime(row['quote_at'], '%Y%m%d%H%M%S').replace(tzinfo=BJ)
     received = _time(row['collected_at'])
     _require(slot <= quoted <= received <= now and received < slot + timedelta(minutes=1), f'{hm} 报价时点不符')
     for k in ('volume', 'amount', 'ask_volume', 'preclose', 'price', 'ask', 'limit_up'):
@@ -175,7 +185,7 @@ def _quote(data, code, slot, now):
     low = board.limit_down(close)
     _require(row['ask_volume'] >= 1 and all(low <= row[k] <= row['limit_up'] and
              round(row[k], 2) == row[k] for k in ('price', 'ask')), f'{hm} 价格越界或卖一不足一手')
-    return store._digest(raw), round(row['ask'] * 100), round(row['price'] * 100)
+    return sha256(raw).hexdigest(), round(row['ask'] * 100), round(row['price'] * 100)
 
 
 def _window(now):
@@ -205,7 +215,7 @@ def _marks(data, slot, now):
         try:
             _original(row)
             price = row['price']
-            quoted = datetime.strptime(row['quote_at'], '%Y%m%d%H%M%S').replace(tzinfo=store.BJ)
+            quoted = datetime.strptime(row['quote_at'], '%Y%m%d%H%M%S').replace(tzinfo=BJ)
             received = _time(row['collected_at'])
             if (board.is_main(code) and row['issues'] == [] and not row.get('error')
                     and slot <= quoted <= received <= now and received < slot + timedelta(minutes=1)
@@ -268,6 +278,7 @@ def _eligible(data, result, through, now):
 
 def evaluate(data, result, through):
     """只接受 scout_archive.load 和 results 的原始结果。仅 reasons 为空的计划可参评。"""
+    from . import scout_archive as store
     now = store._now()
     try:
         _require_research()
@@ -296,6 +307,7 @@ def evaluate(data, result, through):
 
 
 def prepare(day, version, code, key):
+    from . import scout_archive as store
     _require_research()
     data = store.load(day, version)
     now = store._now()
@@ -312,6 +324,7 @@ def prepare(day, version, code, key):
 
 def record(kind, payload):
     """手动录入，不接受自填的录入时点。只追加，不覆盖历史版本。"""
+    from . import scout_archive as store
     _require_research()
     _original(payload)
     now = store._now()
@@ -337,6 +350,7 @@ def record(kind, payload):
 
 
 if __name__ == '__main__':
+    from . import scout_archive as store
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     actions = parser.add_subparsers(dest='kind', required=True)
     for kind in ('strategy', 'plan'):

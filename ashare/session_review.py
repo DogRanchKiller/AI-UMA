@@ -51,10 +51,22 @@ def _base(root, now):
                  or (plan.get('finished_at') or plan.get('reviewed_at') or plan.get('at',''))[:10]!=prior):
         plan = {}
     book = _read(root/'ai_million/account.json')
-    plans = {r['code']:r['plan'] for r in plan.get('reports',[]) if plan['status']=='已有预案'}
-    ranked = plan.get('study',{}).get('ranked',[])
+    review_issue = ''
+    reports = plan.get('reports',[]) if plan.get('status')=='已有预案' else []
+    unified = (root.parent/'unified_enabled').is_file()
+    if unified:
+        from . import close_proof
+        if plan.get('status') in ('已有预案','主动空仓'):
+            review_issue, reports = close_proof.reviewed_reports(root,plan)
+        elif plan:
+            review_issue = plan['status']
+        else:
+            review_issue = close_proof.study_failure(root,prior,now)
+    plans = {r['code']:r['plan'] for r in reports}
+    ranked = [] if review_issue else plan.get('study',{}).get('ranked',[])
     return dict(prior=prior, universe=universe, plans=plans, held=list(book.get('positions',{})),
-                plan=plan.get('status','缺事前预案'), ranked=ranked,
+                plan='缺资料' if review_issue and not plans and plan.get('status') in ('主动空仓','已有预案') else plan.get('status','缺事前预案'),
+                ranked=ranked, audit=review_issue, formal=[r['code'] for r in ranked] if unified else None,
                 version=scan.get('finance_version'), decision=plan.get('packet',{}).get('decision',{}).get('id'))
 
 
@@ -143,11 +155,13 @@ def collect(now):
     if '09:15'<=hm<='09:25':
         from . import board
         codes = [c for c in focus if board.is_main(c)]
+        batch['requested'] = codes
         batch['books'] = {}
         try:
             for row in link_auction.collect_five(day,codes) if codes else []:
                 stamp = link_auction._clock(row,book=True)
-                if stamp[:5]==hm and stamp<=datetime.now(BJ).strftime('%H:%M:%S'):
+                received = datetime.now(BJ)
+                if stamp[:5]==hm and received.date()==now.date() and stamp<=received.strftime('%H:%M:%S'):
                     batch['books'][row['code']] = link_auction._book(row,stamp)
         except (OSError,ValueError,RuntimeError):
             batch['gaps'].append('竞价五档待核')
@@ -158,12 +172,24 @@ def collect(now):
             public_news = dict(batch, notices={c:docs for c,docs in batch['notices'].items() if c in public})
             batch['study'] = _morning(base,public_news,public,now,ask)
         else:
+            batch['flow_source'] = '新浪'
             try:
-                frame = sources.sina_flow().dropna()
-                batch['flow'] = {q.code:[q.flow_close,q.flow_amount,q.net_main] for q in frame.itertuples()
-                                 if q.code in base['universe'] and abs(q.net_main)<=q.flow_amount}
+                frame = sources.sina_flow()
+                batch['flow'], batch['rejected'] = {}, {}
+                for q in frame.itertuples():
+                    if q.code not in base['universe']:
+                        continue
+                    values = [q.flow_close,q.flow_amount,q.net_main]
+                    if not all(map(math.isfinite,values)):
+                        batch['rejected'][q.code] = '资金字段缺失或同源冲突'
+                    elif q.flow_close<=0 or q.flow_amount<=0 or abs(q.net_main)>q.flow_amount:
+                        batch['rejected'][q.code] = '资金价额异常'
+                    else:
+                        batch['flow'][q.code] = values
             except (OSError,ValueError,RuntimeError):
                 batch['gaps'].append('新浪资金待核')
+    elif hm in ('11:36','11:44'):
+        batch['noon'] = _noon(root/'daily'/day,datetime.now(BJ))
     at = datetime.now(BJ)
     batch['at'] = at.isoformat()
     evo_store.seal(file,batch)
@@ -171,16 +197,65 @@ def collect(now):
         run(at)
 
 
+def _noon(daily, now):
+    """午间多次补采会覆盖 CSV。按回执留存当时可见的那一版。"""
+    from . import flow_audit, link_history
+    try:
+        meta = _read(daily/'midday.receipt.json')
+        at = link_history._instant(meta['received'])
+        if str(at.date())!=daily.name or at>now or at.strftime('%H:%M')<'11:30':
+            return dict(issue='午间资金时点待核')
+        batch = flow_audit.batch(daily,True,0)
+        if batch.issue or meta['source']!=batch.label:
+            return dict(issue=batch.issue or '午间资金口径不符')
+        link_history._raw(daily/'midday.csv',meta['sha256'])
+        rows = {r.Index:[r.pct,r.amount,r.net_main] for r in batch.rows.itertuples()
+                if all(map(math.isfinite,(r.pct,r.amount,r.net_main)))}
+        return dict(source=batch.source,at=at.isoformat(),digest=meta['sha256'],rows=rows)
+    except link_history.BAD:
+        return dict(issue='午间资金回执或原件待核')
+
+
+def _minute_quotes(directory, slot, now):
+    from . import minute, radar
+    prices, conflicts, tiers = {}, set(), {}
+    plan, base = _read(directory/'plan.json'), _read(directory/'radar-base.json')
+    for kind in ('slots','radar'):
+        rows = radar._rows(directory,kind,slot) or {}
+        expected = set(rows)
+        if kind=='slots' and plan.get('day')==directory.name and not plan.get('reconstructed') and (
+                rows or not base or slot in minute.SLOTS and minute.SLOTS.index(slot)>=base['start']):
+            expected = set(plan['codes'])
+        if kind=='radar' and base.get('day')==directory.name and slot in minute.SLOTS:
+            expected = set(radar.rotation(base,minute.SLOTS.index(slot)))
+        tiers[kind] = expected
+        for c,q in rows.items():
+            if (radar._issue(q,directory.name,slot,None) or q.get('stale') or q.get('suspended')
+                    or datetime.fromisoformat(q['collected_at'])>now or not q.get('preclose')):
+                continue
+            if q.get('conflict') or c in prices and any(prices[c][k]!=q[k] for k in ('price','amount','preclose')):
+                conflicts.add(c)
+                prices.pop(c,None)
+            elif c in expected and c not in prices and c not in conflicts:
+                prices[c] = dict(price=q['price'],pct=round((q['price']/q['preclose']-1)*100,2),
+                                 amount=q['amount'],preclose=q['preclose'],quote_at=q['quote_at'],tier=kind,
+                                 received=q['collected_at'],locked=q.get('limit_up')==q['price'] and not q.get('ask'))
+    return prices, tiers, conflicts
+
+
 def _inputs(folder, now):
-    from . import radar, sources, flow_audit
+    from . import board, investment, sources
     day, hm = folder.name, now.strftime('%H:%M')
     books, notices, gaps = defaultdict(list), defaultdict(list), []
-    morning, funds, prices, refs = {}, [], {}, {}
+    morning, funds, prices, refs = {}, {}, {}, {}
+    tiers, conflicts, noon = {}, set(), {}
     for path in sorted((folder/'inputs').glob('????.json')):
         if path.stem > now.strftime('%H%M'):
             continue
         data = _read(path)
-        if data['day']!=day or datetime.fromisoformat(data['at'])>now:
+        at = investment._instant(data.get('at'))
+        if (not at or at.utcoffset()!=BJ.utcoffset(None) or data['day']!=day or str(at.date())!=day
+                or at>now or path.stem>at.strftime('%H%M') or data.get('slot',path.stem).replace(':','')!=path.stem):
             continue
         refs[path.stem] = evo_store.digest(data)
         if 'study' in data:
@@ -190,60 +265,115 @@ def _inputs(folder, now):
             for doc in docs:
                 if doc['day']<=day and doc['url'] not in [n['url'] for n in notices[c]]:
                     notices[c].append(dict(doc,seen=data['at']))
+        if 'books' in data and path.stem==now.strftime('%H%M'):
+            tiers['auction'] = set(data.get('requested',data['books']))
         for c,b in data.get('books',{}).items():
-            books[c].append([b['time'],b['bid'][0][0],b['ask'][0][0],b['imbalance']])
-        if data.get('flow'):
-            funds.append(data)
+            if (b['time'][:5].replace(':','')==path.stem and '0915'<=path.stem<='0925'
+                    and b['time']<=at.strftime('%H:%M:%S') and b.get('source','腾讯')=='腾讯'):
+                books[c].append([b['time'],b['bid'][0][0],b['ask'][0][0],b['imbalance']])
+        if 'flow' in data or '新浪资金待核' in data.get('gaps',[]):
+            funds = data
+        if 'noon' in data:
+            noon = data['noon']
     daily = paths.DATA/'daily'/day
     if '09:26'<=hm<'09:30':
-        frame = sources.saved_table(daily/'auction.csv')
-        if frame is not None and datetime.fromtimestamp((daily/'auction.csv').stat().st_mtime,BJ)<=now:
-            prices = {q.code:dict(price=q.close,pct=q.pct) for q in frame.itertuples() if q.close>0 and math.isfinite(q.pct)}
+        file = daily/'auction.csv'
+        frame = sources.saved_table(file)
+        if frame is not None:
+            at = datetime.fromtimestamp(file.stat().st_mtime,BJ)
+            if now.replace(hour=9,minute=25,second=0,microsecond=0)<=at<=now:
+                prices = {q.code:dict(price=q.close,pct=q.pct,tier='auction',received=at.isoformat())
+                          for q in frame.itertuples() if board.tradable_name(q.name) and q.close>0 and math.isfinite(q.pct)}
+                tiers['auction'] = set(frame.code)
     if hm>='09:30':
         directory = paths.DATA/'minute'/day
         slot = '11:30' if '11:30'<=hm<'13:00' else hm
-        for kind in ('radar','slots'):
-            rows = radar._rows(directory,kind,slot) or {}
-            for c,q in rows.items():
-                if (radar._issue(q,day,slot,None) or q.get('stale') or q.get('conflict') or q.get('suspended')
-                        or datetime.fromisoformat(q['collected_at'])>now or not q.get('preclose')):
-                    prices.pop(c,None)
-                    continue
-                prices[c] = dict(price=q['price'],pct=round((q['price']/q['preclose']-1)*100,2),
-                                 amount=q['amount'],quote_at=q['quote_at'],locked=q.get('limit_up')==q['price'] and not q.get('ask'))
-    flow, source, flow_at = {}, None, None
-    if '11:35'<=hm<'13:00' and (daily/'midday.csv').is_file():
-        at = datetime.fromtimestamp((daily/'midday.csv').stat().st_mtime,BJ)
-        if at<=now:
-            noon = flow_audit.batch(daily,True,0)
-            if not noon.issue:
-                flow,source,flow_at = noon.rows.net_main.dropna().to_dict(),noon.source,at.isoformat()
-    if not flow and funds and now-datetime.fromisoformat(funds[-1]['at'])<=timedelta(minutes=5):
-        data = funds[-1]
-        source,flow_at = '新浪',data['at']
-        for c,q in prices.items():
-            if c in data['flow'] and q.get('amount'):
-                price,amount,net = data['flow'][c]
-                if .90<=amount/q['amount']<=1.02 and abs(price/q['price']-1)<.02:
-                    flow[c] = net
+        prices,tiers,conflicts = _minute_quotes(directory,slot,now)
+    flow, source, flow_at, rows, rejected = {}, None, None, {}, {}
+    status = '未到盘中' if hm<'09:30' else '未收到'
+    midday = '11:35'<=hm<'13:00'
+    if midday:
+        noon = noon or _noon(daily,now)
+        if noon.get('issue'):
+            gaps.append(noon['issue'])
+        elif datetime.fromisoformat(noon['at'])<=now:
+            source,flow_at,rows = noon['source'],noon['at'],noon['rows']
+            refs['midday'] = noon['digest']
+            status = '午间快照'
+    elif funds and hm>='09:30':
+        source,flow_at = funds.get('flow_source','新浪'),funds['at']
+        if source!='新浪':
+            status = '资金口径不符'
+        elif now-datetime.fromisoformat(flow_at)>timedelta(minutes=5):
+            status = '已过期'
+        else:
+            rows,rejected = funds.get('flow',{}),funds.get('rejected',{})
+            status = '当档快照' if rows else '本批缺数'
+    issues = {}
+    for c,q in prices.items():
+        if c not in rows:
+            if c in rejected:
+                issues[c] = rejected[c]
+            continue
+        price,amount,net = rows[c]
+        if not all(type(v) in (int,float) and math.isfinite(v) for v in (price,amount,net)):
+            issues[c] = '资金字段缺失'
+            continue
+        matched = abs(price-q['pct'])<2 if midday else abs(price/q['price']-1)<.02
+        if (not matched or not .90<=amount/q['amount']<=1.02 or abs(net)>min(amount,q['amount'])):
+            issues[c] = '资金与行情价额冲突'
+        else:
+            flow[c] = net
     return dict(study=morning, quotes=prices, flow=flow, source=source, flow_at=flow_at, books=books,
+                tiers=tiers, conflicts=conflicts, flow_issues=issues, flow_status=status, flow_rows=len(rows),
                 notices=notices, gaps=list(dict.fromkeys(gaps)), refs=refs)
+
+
+def _coverage(inputs, focus, held, hm):
+    quotes, flow = inputs['quotes'], inputs['flow']
+    visible = set(quotes)
+    if '09:15'<=hm<'09:26':
+        visible = {c for c,path in inputs['books'].items() if path[-1][0][:5]==hm}
+    layers = {}
+    for name,codes in {**inputs['tiers'],'focus':set(focus),'held':set(held)}.items():
+        seen = codes & visible
+        if name in ('slots','radar'):
+            seen = {c for c in seen if quotes[c]['tier']==name}
+        matched = seen & flow.keys()
+        layers[name] = dict(expected=len(codes),quoted=len(seen),comparable=len(matched),
+                            zero=sum(flow[c]==0 for c in matched),quote_conflicts=len(codes & inputs['conflicts']),
+                            flow_issues=len(seen & inputs['flow_issues'].keys()))
+    return layers
+
+
+def phase_at(hm):
+    return ('盘前' if hm<'09:15' else '可撤竞价' if hm<'09:20' else '不可撤竞价' if hm<'09:25'
+             else '竞价揭晓' if hm<'09:30' else '上午' if hm<'11:30' else '午间' if hm<'13:00'
+             else '下午' if hm<'14:25' else '尾盘' if hm<'15:00' else '收盘')
 
 
 def evaluate(base, inputs, previous, now):
     hm = now.strftime('%H:%M')
-    phase = ('盘前' if hm<'09:15' else '可撤竞价' if hm<'09:20' else '不可撤竞价' if hm<'09:25'
-             else '竞价揭晓' if hm<'09:30' else '上午' if hm<'11:30' else '午间' if hm<'13:00'
-             else '下午' if hm<'14:25' else '尾盘' if hm<'15:00' else '收盘')
+    phase = phase_at(hm)
     study, universe, plans = inputs['study'], base['universe'], base['plans']
     ranks = {r['code']:r for r in [*study.get('ranked',[]),*base['ranked']]}
     focus = list(dict.fromkeys([*ranks,*plans,*base['held']]))
     quotes, flow = inputs['quotes'], inputs['flow']
+    formal = base.get('formal')
+    layers = _coverage(inputs,focus,base['held'],hm)
     old = previous.get('watch',{})
     watch, eligible, blocked, sectors = {}, [], {}, defaultdict(list)
     gaps = inputs['gaps'].copy()
+    if base.get('audit'):
+        gaps.append(base['audit'])
     if hm>='09:30' and not flow:
-        gaps.append('当档缺可比资金')
+        gaps.append('当档缺可比资金：'+inputs['flow_status'])
+    if inputs['flow_issues']:
+        gaps.append(f"{len(inputs['flow_issues'])} 只资金字段或价额待核")
+    if inputs['conflicts']:
+        gaps.append(f"{len(inputs['conflicts'])} 只报价冲突")
+    if '09:15'<=hm<'09:26' and not layers.get('auction',{}).get('quoted'):
+        gaps.append('缺当档竞价盘口')
     if hm>='09:26' and not quotes:
         gaps.append('缺当档报价')
     for c,v in universe.items():
@@ -254,6 +384,8 @@ def evaluate(base, inputs, previous, now):
             continue
         p, q, r, prior = plans.get(c,{}), quotes.get(c,{}), ranks.get(c,{}), old.get(c,{})
         issue = []
+        opening = p.get('action') in ('买入','加仓')
+        qualified = c in focus and (formal is None or c in formal)
         net = flow.get(c)
         before = prior.get('last_net') if prior.get('source')==inputs['source'] else None
         if inputs['notices'].get(c):
@@ -264,57 +396,84 @@ def evaluate(base, inputs, previous, now):
             issue.append('资金净流出')
         if p.get('until') and datetime.fromisoformat(p['until'])<=now:
             issue.append('预案已过期')
-        if hm>='15:00' and not p:
+        if hm>='15:00':
             issue.append('当日观察已结束')
         path = inputs['books'].get(c,[])
+        recheck = prior.get('recheck')
         if '09:15'<=hm<'09:26':
-            if not path or path[-1][0][:5]!=hm:
+            if not path or path[-1][0][:5]!=hm or not path[-1][1]:
                 issue.append('缺当档竞价')
-            elif path[-1][1] and path[-1][1]<max(t[1] for t in path):
+            elif path[-1][1]<max(t[1] for t in path):
                 issue.append('竞价买一回落')
+                recheck = '竞价买一回落'
         if hm>='09:26' and not q:
-            issue.append('报价过期或缺失')
+            issue.append('报价冲突' if c in inputs['conflicts'] else '报价过期或缺失')
         if q and (p or r):
             price = round(q['price']*100)
             limits = p or r
             if q.get('locked') or price>limits['high']:
                 issue.append('已错过，等待重新确认')
+                recheck = '已错过'
             elif price<limits['low']:
                 issue.append('低于观察区间')
-            elif prior.get('missed'):
+                recheck = '低于观察区间'
+            elif prior.get('missed') or recheck:
                 issue.append('回到区间，需二次复核')
+        elif recheck and not issue:
+            issue.append(recheck+'，需二次复核')
+        if hm>='09:30' and c in focus and q:
+            if q['tier']!='slots':
+                issue.append('仅有轮巡报价')
+            if net is None:
+                issue.append(inputs['flow_issues'].get(c,'缺可比资金：'+inputs['flow_status']))
         if c in focus:
             watch[c] = dict(issues=issue, price=q.get('price'), quote_at=q.get('quote_at'), net=net,
+                            received=q.get('received'),tier=q.get('tier'),qualified=qualified,recheck=recheck,
+                            flow_at=inputs['flow_at'] if net is not None else None,
                             last_net=net if net is not None else prior.get('last_net'),
+                            last_flow_at=inputs['flow_at'] if net is not None else prior.get('last_flow_at'),
                             source=inputs['source'] if net is not None else prior.get('source'),
                             missed=prior.get('missed',False) or any('已错过' in x for x in issue),
                             auction=path, notices=inputs['notices'].get(c,[]))
-            if p.get('action') in ('买入','加仓') and issue:
-                blocked[c] = issue
+            if opening and (issue or not qualified):
+                blocked[c] = issue if qualified else [*issue,'新增仓位缺正式候选资格']
         if issue or c in base['held'] or p and p.get('action') not in ('买入','加仓'):
             continue
-        if c not in focus and (not net or net<=0 or q['pct']<=0 or q.get('locked')):
+        if c not in focus and (net is None or net<=0 or q['pct']<=0 or q.get('locked')):
             continue
         info = universe.get(c,{})
         eligible.append(dict(code=c,name=info.get('name'),industry=info.get('industry'),net=net,
+                             qualified=qualified,tier=q.get('tier'),
                              price=q.get('price'),pct=q.get('pct'),origin='AI 研究' if r else '事前预案' if p else '轮巡待研究',
-                             reason=r.get('reason') or p.get('reason') or '当档上涨且资金净流入，需独立研究',
+                             reason=r.get('reason') or p.get('reason') or ('观察依据待核' if c in focus else '当档上涨且资金净流入，需独立研究'),
                              invalidation=r.get('invalidation') or p.get('invalidation') or '价格或资金转弱即退出观察'))
-    if hm>='09:26':
-        eligible.sort(key=lambda x:(x['code'] not in focus, x['net'] is None, -(x['net'] or 0),-(x['pct'] or 0)))
-    first = eligible[0]['code'] if eligible else None
+    def priority(row):
+        c = row['code']
+        if hm<'09:26':
+            return (not row['qualified'],ranks.get(c,{}).get('rank_sum',focus.index(c)))
+        return (not row['qualified'], c not in focus,row['net'] is None,-(row['net'] or 0),-(row['pct'] or 0))
+    eligible.sort(key=priority)
+    first = None
+    if eligible and eligible[0]['qualified']:
+        if len(eligible)>1 and priority(eligible[0])==priority(eligible[1]):
+            gaps.append('首位并列，暂缺唯一首选')
+        else:
+            first = eligible[0]['code']
     prior = previous.get('first') if previous else next((c for c,p in plans.items() if p['action'] in ('买入','加仓')),None)
     change = previous.get('change')
     if prior!=first:
+        reason = '、'.join(watch.get(prior,{}).get('issues',[]))
+        if not reason and not first:
+            reason = '首位并列' if eligible and eligible[0]['qualified'] else '无合格首选'
         change = dict(at=hm, previous=prior, current=first,
-                      reason='、'.join(watch.get(prior,{}).get('issues',[])) or ('重新比较资金和涨幅' if prior else '首选出现'))
+                      reason=reason or ('重新比较资金和涨幅' if prior else '首选出现'))
     holdings = {}
     for c in base['held']:
         item, p = watch[c],plans.get(c,{})
-        if item['issues']:
-            action = '复核保护条件'
-        elif p.get('action') in ('减仓','卖出','清仓') and hm>='09:30':
+        if p.get('action') in ('减仓','卖出','清仓') and hm>='09:30' and item['price'] is not None:
             action = '核对原'+p['action']+'条件'
+        elif item['issues']:
+            action = '复核保护条件'
         else:
             action = '继续跟踪'
         holdings[c] = dict(action=action, prior=old.get(c,{}).get('price'),price=item['price'],issues=item['issues'])
@@ -324,6 +483,8 @@ def evaluate(base, inputs, previous, now):
                 version=base['version'],research=study.get('status','待核'),reason=study.get('reason'),
                 indices=study.get('packet',{}).get('overnight',{}).get('indices',{}),
                 universe=len(universe),covered=len(quotes.keys() & universe.keys()),flow_count=len(flow),
+                layers=layers,flow_status=inputs['flow_status'],flow_rows=inputs['flow_rows'],
+                flow_zero=sum(v==0 for v in flow.values()),
                 source=inputs['source'],flow_at=inputs['flow_at'],sectors=sectors[:5],focus=focus,watch=watch,
                 first=first,change=change,ranked=eligible[:5],blocked=blocked,holdings=holdings,gaps=gaps,
                 refs=inputs['refs'],previous=previous.get('id'))

@@ -68,9 +68,17 @@ def _record(folder, row, opened, now):
     if price is not None and (type(price) is not int or price <= 0):
         raise ValueError('推送价须为正整数分，缺价时留空')
     plan_path = folder.parent / 'plans' / target.name
+    if paths.unified():
+        original = delivery_receipt(row['message_id'])
+        if (not plan_path.is_file() or delivery_state(original, row['message_id']) != '已受理'
+                or datetime.fromisoformat(original['finish']) != stamp):
+            raise ValueError('缺事前定量或首次受理原件不符')
+        if price is not None and not row.get('market'):
+            raise ValueError('缺首次受理时刻盘口原件')
     if plan_path.exists():
         plan = json.loads(plan_path.read_bytes())
         if (order != plan['order'] or stamp < datetime.fromisoformat(plan['created'])
+                or paths.unified() and datetime.fromisoformat(original['time']) < datetime.fromisoformat(plan['created'])
                 or row.get('sequence', plan['sequence']) != plan['sequence']):
             raise ValueError('回执与事前指令不符')
         order.update(plan=plan, sequence=plan['sequence'])
@@ -91,6 +99,9 @@ def _record(folder, row, opened, now):
             return None
     market = row.get('market')
     if market is not None:
+        if paths.unified() and (market.get('source')!='腾讯' or market.get('code')!=order['code']
+                                or market.get('price_fen')!=price):
+            raise ValueError('受理盘口来源、代码或价格不符')
         quoted = datetime.fromisoformat(market['quote_at'])
         if quoted.tzinfo is None or quoted.replace(microsecond=0) != stamp.replace(microsecond=0) or quoted > stamp:
             raise ValueError('报价不是首次受理时刻')
@@ -158,6 +169,7 @@ def prepare(order, now, prices=None):
     plan = dict(order=trade, created=now.isoformat(), sequence=sequence, basis=basis,
                 denominator=denominator, held=held, cash=book['cash'], prices=prices, budget=budget,
                 planned_qty=qty, reason=order.get('reason'), invalidation=order.get('invalidation'))
+    plan.update({k:order[k] for k in ('low','high','until') if k in order})
     _save(path, plan)
     return plan
 
@@ -181,10 +193,23 @@ def quote_at_acceptance(code, stamp):
     return market
 
 
-def delivery_state(receipt):
+def delivery_state(receipt, message_id=None, *, digest=None):
     """微信原始回执。提交中断不能推定为拒绝、实收或已读。"""
     if not receipt:
         return '未发送'
+    if message_id:
+        digest = sha256(message_id.encode()).hexdigest()
+    if digest and receipt.get('status')=='accepted' and (paths.unified() or 'message_sha256' in receipt):
+        try:
+            sent = datetime.fromisoformat(receipt['time'])
+            finish = datetime.fromisoformat(receipt['finish'])
+        except (KeyError, ValueError, TypeError):
+            return '结果未知'
+        if (receipt.get('message_sha256')!=digest
+                or receipt.get('http')!=200 or type(receipt.get('errcode')) is not int
+                or receipt['errcode']!=0 or receipt.get('has_msgid') is not True
+                or not sent.tzinfo or not finish.tzinfo or sent>finish):
+            return '结果未知'
     return {'authorizing': '发送前受阻', 'blocked': '发送前受阻', 'rejected': '明确拒绝',
             'accepted': '已受理'}.get(receipt.get('status'), '结果未知')
 
@@ -192,6 +217,20 @@ def delivery_state(receipt):
 def delivery_receipt(message_id):
     path = paths.DATA / 'ai_million' / 'delivery' / (sha256(message_id.encode()).hexdigest()+'.json')
     return json.loads(path.read_bytes()) if path.is_file() else {}
+
+
+def deliveries(root):
+    """按渠道原件归日；研究中断或定量文件缺失也保留发送事实。"""
+    for file in sorted((root/'delivery').glob('*.json')):
+        receipt = json.loads(file.read_bytes())
+        plan_path = root/'plans'/file.name
+        plan = json.loads(plan_path.read_bytes()) if plan_path.is_file() else {}
+        stamp = receipt.get('finish') or receipt.get('time') or plan.get('created')
+        if not stamp:
+            continue
+        day = datetime.fromisoformat(stamp).astimezone(BJ).date()
+        channel = delivery_state(receipt, digest=file.stem)
+        yield day, file, receipt, plan, channel
 
 
 def push_trade(pre, order, url, allowed, quote_at=quote_at_acceptance, *, prices=None, clock=None):
@@ -215,7 +254,7 @@ def push_trade(pre, order, url, allowed, quote_at=quote_at_acceptance, *, prices
                                    finish=clock().isoformat(), error=type(exc).__name__))
             raise
     result = pre.read(receipt)
-    if result['status'] == 'accepted':
+    if delivery_state(result, trade['message_id']) == '已受理':
         row = dict(**trade, status='accepted', finish=result['finish'])
         saved = root / 'receipts' / receipt.name
         stamp = datetime.fromisoformat(result['finish'])
@@ -247,7 +286,15 @@ def _affordable(cash, price, qty):
     return low
 
 
-def _liquidity(row, qty, sellable, held):
+def _size(code, cap, sellable):
+    """按盘口上限取最大合法股数。卖出可一次带走零股，买入时 sellable 为 None。"""
+    if code.startswith(('sh68', 'bj')):
+        return cap if cap >= (200 if code.startswith('sh68') else 100) or cap == sellable else 0
+    odd = sellable % 100 if sellable else 0
+    return cap // 100 * 100 + (odd if cap % 100 >= odd else 0)
+
+
+def _liquidity(row, qty, sellable, held, *, available=None):
     market = row.get('market', {})
     code, sell = row['code'], row['action'] in SELL
     stamp = datetime.fromisoformat(row['finish']).astimezone(BJ)
@@ -265,15 +312,11 @@ def _liquidity(row, qty, sellable, held):
         issues.append('停牌')
     elif market.get('suspended') is not False:
         unknown.append('停牌状态')
-    if sell and qty > sellable:
-        issues.append('T+1 可卖不足')
-    if code.startswith(('sh68', 'bj')):
-        unit = 200 if code.startswith('sh68') else 100
-        invalid = qty < unit and not (sell and qty == sellable)
-    else:
-        invalid = qty % 100 and not (sell and qty % 100 == sellable % 100)
-    if invalid:
-        issues.append('交易单位不符')
+    plan = row.get('plan', {})
+    if plan.get('until') and stamp >= datetime.fromisoformat(plan['until']):
+        issues.append('受理时计划已过期')
+    if price and 'low' in plan and 'high' in plan and not plan['low'] <= price <= plan['high']:
+        issues.append('对手价超出计划区间')
     if market.get('limit_locked'):
         issues.append('封板待核')
     if limit and (row['price_fen'] <= limit if sell else row['price_fen'] >= limit):
@@ -284,11 +327,32 @@ def _liquidity(row, qty, sellable, held):
         issues.append('对手价超出涨跌停范围')
     if price is None or depth is None:
         unknown.append('盘口')
-    elif not price or depth < qty:
+    elif not price or not depth:
         issues.append('对手盘不足')
+    # 独立估算该笔在一档对手盘的上限；不改变首次受理价的模拟成绩。
+    executable = 0 if issues else None
+    if sell and qty > sellable:
+        issues.append('T+1 可卖不足')
+        if not sellable:
+            executable = 0
+    if depth and depth < qty:
+        issues.append('对手盘不足')
+    if executable is None and not unknown:
+        cap = min(qty, depth, sellable if sell else qty)
+        if not sell and available is not None:
+            affordable = _affordable(available, price, cap)
+            if affordable < cap:
+                issues.append('对手价含费预算不足')
+            cap = affordable
+        executable = _size(code, cap, sellable if sell else None)
+        if executable != cap:
+            issues.append('交易单位不符')
+    fee = decision_auto.fees(executable * price, sell) if executable else executable
     slip = (price - row['price_fen']) * (-1 if sell else 1) if price else None
     return dict(status='受限' if issues else ('待核' if unknown else '盘口可覆盖'), issues=issues,
                 unknown=unknown, sellable=sellable, held=held, depth=depth, price_fen=price,
+                executable_qty=executable, executable_fee=fee,
+                unfilled=None if executable is None else qty-executable,
                 slippage_fen_per_share=slip)
 
 
@@ -332,7 +396,7 @@ def _execute(book, row, sellable):
     amount = price * qty
     fee = decision_auto.fees(amount, sell)
     trade.update(qty=qty, price_fen=price, fee=fee, unfilled=trade['planned_qty'] - qty,
-                 execution=_liquidity(row, qty, sellable.get(code, 0), held))
+                 execution=_liquidity(row, qty, sellable.get(code, 0), held, available=None if sell else available))
     if note:
         trade['note'] = note
     if sell:
@@ -461,7 +525,8 @@ def _performance(book, now):
         if d['drawdown'] > worst:
             worst, start, recovered = d['drawdown'], peak_day, None
     book.update(max_drawdown=worst, recovery_days=recovered,
-                incomplete=any(d['equity'] is None or d['pending'] or d['session'] is None for d in book['days']))
+                incomplete=bool(book['pending'] or book['uncertain_delivery']) or any(
+                    d['equity'] is None or d['pending'] or d['session'] is None for d in book['days']))
 
 
 def _changes(old, book, now, reason):
@@ -512,16 +577,18 @@ def update(now, *, init=False, online=False, receipt=None, settlement=None):
     for file in (root / 'settlement').glob('*.json'):
         r = json.loads(file.read_bytes())
         settlements.setdefault(r['day'], {})[r['code']] = r
-    for file in (root / 'delivery').glob('*.json'):
-        if (folder / file.name).exists():
+    uncertain_since = {}
+    for day, file, delivery, plan, channel in deliveries(root):
+        if day>now.date() or channel not in ('已受理','结果未知'):
             continue
-        delivery = json.loads(file.read_bytes())
-        if delivery['status'] == 'accepted':
-            plan = json.loads((root / 'plans' / file.name).read_bytes())
-            reason = _record(folder, dict(**plan['order'], status='accepted', finish=delivery['finish']), opened, now)
-        elif delivery_state(delivery)=='结果未知':
-            plan = json.loads((root / 'plans' / file.name).read_bytes())
-            book['uncertain_delivery'].append(plan['order']['code'])
+        order = plan.get('order',{})
+        matched = order and sha256(order['message_id'].encode()).hexdigest()==file.stem
+        if channel=='结果未知' or not matched:
+            code = order['code'] if matched else '标的待核'
+            uncertain_since[code] = min(day, uncertain_since.get(code,day))
+        elif not (folder / file.name).exists():
+            reason = _record(folder, dict(**order, status='accepted', finish=delivery['finish']), opened, now)
+    book['uncertain_delivery'] = sorted(uncertain_since)
     events = {}
     for file in sorted(folder.glob('*.json')):
         row = json.loads(file.read_bytes())
@@ -601,7 +668,8 @@ def update(now, *, init=False, online=False, receipt=None, settlement=None):
             prices, halted = {}, []
         missing = sorted(positions.keys() - prices.keys())
         value = equity = pnl = total = floating = None
-        if not missing:
+        uncertain = sorted(c for c,since in uncertain_since.items() if since<=day)
+        if not missing and not pending and not uncertain:
             value = sum(p['qty'] * prices[c] for c, p in positions.items())
             equity = book['cash'] + value + book['receivable']
             total = equity - capital
@@ -613,7 +681,7 @@ def update(now, *, init=False, online=False, receipt=None, settlement=None):
                                  pnl=pnl, daily_return=pnl / previous if pnl is not None and previous else None,
                                  total=total, total_return=total / capital if total is not None else None,
                                  fees=book['fees'], receivable=book['receivable'], suspended=halted,
-                                 missing=missing, pending=sorted(pending)))
+                                 missing=missing, pending=sorted(pending), uncertain_delivery=uncertain))
         previous = equity
         day += timedelta(days=1)
     book['pending'] = sorted(pending)
@@ -655,6 +723,8 @@ def _report(book):
              '按首次成功推送时的报价记账，扣除模拟费用。实际成交还受 T+1、涨跌停和滑点影响。', '']
     if book['pending']:
         lines += ['**暂估**　交易价格、权息或所依赖的余额待核。暂只统计已核部分，补核后按原时点重算。' + '、'.join(book['pending']), '']
+    if book['uncertain_delivery']:
+        lines += ['**渠道或指令待核**　' + '、'.join(book['uncertain_delivery']) + '，相关日结待核。', '']
     lines.extend(f'- {issue}' for issue in book['issues'])
     if book['days']:
         d = book['days'][-1]
@@ -697,6 +767,8 @@ def _report(book):
         if 'execution' in t:
             check = t['execution']
             detail += f"。可成交性 {check['status']} {'、'.join(check['issues'] + check['unknown'])}，每股滑点 {_money(check['slippage_fen_per_share'])}"
+            if check['executable_qty'] is not None:
+                detail += f"，一档最多 {check['executable_qty']} 股，估算费用 {_money(check['executable_fee'])} 元"
         lines.append(f"- {t['finish']}　{t['code']} {t['action']}　{detail}")
     if book['actions']:
         lines += ['', '## 权息对账', '']

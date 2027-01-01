@@ -77,6 +77,11 @@ def _daily(root, day, now):
     study = saved['study']
     if (study['day'] != day or study['version'] != version or datetime.fromisoformat(study['cutoff']) > now):
         raise ValueError('研究资料或时点待核')
+    if (root.parent/'unified_enabled').is_file():
+        from . import close_proof
+        if not close_proof.verified_study(saved,scan,study.get('decision',{}),data=root):
+            status = study['status'] if study['status'] in ('研究失败','缺资料','缺答降级') else '研究回执待核'
+            return dict(status=status+'，不计正式结果',version=version)
     if 'decision' in study:
         proof = dict(saved['panel'], calls=saved['attempts'][-1][-1]['members'])
         if not proof.pop('id') == study['decision']['id'] == evo_store.digest(proof) or proof['version'] != version:

@@ -1,4 +1,5 @@
 """每日简报：收盘观察条件、下一交易日竞价和前三个交易日的事后记录。"""
+import hashlib
 import json
 import math
 from datetime import date, timedelta
@@ -140,6 +141,17 @@ def record(batch, market, write, today):
         if n < 3:
             prices = {c: v * earlier['ratios'][c] for c, v in prices.items() if c in earlier['ratios']}
     changes = batch['changes']
-    write(json.dumps(dict(day=str(today), groups=groups, moves=moves, ratios=ratios,
-                          incomplete=not changes['ready']), allow_nan=False), folder/f'{today}.json')
+    path = folder/f'{today}.json'
+    current = dict(day=str(today), groups=groups, moves=moves, ratios=ratios, incomplete=not changes['ready'])
+    if paths.unified() and path.is_file():
+        raw = path.read_bytes()
+        old = json.loads(raw)
+        if old == current:
+            return
+        if old.get('day') != str(today):
+            raise ValueError('原简报日期不符')
+        prior = folder/'versions'/str(today)/(hashlib.sha256(raw).hexdigest()+'.json')
+        if not prior.exists():
+            write(raw.decode('utf8'), prior)
+    write(json.dumps(current, allow_nan=False), path)
     brief_changes.save_industry(str(today), changes['industry'], write)

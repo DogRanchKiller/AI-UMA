@@ -38,11 +38,15 @@ def latest_reports(day):
     monitor = root / 'monitor' / f'{day}.json'
     if not source.is_file():
         return []
-    return _current_reports(json.loads(source.read_bytes()), json.loads(monitor.read_bytes()) if monitor.is_file() else {})
+    record = json.loads(source.read_bytes())
+    if paths.unified():
+        from . import close_proof
+        return close_proof.reviewed_reports(paths.DATA,record)[1]
+    return _current_reports(record, json.loads(monitor.read_bytes()) if monitor.is_file() else {})
 
 
 def _study(scan, finance, root, now, ask):
-    from . import active_research, daily_picks, evo_store
+    from . import active_research, daily_picks, evo_store, research_levels
     path = root/'studies'/scan['day']/(finance['version']+'.json')
     path.parent.mkdir(parents=True, exist_ok=True)
     model = 'decision' if ask is None else '隔离验证'
@@ -50,12 +54,18 @@ def _study(scan, finance, root, now, ask):
     if saved['model'] != model:
         raise ValueError('研究模型与初次封存不符')
     if 'study' in saved:
+        if ask is None:
+            from . import close_proof
+            prior = saved['study']
+            if 'qualification' not in prior or (prior['qualification']['verified'] and not close_proof.verified_study(
+                    saved, scan, prior['decision'])):
+                return dict(prior, status='缺资料', reason='旧版或审核凭据待核，仅观察', qualification={}, decision={})
         return saved['study']
     if saved.get('status') == '请求结果待核' or len(saved['attempts']) >= 2:
         raise RuntimeError(saved['status'] + '，不再自动请求')
     calls = []
     saved['attempts'].append(calls)
-    saved.update(status='请求结果待核', at=now.isoformat(), version=finance['version'])
+    saved.update(status='请求结果待核', at=now.isoformat(), version=finance['version'], scanned=len(scan['universe']))
 
     def save():
         ledger._save(path, saved)
@@ -69,6 +79,8 @@ def _study(scan, finance, root, now, ask):
                     return completed['answer']
         call = dict(stage=data['stage'], model=model, request=key,
                     started_at=(datetime.now(ledger.BJ) if ask is None else now).isoformat())
+        if data['stage']=='发现':
+            call['codes'] = [row[0] for row in data['rows']]
         calls.append(call)
         save()
         if ask is not None:
@@ -76,7 +88,8 @@ def _study(scan, finance, root, now, ask):
         elif data['stage']=='深研':
             from . import joint_research
             members = call['members'] = {}
-            panel, answer = joint_research.consult(data, members, save)
+            screens = [c for batch in saved['attempts'] for c in batch if c['stage']=='发现']
+            panel, answer = joint_research.consult(data, members, save, screens=screens)
             saved['panel'] = {k:v for k,v in panel.items() if k!='calls'}
         else:
             answer = ai_relay.ask_decision('Cedar', prompt, data, receipt=call)
@@ -106,12 +119,19 @@ def _study(scan, finance, root, now, ask):
         except (KeyError, TypeError, ValueError, OSError, AttributeError):
             saved['rule_issue'] = '规则原件待核'
     study['rule'] = active_research.compare(study, chosen)
+    until = datetime.fromisoformat(f'{exchange_calendar.next_session(now.date())}T15:00:00+08:00')
+    qualification = study['qualification'] = research_levels.classify(scan, finance, study, saved, until)
     if 'panel' in saved:
         panel = saved['panel']
-        study['decision'] = dict(id=panel['id'], status=panel['status'], verified=panel['verified'],
-                                 until=f'{exchange_calendar.next_session(now.date())}T15:00:00+08:00')
+        study['decision'] = dict(id=panel['id'], status=panel['status'], verified=qualification['verified'],
+                                 qualification=evo_store.digest(qualification), cost_fen=qualification['cost_fen'],
+                                 until=until.isoformat())
         if panel['status'] in ('研究失败','缺答降级'):
             study['status'] = panel['status']
+    if ask is None and study['status'] not in ('研究失败','缺答降级') and (
+            not qualification['verified'] or study['ranked'] and not qualification['formal']):
+        study['status'] = '缺资料'
+        study['reason'] += ' 仅观察：'+'、'.join(qualification['issues'] or ['行情、研究依据或策略资格待核'])
     study['screen'] = active_research.compare(study, [r['code'] for r in scan['research']['candidates']])
     saved.update(study=study, status=study['status'], error=None)
     ledger._save(path, saved)
@@ -126,7 +146,18 @@ def research(scan, now, ask=None):
     root = paths.DATA / 'ai_million'
     path = root / 'research' / f'{target}.json'
     record = json.loads(path.read_bytes()) if path.is_file() else None
+    if ask is None and paths.unified() and not scan.get('finance_version'):
+        raise ValueError('统一研究缺金融版本')
     if record:
+        if ask is None and 'finance_version' in scan:
+            from . import close_proof
+            if record.get('study',{}).get('version') != scan['finance_version']:
+                raise ValueError('研究资料与首次封存不符')
+            if record['status'] in ('已有预案','主动空仓','缺资料','无合适机会'):
+                issue = close_proof.audit(paths.DATA,record)
+                if issue and (record['status'] in ('已有预案','主动空仓') or record['study'].get('ranked')):
+                    return dict(record, status='缺资料', reason=issue, reports=[], ranking={}, packet={},
+                                study=dict(version=scan['finance_version'],status='缺资料',ranked=[]))
         if record['status'] in ('已有预案','主动空仓','缺资料','无合适机会') or (record.get('study') and not record.get('attempts')):
             return record
         if record['status'] != '研究失败' or len(record.get('attempts', [])) >= 2:
@@ -142,13 +173,15 @@ def research(scan, now, ask=None):
         scan = dict(scan, universe=original['stocks'], flow_source=original['source'],
                     research=dict(scan['research'], candidates=rows))
     book = json.loads((root / 'account.json').read_bytes())
-    ready = book['days'] and book['days'][-1]['day'] == day and not book['pending'] and book['days'][-1]['equity'] is not None
+    ready = (book['days'] and book['days'][-1]['day'] == day and not book['pending']
+             and not book.get('uncertain_delivery') and book['days'][-1]['equity'] is not None)
     if not ready:
         raise ValueError('当日模拟账本未核完')
     path.parent.mkdir(exist_ok=True)
     candidates = scan['research']['candidates']
     # 旧封包仍按原分组选代表。新研究独立提名，持仓始终进入复评。
     selected = set(book['positions'])
+    entries = set()
     groups = {}
     cutoff = investment._instant(record['at']) if record else now
     if 'at' in scan:
@@ -164,7 +197,13 @@ def research(scan, now, ask=None):
             raise ValueError('研究资料与首次封存不符')
         if not record or 'study' in record:
             study = _study(scan, finance, root, now, ask)
-            selected.update(r['code'] for r in study['ranked'] if '正式收盘' not in r['gaps'])
+            if ask is None:
+                qualification = study['qualification']
+                if qualification.get('verified'):
+                    entries.update(qualification['formal'])
+            else:
+                entries.update(r['code'] for r in study['ranked'] if '正式收盘' not in r['gaps'])
+            selected.update(entries)
     facts = {}
     for row in candidates:
         c = row['code']
@@ -231,7 +270,7 @@ def research(scan, now, ask=None):
     if finance:
         packet['finance'] = finance_packet.project(finance, selected)
         if study:
-            packet['research'] = [r for r in study['ranked'] if r['code'] in selected]
+            packet['research'] = [r for r in study['ranked'] if r['code'] in entries]
             if 'decision' in study:
                 packet['decision'] = study['decision']
             # 原初筛可能有从过期行业、缺时刻资金推导的方向，只保留核准的逐项证据。
@@ -264,9 +303,11 @@ def research(scan, now, ask=None):
         record = dict(at=now.isoformat(), day=day, target=str(target), packet=packet,
                       exit_reference=exit_reference, reports=[], attempts=[])
         if study:
-            record['study'] = dict(version=study['version'], status=study['status'], ranked=study['ranked'])
+            record['study'] = dict(version=study['version'], status=study['status'], ranked=packet['research'],
+                                   first=study['qualification'].get('first'), counts=study['qualification'].get('counts'))
             if not universe:
-                status = '主动空仓' if study['status']=='无合适机会' and ask is None else study['status']
+                status = ('主动空仓' if study['status']=='无合适机会' and ask is None
+                          and study['qualification'].get('verified') else study['status'])
                 checked = datetime.now(ledger.BJ) if ask is None else now
                 record.update(status=status, reason=study['reason'], reviewed_at=checked.isoformat(),
                               finished_at=checked.isoformat(), model='decision' if ask is None else '隔离验证',
@@ -283,7 +324,7 @@ def research(scan, now, ask=None):
     try:
         task = TASK
         if study:
-            task += '\n按 research 研究顺序复核。无预案时必须提供 empty，取值「缺资料」或「无合适机会」。公告标题不能证明订单或上下游关系。'
+            task += '\n仅 research 内允许买入或加仓。其他持仓只复评持有、减仓或退出。无预案时必须提供 empty，取值「缺资料」或「无合适机会」。公告标题不能证明订单或上下游关系。'
         if ask is None:
             call = attempt['call'] = dict(model=model, started_at=attempt['started_at'])
             answer = review_receipts.ask_logged(task, packet, call)
@@ -298,8 +339,7 @@ def research(scan, now, ask=None):
             c = p['code']
             if c not in universe or any(r['code']==c for r in reports):
                 raise ValueError('答卷股票重复或不在封包')
-            if study and p['action'] in ('买入','加仓') and (p.get('order_based') or
-                    c not in {r['code'] for r in study['ranked'] if '正式收盘' not in r['gaps']}):
+            if study and p['action'] in ('买入','加仓') and (p.get('order_based') or c not in entries):
                 raise ValueError('缺主动提名或订单原文依据')
             if not all(isinstance(p.get(k), str) and p[k].strip() for k in ('reason','against','period','check','invalidation')):
                 raise ValueError('缺少投资判断依据')
@@ -338,10 +378,15 @@ def research(scan, now, ask=None):
             ranking['status'] = answer['empty'] if study else '无合适机会' if universe else '数据缺失'
             if study and (answer['empty']=='缺资料' or ask is not None):
                 status = answer['empty']
+            elif study and not all(review_receipts.plan_verified(a.get('call',{})) for a in record['attempts']):
+                status = ranking['status'] = '缺资料'
         record.update(reason=answer['reason'], reports=reports, status=status,
                       reviewed_at=checked.isoformat(), ranking=ranking,
                       coverage=dict(scanned=len(scan['universe']), nominated=len(candidates),
                                     submitted=len(universe), planned=len(reports)))
+        if study and ask is None:
+            from . import close_proof
+            attempt['account_digest'] = close_proof.account_digest(record)
     except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
         unknown = isinstance(exc, OSError) or str(exc)=='AI 中转连接失败或超时'
         record.update(status='请求结果待核' if unknown else '研究失败', error=type(exc).__name__)
@@ -385,7 +430,7 @@ def _reassess(report, state, now, ask, history):
 
 
 def _minute_result(plan, review, now, receipt, trade=None):
-    channel = delivery_state(receipt)
+    channel = delivery_state(receipt, plan['message_id'])
     decision = review['status']
     row = dict(at=now.isoformat(), code=plan['code'], action=plan['action'], status=decision, decision=decision,
                 issues=review['issues'], evidence_gaps=review.get('evidence_gaps', []),
@@ -396,7 +441,7 @@ def _minute_result(plan, review, now, receipt, trade=None):
                booking_state='入账待核' if channel=='已受理' else '未入账', planned_qty=plan.get('qty'),
                qty=None, unfilled=None, reason=None, provisional=False)
     if trade:
-        row.update({k:trade.get(k) for k in ('planned_qty','qty','unfilled','reason','execution')})
+        row.update({k:trade.get(k) for k in ('planned_qty','qty','unfilled','reason','execution','price_fen','fee')})
         row.update(provisional=trade.get('provisional',False), booking_state=trade['booking_state'])
     if 'exit_proof' in review:
         row['exit_proof'] = review['exit_proof']
@@ -415,6 +460,17 @@ def monitor(pre, now, *, clock=None, quote_at=ledger.quote_at_acceptance, reasse
         return
     if research['status'] != '已有预案' or research['target'] != day:
         return
+    unified = paths.unified()
+    if unified:
+        from . import close_proof, evo_store
+        if (not session or session.get('version')!=research.get('study',{}).get('version')
+                or session.get('decision')!=research.get('packet',{}).get('decision',{}).get('id')
+                or datetime.fromisoformat(session['at'])>now
+                or session.get('id')!=evo_store.digest({k:v for k,v in session.items() if k!='id'})):
+            return
+        _, current = close_proof.reviewed_reports(paths.DATA,research)
+        if not current:
+            return
     folder = paths.DATA / 'minute' / day
     hm = now.strftime('%H:%M')
     evidence = {}
@@ -431,7 +487,8 @@ def monitor(pre, now, *, clock=None, quote_at=ledger.quote_at_acceptance, reasse
     def allowed(at):
         t = at.strftime('%H:%M')
         return at.date() == now.date() and ('09:30' <= t < '11:30' or '13:00' <= t < '14:57')
-    current = _current_reports(research, state)
+    if not unified:
+        current = _current_reports(research, state)
     for r in current:
         code = r['code']
         q = slots.get(code, {})
@@ -459,11 +516,20 @@ def monitor(pre, now, *, clock=None, quote_at=ledger.quote_at_acceptance, reasse
             if q.get(key) is not None:
                 sample[key.replace('_volume','_qty')] = round(q[key]*100)
         state['samples'].append(sample)
-        if session and code in session['blocked']:
-            state['gaps'].append(dict(at=hm,code=code,issue=session['blocked'][code]))
-            continue
+        if session and r['plan']['action'] in ('买入','加仓'):
+            blocked = session['blocked'].get(code)
+            if unified and not blocked:
+                watch = session.get('watch',{}).get(code,{})
+                if (watch.get('qualified') is not True or watch.get('issues')!=[] or watch.get('tier')!='slots'
+                        or watch.get('net') is None or watch['net']<0 or not watch.get('flow_at')
+                        or watch.get('quote_at')!=q['quote_at'] or watch.get('received')!=q['collected_at']
+                        or watch.get('price')!=q['price']):
+                    blocked = ['当档资格、资金或固定报价待核']
+            if blocked:
+                state['gaps'].append(dict(at=hm,code=code,issue=blocked))
+                continue
         original_id = r['plan']['message_id']
-        previous = delivery_state(ledger.delivery_receipt(original_id))
+        previous = delivery_state(ledger.delivery_receipt(original_id),original_id)
         if (reassess and allowed(now) and research.get('model')=='隔离验证'
                 and previous in ('未发送','明确拒绝')):
             r = _reassess(r, state, now, reassess, history)
@@ -519,6 +585,31 @@ def monitor(pre, now, *, clock=None, quote_at=ledger.quote_at_acceptance, reasse
     return state
 
 
+def _booking_issue(receipt, frozen, original, trade, unified):
+    # 原件的 qty 是指定股数，流水的 qty 则是按含费预算实际记入的股数。
+    order = frozen.get('order',{})
+    planned = frozen.get('planned_qty')
+    if (not trade or not order or trade.get('plan')!=frozen or original.get('plan')!=frozen
+            or any(original.get(k)!=v for k,v in order.items())
+            or any(trade.get(k)!=v for k,v in order.items() if k!='qty')
+            or planned!=trade.get('planned_qty') or order.get('qty',planned)!=planned
+            or original.get('status')!='accepted' or original.get('finish')!=trade['finish']
+            or datetime.fromisoformat(receipt['finish'])!=datetime.fromisoformat(trade['finish'])
+            or original.get('price_fen')!=trade.get('price_fen') or original.get('market')!=trade.get('market')):
+        return '渠道受理，定量或入账待核'
+    if trade.get('provisional') or trade.get('price_fen') is None:
+        return '已受理，入账待核：'+(trade.get('reason') or '推送价待核')
+    qty, unfilled = trade['qty'], trade['unfilled']
+    sell = trade['action'] in ledger.SELL
+    amount = qty*trade['price_fen']
+    fee = ledger.decision_auto.fees(amount,sell) if qty else 0
+    if (qty<0 or unfilled is None or unfilled<0 or qty+unfilled!=planned or trade['fee']!=fee
+            or trade['cash_after']!=trade['cash_before']+(amount if sell else -amount)-fee):
+        return '入账数量、费用或现金不符'
+    if unified and qty and trade.get('execution',{}).get('executable_qty') is None:
+        return '受理盘口可成交数量待核'
+
+
 def evidence(day):
     root = paths.DATA / 'ai_million'
     def read(file):
@@ -526,6 +617,7 @@ def evidence(day):
     book = read(root / 'account.json')
     close = next((d for d in book.get('days', []) if d['day']==day), {})
     plan = read(root / 'research' / f'{day}.json')
+    research_status = plan.get('status')
     actual = [t for t in book.get('trades', []) if t['finish'][:10]==day]
     evidence = read(root / 'monitor' / f'{day}.json')
     issues = []
@@ -533,23 +625,63 @@ def evidence(day):
         issues.append('日结待核')
     session = exchange_calendar.is_session(date.fromisoformat(day))
     reasons = {}
-    accepted = set()
-    uncertain = False
+    by_id = {t['message_id']:t for t in actual}
+    by_digest = {sha256(mid.encode()).hexdigest():t for mid,t in by_id.items()}
+    channels, accepted = {}, set()
+    unified = paths.unified()
+    reports = plan.get('reports',[]) if unified else _current_reports(plan, evidence)
+    replaced = {sha256(r['plan']['supersedes'].encode()).hexdigest() for r in reports if r['plan'].get('supersedes')}
+    for when, file, receipt, frozen, channel in ledger.deliveries(root):
+        if str(when)!=day:
+            continue
+        channels[file.stem] = channel
+        order = frozen.get('order',{})
+        code = order.get('code','标的待核')
+        if channel!='已受理':
+            if channel!='明确拒绝' or file.stem not in replaced:
+                issues.append(f'{code} {channel}')
+            continue
+        accepted.add(file.stem)
+        trade = by_digest.get(file.stem)
+        original = read(root/'receipts'/file.name)
+        issue = _booking_issue(receipt,frozen,original,trade,unified)
+        if issue:
+            issues.append(f'{code} {issue}')
+        if trade and trade.get('reason'):
+            reasons[code] = trade['reason']
+    uncertain = '结果未知' in channels.values() or bool(by_digest.keys()-accepted)
+    if by_digest.keys()-accepted:
+        issues.append('渠道回执与入账不符')
     if session is None:
         issues.append('交易日历待核')
     if session:
-        reports = _current_reports(plan, evidence)
         if (not plan.get('reason') or plan.get('target') != day or not plan.get('reviewed_at')
                 or plan['reviewed_at'][:10] != plan.get('day') or plan['day'] >= day
                 or str(exchange_calendar.next_session(date.fromisoformat(plan['day']))) != day
                 or plan.get('status') != ('已有预案' if reports else '主动空仓')):
-            reason = plan.get('status')
-            issues.append('事前研究'+reason if reason in ('缺资料','缺答降级','研究失败','请求结果待核') else '缺事前研究')
+            if research_status=='主动空仓':
+                research_status = '缺资料'
+            if unified and not plan:
+                from . import close_proof, link_router
+                research_status = close_proof.study_failure(paths.DATA,link_router.previous(day),datetime.fromisoformat(day+'T00:00:00+08:00'))
+            issues.append('事前研究'+research_status if research_status in ('缺资料','缺答降级','研究失败','请求结果待核') else '缺事前研究')
+        elif unified:
+            from . import close_proof
+            issue = close_proof.audit(paths.DATA,plan)
+            if issue:
+                if research_status=='主动空仓':
+                    research_status = '缺资料'
+                issues.append(issue)
         if plan.get('model') == '隔离验证' and (paths.HOME/'million_writer_enabled').is_file():
             issues.append('隔离样例不计正式验收')
-        by_id = {t['message_id']: t for t in actual}
-        if by_id.keys() - {r['plan']['message_id'] for r in reports}:
+        planned = {r['plan']['message_id'] for r in reports}
+        if by_id.keys() - planned:
             issues.append('入账缺对应预案')
+        if channels.keys() - replaced - {sha256(mid.encode()).hexdigest() for mid in planned}:
+            issues.append('渠道记录缺对应研究预案')
+        if research_status=='主动空仓' and (channels or actual or close.get('market_value')):
+            research_status = '缺资料'
+            issues.append('主动空仓与交易或持仓不符')
         for r in reports:
             mid = r['plan']['message_id']
             c = r['code']
@@ -557,15 +689,17 @@ def evidence(day):
                       if c in row and row[c].get('message_id', mid)==mid]
             if not checks or not any(s['code']==c and s['quote_at'][:10]==day for s in evidence.get('samples', [])):
                 issues.append(f'{c} 缺盘中复评')
-            delivery = ledger.delivery_receipt(mid)
-            if delivery_state(delivery)=='已受理':
-                accepted.add(mid)
-            elif delivery_state(delivery)=='结果未知' or mid in by_id or any(row['status']=='已受理' for row in checks):
+            channel = channels.get(sha256(mid.encode()).hexdigest())
+            if channel=='已受理':
+                if mid in by_id and by_id[mid]['code']!=c:
+                    issues.append(f'{c} 入账代码与预案不符')
+                if unified and not any(row['status']=='已受理' and row.get('message_id')==mid for row in checks):
+                    issues.append(f'{c} 受理缺当档复评')
+            elif any(row['status']=='已受理' for row in checks):
                 uncertain = True
-            if delivery or mid in by_id or any(row['status']=='已受理' for row in checks):
-                if (delivery.get('status')!='accepted' or mid not in by_id or by_id[mid]['code'] != c
-                        or datetime.fromisoformat(delivery['finish']) != datetime.fromisoformat(by_id[mid]['finish'])):
-                    issues.append(f'{c} 渠道回执或入账待核')
+                issues.append(f'{c} 渠道回执或入账待核')
+            elif channel:
+                reasons[c] = channel
             elif checks:
                 if r['plan']['action'] == '持有':
                     reasons[c] = r['plan']['reason']
@@ -573,8 +707,14 @@ def evidence(day):
                     reasons[c] = next(('、'.join(row['issues']) for row in reversed(checks) if row['issues']), '')
                     if not reasons[c] or any(row['status'] in ('仍有效','未受理') for row in checks):
                         issues.append(f'{c} 缺未成交依据或回执')
-    return dict(day=day, issues=issues, accepted=len(accepted), reason=plan.get('reason'),
+    states = list(dict.fromkeys(channels.values()))
+    delivery = ('渠道回执待核' if uncertain else '渠道受理' if accepted else '、'.join(states) or '无已受理交易')
+    return dict(day=day, issues=issues, accepted=len(accepted), reason=plan.get('reason') or '、'.join(issues),
+                research=research_status,
                 unfilled=reasons, executed=sum(t['qty']>0 for t in actual),
-                delivery='渠道回执待核' if uncertain else '渠道受理' if accepted else '无已受理交易', received=None, read=None,
+                delivery=delivery, channels={label:list(channels.values()).count(label) for label in states},
+                bookings=[dict(code=t['code'],state=t['booking_state'],planned_qty=t['planned_qty'],qty=t['qty'],
+                               unfilled=t['unfilled'],fee=t['fee'],reason=t.get('reason'),execution=t.get('execution'))
+                          for t in actual], received=None, read=None,
                 observations=len(evidence.get('samples', [])), gaps=len(evidence.get('gaps', [])),
                 equity=close.get('equity'), strategy_qualified=False)

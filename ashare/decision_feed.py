@@ -545,6 +545,11 @@ def main():
             now = datetime.now(BJ)
             in_window = not core and str(now.date()) == day and '15:00' <= now.strftime('%H:%M') < '21:38'
             if batch is None:
+                if paths.unified() and str(now.date()) == day and now.strftime('%H:%M') >= '20:45':
+                    from . import evidence, finance_packet
+                    supplement = finance_packet.closing_feed(day, now.replace(hour=20, minute=45, second=0, microsecond=0), now)
+                    if daily.write_stock_page(data, daily.log, dict(day=day, feed=supplement, flows=evidence.flows(day))):
+                        daily.refresh_local_pages(day, daily.log)
                 if in_window:
                     _seal_scan(day, daily.log, data)
                 return

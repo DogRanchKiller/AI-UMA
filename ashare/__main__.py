@@ -222,6 +222,12 @@ def main(argv=None) -> int:
         if not core:
             daily.write_factor_page(daily.log)
             daily.write_discover_page(daily.log)
+        elif paths.unified() and run_day == started.date():
+            from . import discover
+            try:
+                daily.write_stock_page(discover.build(daily.load_info()), daily.log)
+            except Exception as exc:
+                daily.log(f'收盘个股截面未生成：{type(exc).__name__}: {exc}')
         if not core and paths.private_jobs() and result == 'ok':
             try:
                 from . import trend_research

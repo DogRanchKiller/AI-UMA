@@ -1,5 +1,6 @@
 """香港收盘后按实际产物接续；不重放错过的实时窗口和模拟订单。"""
 from datetime import date, datetime, timedelta
+from hashlib import sha256
 import json
 import subprocess
 import sys
@@ -9,7 +10,7 @@ from ashare import (ai_relay, allocation, automation, backup, bars, daily, decis
 from .hk_schedule import LATE_RECOVERY
 
 
-def wealth_status(day):
+def wealth_status(day, *, cutoff=None):
     office = paths.HOME.parent/'office'
     file, quotes = office/'market.json', office/'quotes.js'
     record = automation._read(file)
@@ -23,6 +24,15 @@ def wealth_status(day):
     brief = paths.DATA/'brief'/f'{day}.json'
     sources = {'日线':paths.BARS, '名单':folder/'picks.csv', '收盘':folder/'summary.json',
                '决策':feed, '简报':brief, '个股页':paths.REPORTS/'个股分析.html'}
+    if cutoff:
+        from ashare import close_proof, finance_packet, web_stock
+        scan = close_proof.final_scan(paths.DATA,day,cutoff)
+        at = datetime.fromisoformat(scan['at'])
+        decision = finance_packet.closing_feed(day,at.replace(hour=20,minute=45,second=0,microsecond=0),at)
+        binding = close_proof.binding(paths.DATA,day,scan,cutoff)
+        sources.pop('决策')
+    else:
+        decision = automation._read(feed)
     missing = [name for name,path in sources.items() if not path.is_file()]
     if missing:
         return False, '财富行情缺少原件：'+'、'.join(missing)
@@ -31,7 +41,6 @@ def wealth_status(day):
     if newer:
         return False, '财富行情早于'+'、'.join(newer)+'，待同步。'
     saved = automation._read(brief)
-    decision = automation._read(feed)
     updated = decision_feed.batch_time(decision.get('updated'))
     if (decision.get('day') != day or not updated or str(updated.date()) != day
             or record.get('decisionUpdated') != decision['updated']):
@@ -39,10 +48,77 @@ def wealth_status(day):
     if (saved.get('day') != day or not saved.get('groups') or record.get('groups') != saved['groups']
             or set(record['summary']) != set().union(*saved['groups'].values())):
         return False, '财富行情与简报名单不符。'
+    if cutoff:
+        page = sources['个股页'].read_text('utf8')
+        stock = automation._embedded(page,'stock-data')
+        if stock.get('day')!=day or stock.get('disclosureVersion')!=web_stock.disclosure_version(decision):
+            return False, '个股页与末次补数不同批'
+        research = automation._read(office/'close-research'/f'{day}.json')
+        binding.update(quoteVersion=version,decisionUpdated=decision['updated'])
+        if any(record.get(k)!=v or research.get(k)!=v for k,v in binding.items()):
+            return False, '财富行情、研究与末次补数或决策版本不符'
+        if (research.get('day')!=day or research.get('mode')!='live'
+                or research.get('brief')!=sha256(brief.read_bytes()).hexdigest()
+                or research.get('page')!=sha256(page.encode()).hexdigest()):
+            return False, '财富收盘研究与简报或个股页不同批'
     return True, f'财富行情截至 {day}，决策补数 {updated:%H:%M}，分时封存另核。'
 
 
-def inspect_day(day):
+def unified_status(day, now):
+    from ashare import close_proof
+    try:
+        late = now.strftime('%H%M') >= '2045'
+        ok, detail = wealth_status(day,cutoff=now if late else None)
+        if not ok:
+            return False, detail
+        folder = paths.DATA/'acceptance/wealth/W02/hongkong'/day
+        issues = []
+        for stage in (('close','final') if now.strftime('%H%M') >= '1936' else ('close',)):
+            digest, gaps = close_proof.seal(folder,day,stage)
+            issues.extend(stage+' '+gap for gap in gaps)
+            if stage=='final':
+                research = automation._read(paths.HOME.parent/'office/close-research'/f'{day}.json')
+                if research.get('final')!=digest or research.get('issues')!=gaps:
+                    return False,'晚版研究与封存不符'
+        if issues:
+            return False, '封存有缺口：'+'、'.join(issues)
+        return True, detail
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, EOFError) as exc:
+        return False, '财富核验失败：'+(str(exc) if isinstance(exc,ValueError) else type(exc).__name__)
+
+
+def sync_close(now):
+    """仅重建同日派生物。晚版到达后不再给早档补写完成标记。"""
+    from ashare import close_proof, discover, evidence, finance_packet, web_stock
+    day = str(now.date())
+    if not paths.unified() or paths.paused(day) or datetime.now(now.tzinfo).date()!=now.date():
+        raise ValueError('非当日统一运行')
+    stage = 'final' if now.strftime('%H%M') >= '1936' else 'close'
+    if not any((paths.DATA/'acceptance/wealth/W02/hongkong'/day).glob(stage+'-*.json.gz')):
+        raise ValueError('未找到当档封存，不能补记完成')
+    feed = decision_feed.read(day,previous_funds=False)
+    if now.strftime('%H%M') >= '2045':
+        scan = close_proof.final_scan(paths.DATA,day,now)
+        at = datetime.fromisoformat(scan['at'])
+        feed = finance_packet.closing_feed(day,at.replace(hour=20,minute=45,second=0,microsecond=0),at)
+    file = paths.REPORTS/'个股分析.html'
+    page = file.read_text('utf8') if file.is_file() else ''
+    try:
+        stock = automation._embedded(page,'stock-data')
+    except (IndexError,ValueError):
+        stock = {}
+    if stock.get('day')!=day or stock.get('disclosureVersion')!=web_stock.disclosure_version(feed):
+        data = discover.build(daily.load_info())
+        if data['desk']['day']!=day or not daily.write_stock_page(data,daily.log,dict(day=day,feed=feed,flows=evidence.flows(day))):
+            raise ValueError('同日个股页重建未完成')
+    else:
+        daily._record_close_brief(day,page)
+    with (paths.HOME.parent/'wealth.log').open('ab') as log:
+        subprocess.run([sys.executable,'-B',str(paths.HOME.parent/'hk_wealth.py'),'sync',day],
+                       check=True,stdout=log,stderr=subprocess.STDOUT,timeout=300)
+
+
+def inspect_day(day, *, now=None):
     data, folder = paths.DATA, paths.day_dir(day)
     read = automation._read
     result = {}
@@ -55,6 +131,8 @@ def inspect_day(day):
         feed = read(data/'decision'/f'{day}.json')
         stamp = decision_feed.batch_time(feed.get('updated'))
         result['feed'] = (bool(feed.get('day') == day and stamp and str(stamp.date()) == day), '补数批次 '+str(stamp or '缺失'))
+        if paths.unified():
+            result['wealth'] = unified_status(day, now or datetime.now(decision_feed.BJ))
         if paths.enabled('backup'):
             result['backup'] = backup.check_receipt(day)
         return result
@@ -257,16 +335,22 @@ def run(now):
                 receipt['busy'] = name
                 save()
                 return
-        checks = receipt['before'] = inspect_day(day)
+        checks = receipt['before'] = inspect_day(day,now=now) if paths.unified() else inspect_day(day)
         save()
         if core:
             from ashare import day_status
             day_status.repair(now, attempt)
+            if paths.unified() and late:
+                from ashare import strategy_daily
+                receipt['research'] = strategy_daily.status(day, same_day_now())
+            if (paths.unified() and not checks['wealth'][0] and not checks['wealth'][1].startswith('封存有缺口')
+                    and day_status.close_check(day)[0]):
+                attempt('wealth', sync_close, same_day_now())
             if paths.enabled('backup') and not checks['backup'][0] and day_status.close_check(day)[0]:
                 attempt('backup', backup.sync, daily.log, now.date())
             if following:
                 attempt('report', report)
-            receipt['after'] = inspect_day(day)
+            receipt['after'] = inspect_day(day,now=same_day_now()) if paths.unified() else inspect_day(day)
             receipt['pending'] = [key for key,(ok,_) in receipt['after'].items() if not ok]
             if following and receipt.get('report_pending') != []:
                 receipt['pending'].append('report')

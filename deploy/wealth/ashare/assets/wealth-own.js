@@ -124,6 +124,7 @@ function ownMessages(){
     if(!d.delivery_state) return `<div class="line digest"><span>${esc(d.title)}<small>${esc(d.text)}</small></span><small>${esc(d.at.slice(11,16))}</small></div>`;
     const seen=['明确拒绝','发送前受阻'].includes(d.delivery_state)?'':` · ${d.received?'已实收':'实收待确认'} · ${d.read?'已读':'阅读待确认'}`;
     return `<details class="entry" data-k="digest-${esc(d.at)}-${esc(d.title)}"><summary><span><b>${esc(d.title)}　${esc(d.at.slice(11,16))}</b><br><small>${esc(d.delivery_state)}${seen}</small></span></summary>
+      ${d.submitted_at?`<p>提交 ${when(d.submitted_at)}${d.finished_at?' · 渠道返回 '+when(d.finished_at):' · 渠道结果待核'}</p>`:''}
       <p>${d.at.slice(11,16)==='22:00'?`次日计划版本 ${esc(d.version?.slice(0,10)||'待核')}`:messageVersion(d.version)}</p>${d.details.length?d.details.map(([label,value])=>`<p><b>${esc(label)}</b><br>${esc(value)}</p>`).join(''):`<p>${esc(d.text)}</p>`}<a href="#home">查看当前简报 ›</a></details>`;
   }).join('');
   return `<div class="columns"><div>${block('今日提醒 <small>模拟账户</small>',rows.map(noticeRow).join('')||`<p>${none}</p>`)}</div>
@@ -224,7 +225,7 @@ function pulseCard(){
   const head=p?`<small>${when(p.at)} ${esc(p.phase)} · 版本 ${esc(p.id.slice(0,10))}</small>`:'';
   const swap=change?`<p>${esc(change.at)} ${change.previous?titleOf(change.previous)+' → ':''}${change.current?titleOf(change.current):'暂无首选'} · ${esc(change.reason)}</p>`:'';
   const rows=ranked.slice(0,5).map((r,i)=>`<button class="line" data-desk="find" value="${esc(r.code)}"><span><b>${i+1}　${titleOf(r.code)}</b><small>${esc(r.origin||'AI 研究')} · ${esc(r.industry||data.summary[r.code]?.[1]||'行业待核')}</small></span><span class="${tone(r.net)}">${r.net==null?'资金待核':deskFlow(r.net)} ›</span></button>`+
-    `<details data-k="pick-${esc(r.code)}"><summary>为什么关注</summary><p>${esc(r.reason)}</p><p>放弃条件 · ${esc(r.invalidation)}</p></details>`).join('');
+    `<details data-k="pick-${esc(r.code)}"><summary>为什么关注</summary><p>${esc(deskReason(r))}</p><p>放弃条件 · ${esc(r.invalidation)}</p></details>`).join('');
   let detail='';
   if(p){
     const sectors=p.sectors.map(s=>`${esc(s.industry)} ${deskFlow(s.net)}（${s.count} 只）`).join('、');
@@ -335,7 +336,9 @@ function ownMore(){
 
 function drawOwn(){
   const host=byId('own');
-  const html=!own&&view==='home'?openingMarket():view==='ask'?deskConversation(desk.code,deskAccount()):ownPages[view]();
+  const html=desk.stale&&(view==='home'||view==='ask')?
+    `<section class="ws-panel" role="status"><p>${esc(desk.error)}</p>${btn('read-book','重新读取')}</section>`:
+    !own&&view==='home'?openingMarket():view==='ask'?deskConversation(desk.code,deskAccount()):ownPages[view]();
   if(host.drawn===html) return;
   const open=[...host.querySelectorAll('details[open][data-k]')].map(d=>d.dataset.k);
   const held=host.contains(document.activeElement)&&document.activeElement,key=held&&held.closest('details[data-k]')?.dataset.k;
@@ -384,11 +387,12 @@ async function renderOwn(message='',resume=false,quiet=false){
   try{
     const book=requestBook({op:'read'});
     const codes=direct?deskUniverse().codes.join():null;
-    if(direct) loadDeskTape();
+    if(direct) loadDeskTape(book);
     const result=await book;
     // 退出时页面内容已移除，晚到的账本不再使用。
     if(run!==ownRun||!byId('own')) return;
     own=result;ownAt=result.opened_at;ownRead=asked;
+    if(view==='home'||stockChat) alignDeskTape(desk.tape);
     if(resume&&!quiet) status.textContent='已重新核对账本和报价。';
     else if(status.querySelector('[data-do=read-book]')) status.textContent='';
     drawOwn();ownCaption();

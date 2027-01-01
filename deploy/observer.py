@@ -21,7 +21,8 @@ LABELS = {'00': '香港连接', 'clock': '两端时钟偏差超过两分钟', 'c
           '20':'晨报 AI 全文受理','21':'午间 AI 全文受理','22':'尾盘 AI 全文受理',
           '23':'收盘 AI 全文受理','24':'盘前 AI 全文受理','25':'AI 收盘事前记录',
           '26':'上日收评盘前核对','27':'本地收盘初筛',
-          '28':'百万模拟日结与日证','29':'百万模拟次日研究结果',
+          '28':'百万模拟日结与日证','29':'百万模拟次日研究产物（独审另核）',
+          'switches':'统一版必要开关','health':'健康中心业务复核',
           '30':'竞价复核全文受理','31':'次日计划全文受理',
           'bars':'日线及复权','feed':'个股补数','trend':'趋势研究','model':'模型研究',
           'decision':'决策页批次','ai':'AI 收盘数据同步','fund':'ETF 净值与全收益',
@@ -64,7 +65,7 @@ def schedule(now, formal=False, *, core=False):
     return plan
 
 
-def independent_plan(now, home):
+def independent_plan(now, home, *, required=False):
     from ashare import paths
     if exchange_calendar.is_session(now.date()) is not True:
         return {}
@@ -72,16 +73,16 @@ def independent_plan(now, home):
     if (home/'unified_enabled').is_file():
         from .hk_probe import STAGES, NOTICES, UNIFIED_NOTICES
         slots.update({key: SLOTS[key] for key in STAGES})
-        if (home/'notify_enabled').is_file() and (home/'relay_enabled').is_file():
+        if required or (home/'notify_enabled').is_file() and (home/'relay_enabled').is_file():
             slots.update({key: (int(hm), 2) for key, hm in (NOTICES | UNIFIED_NOTICES).items() if key != '24'})
     elif (home/'notify_enabled').is_file() and (home/'preopen_notify_enabled').is_file():
         slots['24'] = (845, 40)
-    million = (home/'million_writer_enabled').is_file()
+    million = required or (home/'million_writer_enabled').is_file()
     if million:
         slots['28'] = (1630, 10)
-    if (home/'research_jobs_enabled').is_file() and (home/'scout_local_enabled').is_file() and not paths.paused(now.date()):
+    if required or (home/'research_jobs_enabled').is_file() and (home/'scout_local_enabled').is_file() and not paths.paused(now.date()):
         slots['27'] = (2015, 12)
-        if million and (home/'million_relay_enabled').is_file():
+        if million and (required or (home/'million_relay_enabled').is_file()):
             slots['29'] = (2045, 60) if (home/'unified_enabled').is_file() else (2015, 12)
     if (home/'publish_enabled').is_file():
         slots['19'] = (2325, 10)

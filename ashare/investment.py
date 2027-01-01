@@ -357,11 +357,7 @@ def decide(scan, reports, observations, now, book):
                 row.update(status='需重评',issues=['退出请指定股数或持仓比例'])
                 continue
             size = plan.get('qty') or row['held'] * plan.get('sell_pct',100) // 100
-            size = min(size,row['sellable'])
-            if size < row['sellable']:
-                size = size // 100 * 100
-                if code.startswith('sh68') and size < 200:
-                    size = 0
+            size = ledger._size(code, min(size,row['sellable']), row['sellable'])
             if not size or q['bid_qty'] < size:
                 row.update(status='需重评', issues=['退出数量或对手盘不足'])
                 continue
@@ -437,7 +433,7 @@ def dispatch(pre, packet, now, url, allowed, *, quote_at=ledger.quote_at_accepta
                 detail = pre.link(report,(pre.ROOT/'reader.bin').read_bytes())
             updated = ledger.push_trade(pre, plan, detail, valid, quote_at, prices=prices, clock=clock)
         except BaseException as exc:
-            status = ledger.delivery_state(ledger.delivery_receipt(plan['message_id']))
+            status = ledger.delivery_state(ledger.delivery_receipt(plan['message_id']),plan['message_id'])
             if status in ('未发送','已受理') or not isinstance(exc,(RuntimeError,ValueError,OSError)):
                 # 受理后取价中断时保留渠道事实，由账本按原时刻恢复。
                 review_row.update(status=status, issues=['入账待核' if status=='已受理' else status])
@@ -447,7 +443,7 @@ def dispatch(pre, packet, now, url, allowed, *, quote_at=ledger.quote_at_accepta
             updated = None
         if updated is None:
             book = ledger.update(clock())
-            status = ledger.delivery_state(ledger.delivery_receipt(plan['message_id']))
+            status = ledger.delivery_state(ledger.delivery_receipt(plan['message_id']),plan['message_id'])
             result['errors'].append(f"{plan['code']} {status}")
             review_row.update(status=status, issues=[status])
         else:

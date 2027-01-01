@@ -125,19 +125,21 @@ def _inputs(folder, archives):
     return data
 
 
-def record_close(folder, archives):
+def record_close(folder, archives, *, day=None):
     """只在晚版封存后追加同日研究。正式目录只读，重跑保留原件。"""
     from scripts import release
     from .wealth_research import review_archive
     root = archives.parents[3]
-    latest = max((root/'brief').glob('????-??-??.json'), default=None)
+    latest = root/'brief'/f'{day}.json' if day else max((root/'brief').glob('????-??-??.json'), default=None)
+    if day and not latest.is_file():
+        raise ValueError('缺当日收盘简报 '+day)
     if not latest:
         return None
-    day = latest.stem
     store = folder/'close-research'
     dest = store/latest.name
-    if dest.exists():
-        return '已记录 '+day
+    if day is None and dest.exists():
+        return '已记录 '+latest.stem
+    day = latest.stem
     seals = list((archives/day).glob('final-*.json.gz'))
     if len(seals)!=1:
         return '等待唯一晚版 '+day
@@ -153,11 +155,27 @@ def record_close(folder, archives):
     page = root.parent/'复盘/个股分析.html'
     if not page.is_file():
         return '等待个股页 '+day
+    text = page.read_text('utf8')
+    market = release.read(folder/'market.json') if (folder/'market.json').is_file() else {}
+    if market and market.get('marketDay') != day:
+        raise ValueError('财富行情与研究日期不符')
+    binding = dict(final=digest, page=sha256(text.encode()).hexdigest(), brief=sha256(latest.read_bytes()).hexdigest(),
+                   quoteVersion=market.get('quoteVersion'), decisionUpdated=market.get('decisionUpdated'),
+                   financeVersion=market.get('financeVersion'), decisionId=market.get('decisionId'))
+    if dest.exists():
+        old = release.read(dest)
+        if old['day'] != day or old['final'] != digest or old['mode'] != report['mode']:
+            raise ValueError('原研究与晚版封存不符')
+        if all(old.get(k) == v for k,v in binding.items()):
+            return '已记录 '+day
+        prior_version = store/'versions'/day/(sha256(dest.read_bytes()).hexdigest()+'.json')
+        prior_version.parent.mkdir(parents=True, exist_ok=True)
+        if not prior_version.exists():
+            prior_version.write_bytes(dest.read_bytes())
     previous = max((p for p in store.glob('????-??-??.json') if p.stem<day),default=None)
     prior = release.read(previous)['history'] if previous else {}
-    text = page.read_text('utf8')
     result = review_archive(root/'daily'/day,text,prior)
-    result.update(final=digest, page=sha256(text.encode()).hexdigest(), mode=report['mode'],
+    result.update(**binding, mode=report['mode'],
                   issues=report['issues'], forward_eligible=False, previous=previous.stem if previous else None)
     store.mkdir(exist_ok=True)
     release.write(dest,result)

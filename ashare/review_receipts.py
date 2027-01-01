@@ -4,6 +4,47 @@ from hashlib import sha256
 from time import monotonic_ns
 
 
+RESEARCH_MODELS = {'Birch':'gemini-4-neon', 'Cedar':'gpt-6.3-astra', 'Maple':'claude-opus-5-6'}
+
+
+def plan_verified(call):
+    return (call.get('model') == call.get('actual_model') == call.get('returned') and bool(call.get('model'))
+            and all(call.get(k) for k in ('response_id','context_id','version'))
+            and type(call.get('cost_fen')) is int and call['cost_fen'] >= 0)
+
+
+def screen_verified(call):
+    return (plan_verified(call) and call['model'] == RESEARCH_MODELS['Cedar'] and bool(call.get('answer'))
+            and call.get('reasoning_effort') == 'high' and call.get('reviewer') == 'Cedar')
+
+
+def research_issues(calls, digest, screens=()):
+    """核对深研外层回执；正式探针也从原件重算，不信任已保存的 verified。"""
+    if calls.keys() != RESEARCH_MODELS.keys() or any(c.get('status') != '已答' for c in calls.values()):
+        return ['缺答']
+    issues = []
+    if any(not screen_verified(c) for c in screens):
+        issues.append('初研模型、上下文或费用待核')
+    for name, model in RESEARCH_MODELS.items():
+        call = calls[name]
+        if (not all(call.get(k) == model for k in ('actual_model','model','returned'))
+                or call.get('reviewer') != name or call.get('reasoning_effort') != 'high'
+                or call.get('scope') != 'decision' or not (call.get('version') or '').strip()):
+            issues.append(name+' 实际模型或版本待核')
+        if not digest or call.get('packet_digest') != digest or not all(
+                call.get('trace', {}).get(k) for k in ('request_sha256','response_sha256')):
+            issues.append(name+' 同版请求或响应待核')
+        if type(call.get('cost_fen')) is not int or call['cost_fen'] < 0:
+            issues.append(name+' 费用待核')
+    for key, label in (('response_id','响应'),('context_id','独立上下文')):
+        ids = {c[key] for c in calls.values() if c.get(key)}
+        if len(ids) != 3:
+            issues.append(label+'凭证缺失或重复')
+        if ids.intersection(c.get(key) for c in screens):
+            issues.append('发现与深研复用'+label+'凭证')
+    return issues
+
+
 def ask_logged(instruction, packet, receipt):
     """每日单路研究沿用盲评的外层响应取证，失败也保留已取得的凭证。"""
     from . import ai_relay

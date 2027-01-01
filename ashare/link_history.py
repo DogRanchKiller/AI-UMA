@@ -300,7 +300,7 @@ def _financial(raw, received, disclosures, decision):
                 ambiguous=[n.decode() for n, size in counts.items() if size > 1])
 
 
-def _documents(folder, cutoff, originals):
+def _documents(folder, cutoff, originals, *, published_day=None):
     package = json.loads((folder / 'index.json').read_bytes())
     if package['source'] != 'CNINFO' or package['day'] != folder.parent.name:
         raise ValueError('巨潮索引不符')
@@ -313,6 +313,8 @@ def _documents(folder, cutoff, originals):
                 if r.get('http') == 200 and r.get('received') and _instant(r['received']) <= cutoff:
                     receipts[r.get('file'), r.get('sha256')] = r
     for key, item in package['announcements'].items():
+        if published_day and item['day'] != published_day:
+            continue
         if not key.isdigit() or not item.get('pdf') or item['day'] > str(cutoff.date()):
             continue
         digest = item['pdf']['sha256']
@@ -331,6 +333,8 @@ def _documents(folder, cutoff, originals):
             raise ValueError('巨潮查询与回执不符')
         raw = _raw(folder/'raw'/(key+'.PDF'), digest)
         _pdf(key, item['code'], query, raw, _instant(receipt['received']), originals)
+        originals[key]['received'] = max(_instant(receipt['received']),
+            _instant(receipts[name, hashlib.sha256(query_raw).hexdigest()]['received'])).isoformat()
 
 
 def _pdf(key, code, query, raw, received, originals):

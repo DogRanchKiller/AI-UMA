@@ -2,6 +2,8 @@
 from collections import Counter
 from contextlib import closing
 from datetime import date, datetime, timedelta
+import csv
+import io
 import json
 import re
 import sqlite3
@@ -14,19 +16,22 @@ def _fact(source, published, received, value, quality='原档'):
     return dict(source=source, published=published, received=received, quality=quality, value=value)
 
 
-def _world(folder, day, cutoff, world, gaps):
+def _world(folder, day, cutoff, world, gaps, *, macro_only=False):
     index = json.loads((folder/'index.json').read_bytes())
-    if index['day'] != str(day):
+    if index['day'] != folder.parent.name or (not macro_only and index['day'] != str(day)):
         raise ValueError('市场背景错日')
     end = min(cutoff, datetime.combine(day, datetime.max.time(), minute.BJ))
 
     def original(name, url):
         meta = index['sources'][name]
         at = history._instant(meta['captured'])
-        if meta['source'] != url or at > cutoff or at.date() < day:
+        if meta['source'] != url or at > cutoff or str(at.date()) < index['day']:
             raise ValueError('来源或时点待核')
         return history._raw(folder/name, meta['sha256']), at
 
+    if macro_only:
+        _macro(original, day, end, world, gaps, True)
+        return
     for symbol in (*overseas._US, 'KOSPI', '.N225', 'hkHSI'):
         try:
             name = symbol + '.csv'
@@ -47,6 +52,10 @@ def _world(folder, day, cutoff, world, gaps):
         world['Shibor'] = _fact('中国货币网', stamp.replace(tzinfo=minute.BJ).isoformat(), at.isoformat(), text)
     except history.BAD:
         gaps['Shibor待核'] += 1
+    _macro(original, day, end, world, gaps, False)
+
+
+def _macro(original, day, end, world, gaps, prior):
     reports = {}
     for filename, suffix in [('releases.html', ''), ('releases-2.html', 'index_1.html')]:
         try:
@@ -56,15 +65,20 @@ def _world(folder, day, cutoff, world, gaps):
         except history.BAD:
             continue
     for key in context._TOPICS:
+        if key in world:
+            continue
         try:
             item, listing_at = reports[key]
             raw, at = original(item[0].split('/')[-1], context._NBS+item[0])
             text = context._report(raw, key, item, min(end, at))
             stamp = re.search(r'<meta name="PubDate" content="([^"]+)"', raw.decode('utf8'))[1]
             published = datetime.strptime(stamp, '%Y/%m/%d %H:%M').replace(tzinfo=minute.BJ)
-            world[key] = _fact('国家统计局', published.isoformat(), max(at, listing_at).isoformat(), text)
+            world[key] = _fact('国家统计局', published.isoformat(), max(at, listing_at).isoformat(), text,
+                               '此前已收月报，未核最新修订' if prior else '原档')
+            gaps.pop(key+'待核', None)
         except history.BAD:
-            gaps[key+'待核'] += 1
+            if not prior:
+                gaps[key+'待核'] += 1
 
 
 def _imports(day, cutoff, manifest, world, gaps):
@@ -160,7 +174,7 @@ def _decisions(day, cutoff, stocks, gaps, feed):
         return
     # 旧档只记北京时间到分钟，保守等该分钟结束再用。
     stamp = history._instant(feed.get('collected_at') or feed['updated']+':59.999999+08:00')
-    if stamp > cutoff or str(stamp.date()) != day or stamp.hour < 15:
+    if feed.get('day') != day or stamp > cutoff or str(stamp.date()) != day or stamp.hour < 15:
         gaps['决策补数时点待核'] += 1
         return
     for code, report in feed['reports'].items():
@@ -180,32 +194,91 @@ def _decisions(day, cutoff, stocks, gaps, feed):
     for code, quote in feed['quotes'].items():
         try:
             value = {k: history._number(quote[k]) for k in ('pe','pb') if quote.get(k) is not None}
-            if value and not any(quote.get(k) for k in ('issues','conflict','stale')):
-                stocks.setdefault(code, {})['valuation'] = _fact('腾讯', None, stamp.isoformat(), value)
+            if (value and not any(quote.get(k) for k in ('issues','conflict','stale'))
+                    and (not quote.get('available_at') or history._instant(quote['available_at']) <= stamp)):
+                row = stocks.setdefault(code, {})
+                prev = row.get('valuation', {}).get('value', {})
+                if any(prev[k] != value[k] for k in prev.keys() & value.keys()):
+                    row.pop('valuation')
+                    gaps['腾讯同日估值不一致'] += 1
+                else:
+                    row['valuation'] = _fact('腾讯', quote.get('available_at'), stamp.isoformat(), value)
         except history.BAD:
             gaps['估值待核'] += 1
     for code, news in feed['news'].items():
         try:
+            if (any(news.get(k) for k in ('issues','conflict','stale')) or
+                    news.get('available_at') and history._instant(news['available_at']) > stamp):
+                raise ValueError('公告待核')
             titles = [dict(day=r['day'], title=r['title']) for r in news['rows']
-                      if date.fromisoformat(r['day']) <= stamp.date() and r.get('title')]
+                      if stamp.date()-timedelta(days=6) <= date.fromisoformat(r['day']) <= stamp.date() and r.get('title')
+                      and (not r.get('available_at') or history._instant(r['available_at']) <= stamp)]
             if titles and news.get('source'):
                 stocks.setdefault(code, {})['titles'] = _fact(news['source'], None, stamp.isoformat(), titles, '仅标题')
         except history.BAD:
             gaps['公告标题待核'] += 1
 
 
-def _supplements(folder, cutoff, stocks, bars, gaps):
-    day = folder.name
+def _prior(day, cutoff, universe, stocks, world, gaps):
+    """只补已披露的事实；不把旧价格、估值或旧查询当成当日覆盖。"""
+    since = str(day-timedelta(days=6))
+    for path in sorted((paths.DATA/'decision').glob('????-??-??.json'), reverse=True):
+        if not str(day-timedelta(days=30)) <= path.stem < str(day):
+            continue
+        feed = decision_feed.read(path.stem, previous_funds=False)
+        previous = {}
+        try:
+            _decisions(path.stem, cutoff, previous, Counter(), dict(feed, quotes={}))
+        except history.BAD:
+            gaps['历史披露时点待核'] += 1
+            continue
+        for code in previous.keys() & universe.keys():
+            row = stocks[code]
+            report = previous[code].get('financial')
+            if report and 'financial' not in row and report['value']['period'] >= str(day-timedelta(days=185)):
+                row['financial'] = dict(report, quality='此前已收财报，最新披露及重述待核')
+            titles = previous[code].get('titles')
+            if titles and 'titles' not in row:
+                recent = [r for r in titles['value'] if r['day'] >= since]
+                if recent:
+                    row['titles'] = dict(titles, value=recent, quality='此前已收标题，非当日公告核查')
+    for folder in sorted((paths.DATA/'research-evidence').glob('????-??-??'), reverse=True):
+        if not since <= folder.name < str(day):
+            continue
+        if (folder/'context/index.json').is_file() and not context._TOPICS.keys() <= world.keys():
+            try:
+                _world(folder/'context', day, cutoff, world, gaps, macro_only=True)
+            except history.BAD:
+                gaps['历史月报待核'] += 1
+        _notices(folder, cutoff, stocks, gaps, prior=True)
+
+
+def _notices(folder, cutoff, stocks, gaps, *, prior=False):
     docs = {}
     if (folder/'notice/index.json').is_file():
         try:
-            history._documents(folder/'notice', cutoff, docs)
+            history._documents(folder/'notice', cutoff, docs, published_day=folder.name if prior else None)
         except history.BAD:
             gaps['巨潮原件待核'] += 1
         for doc in docs.values():
+            if prior and (doc['code'] not in stocks or doc['day'] != folder.name):
+                continue
             value = {k:doc[k] for k in ('id','title','sha256')}
-            stocks.setdefault(doc['code'], {}).setdefault('notices', []).append(
-                _fact('巨潮', doc['day'], doc['received'], value, '原件已核，正文待核'))
+            notices = stocks.setdefault(doc['code'], {}).setdefault('notices', [])
+            if not any(n['value']['id'] == doc['id'] for n in notices):
+                notices.append(_fact('巨潮', doc['day'], doc['received'], value, '原件已核，正文待核'))
+
+
+def _disagrees(row, bar):
+    value = row.get('quote', {}).get('value', {})
+    # 行情成交量为手，原始日线为股；腾讯取整到手、元。
+    return any(k in value and abs(value[k]*scale - bar[i]) > tol for i, (k, scale, tol) in enumerate(
+        [(k, 1, 1e-6) for k in history.OHLC] + [('volume', 100, 50), ('amount', 1, .5)]))
+
+
+def _supplements(folder, cutoff, stocks, bars, gaps):
+    day = folder.name
+    _notices(folder, cutoff, stocks, gaps)
     receipts = folder/'market/receipts.jsonl'
     if not receipts.is_file():
         return
@@ -231,8 +304,13 @@ def _supplements(folder, cutoff, stocks, bars, gaps):
                 continue
             quote = dict(zip(history.OHLC, other[:4]), preclose=float(last['preclose']), volume=other[4]/100, amount=other[5])
             checked = research_market._check(day, c, quote, record)
+            if _disagrees(row, other):
+                row['conflict'] = '收盘与 BaoStock 量价额不一致'
+                continue
             if c in bars:
                 row['paired'] = '通达信与 BaoStock 量价额一致'
+            elif 'quote' in row and row['quote']['source'] != 'BaoStock' and 'amount' in row['quote']['value']:
+                row['paired'] = '收盘与 BaoStock 量价额一致'
             row['independent'] = _fact('BaoStock', None, record['received'], dict(close=other[3], **checked), '独立日线')
         except history.BAD:
             gaps['独立日线待核'] += 1
@@ -249,7 +327,8 @@ def _compare_close(day, cutoff, stocks, bars):
             if history._instant(published) > cutoff:
                 continue
             report = link_store.read(db, key)
-            if report['day'] != day or history._instant(report['completed']) > cutoff:
+            if ((report['day'], report['slot'], report['mode']) != (day, 'close', 'live') or
+                    history._instant(report['completed']) > history._instant(published)):
                 continue
             sources = {}
             for name, digest in report['evidence'].items():
@@ -261,20 +340,30 @@ def _compare_close(day, cutoff, stocks, bars):
                 continue
             paired = sources['tencent'].keys() & sources['sina'].keys()
             conflicts, rounding, external, checked = 0, 0, 0, 0
-            for c in paired:
+            for c in sorted(paired):
                 a, b = sources['tencent'][c], sources['sina'][c]
-                if any(history._instant(q['received_at']) > cutoff for q in (a,b)):
+                if any(not q.get('received_at') or history._instant(q['received_at']) > history._instant(report['completed'])
+                       for q in (a,b)):
                     continue
                 checked += 1
                 values = [tuple(q[k] for k in (*history.OHLC,'shares','amount')) for q in (a,b)]
                 if c in bars:
                     external += 1
                     values.append(bars[c])
-                if any(max(col)-min(col) > tol for col,tol in zip(zip(*values), (1e-6,)*4+(50,.5))):
-                    stocks.setdefault(c, {})['conflict'] = '跨源日线量价差异超出容差'
+                row = stocks.setdefault(c, {})
+                if (any(max(col)-min(col) > tol for col,tol in zip(zip(*values), (1e-6,)*4+(50,.5)))
+                        or any(_disagrees(row, v) for v in values)):
+                    row['conflict'] = '跨源日线量价差异超出容差'
                     conflicts += 1
-                elif values[0] != values[1]:
-                    rounding += 1
+                else:
+                    rounding += int(values[0] != values[1])
+                    row['paired'] = '腾讯与新浪收盘量价额一致（含取整容差）'
+                    # 仅留交叉核验凭据，不能替补正式行情。与主快照同源的不算独立证据。
+                    provider = row.get('quote', {}).get('source')
+                    if provider and 'independent' not in row:
+                        source, ref = ('腾讯', a) if provider == '新浪' else ('新浪', b)
+                        row['independent'] = _fact(source, day+'T'+ref['quote_time']+'+08:00', ref['received_at'],
+                            {k:ref[k] for k in ('close','shares','amount')}, '隔离收盘对照，仅核验')
             return dict(version=key, published=published, sources=['腾讯','新浪'], paired=checked,
                         rounding=rounding, tdx=external, conflicts=conflicts, expected=report['snapshot']['expected'])
 
@@ -283,16 +372,19 @@ def _snapshot(scan, cutoff, stocks, gaps):
     day = scan['day']
     classification = scan.get('classification', {})
     received = {}
+    market = {}
     for name in ('market','midday'):
         try:
             folder = paths.day_dir(day)
             meta = json.loads((folder/(name+'.receipt.json')).read_bytes())
             at = history._instant(meta['received'])
-            if (at > cutoff or at < history._instant(day+('T15:00:00' if name=='market' else 'T11:30:00')+'+08:00')
-                    or name == 'midday' and meta['source'] != scan['quote_source']
-                    or name == 'market' and (meta['sha256'] != scan.get('market_sha256') or meta['source'] != scan['quote_source'])):
+            if (str(at.date()) != day or at > cutoff or at < history._instant(day+('T15:00:00' if name=='market' else 'T11:30:00')+'+08:00')
+                    or meta['source'] != scan['quote_source']
+                    or name == 'market' and meta['sha256'] != scan.get('market_sha256')):
                 raise ValueError('快照回执不符')
-            history._raw(folder/(name+'.csv'), meta['sha256'])
+            raw = history._raw(folder/(name+'.csv'), meta['sha256'])
+            if name == 'market':
+                market = {r['code']: r for r in csv.DictReader(io.StringIO(raw.decode('utf-8-sig')))}
             received[name] = at
         except history.BAD:
             gaps[name+'落档回执待核'] += 1
@@ -301,20 +393,47 @@ def _snapshot(scan, cutoff, stocks, gaps):
         if any(q.get(k) for k in ('conflict','issues','stale')):
             row['conflict'] = '快照异常'
             continue
-        if (q.get('available_at') and q.get('collected_at') and q.get('quote_source')
+        stamp = investment._instant(q.get('available_at'))
+        if stamp:
+            stamp = stamp.astimezone(minute.BJ)
+        if (stamp and stamp.hour >= 15 and str(stamp.date()) == day and q.get('collected_at') and q.get('quote_source')
                 and investment._evidence_visible(dict(q,visible=q['available_at']),day,cutoff)):
-            row['quote'] = _fact(q['quote_source'], q['available_at'], q.get('collected_at'),
-                                 {k:q.get(k) for k in ('close','pct','volume')})
+            try:
+                value = {k:history._number(q[k]) for k in ('close','pct','volume') if q.get(k) is not None}
+                if value['close'] <= 0 or value.get('volume', 1) <= 0:
+                    raise ValueError('价格或成交量无效')
+                row['quote'] = _fact(q['quote_source'], q['available_at'], q['collected_at'], value)
+                if code in market:
+                    raw = market[code]
+                    if (raw['trade_date'] != day or float(raw['close']) != value['close']
+                            or float(raw['volume']) != value['volume']):
+                        row['conflict'] = '初筛与收盘原件不一致'
+                        continue
+                    amount = history._number(raw['amount'])
+                    if amount <= 0:
+                        raise ValueError('成交额待核')
+                    value['amount'] = amount
+                    value.update({k:history._number(raw[k]) for k in ('open','high','low') if raw.get(k)})
+                    if raw.get('quote_source') == '腾讯':
+                        ratios = {k:history._number(raw[k]) for k in ('pe','pb') if raw.get(k) and float(raw[k]) != 0}
+                        if ratios:
+                            row['valuation'] = _fact('腾讯', q['available_at'], q['collected_at'], ratios, '收盘快照')
+            except history.BAD:
+                gaps['收盘字段待核'] += 1
         if q.get('industry') and not q.get('current_industry'):
             gaps['行业过期'] += 1
         if q.get('current_industry') and q.get('industry'):
             at = investment._instant(classification.get('received')) if classification else received.get('market')
-            if at and at <= cutoff:
+            if at and at <= cutoff and (not classification or (classification.get('as_of') == day and
+                    classification.get('updated', {}).get(code, '待核') <= day)):
                 row['industry'] = _fact(classification.get('source') or scan['quote_source'],
                                         classification.get('updated',{}).get(code), at.isoformat(), q['industry'])
         if 'market' in received and scan.get('flow_source') and q.get('net') is not None:
             value = dict(net=q['net'], pm=q.get('pm') if 'midday' in received else None)
-            row['flow'] = _fact(scan['flow_source'], None, max(received.values()).isoformat(), value, '落档可见，发布时间待核')
+            quality = '落档可见，发布时间待核'
+            if scan['flow_source'] == '新浪':
+                quality += '；新浪个股净额，非东财主力口径，尾盘竞价覆盖待核'
+            row['flow'] = _fact(scan['flow_source'], None, max(received.values()).isoformat(), value, quality)
     for item in scan.get('research',{}).get('candidates',[]):
         for e in item.get('sources',[]):
             if e['kind'] != '全天净额':
@@ -326,6 +445,10 @@ def _snapshot(scan, cutoff, stocks, gaps):
                 row.pop('flow', None)
                 gaps['资金冲突或时点待核'] += 1
             elif e.get('visible') and e.get('source') and e.get('fact') is not None:
+                if ('flow' in row and (row['flow']['source'] != e['source'] or row['flow']['value']['net'] != e['fact'])):
+                    row.pop('flow')
+                    gaps['资金冲突或时点待核'] += 1
+                    continue
                 row['flow'] = _fact(e['source'], e['visible'], e.get('collected_at'),
                                     dict(net=e['fact'], pm=row.get('flow',{}).get('value',{}).get('pm')))
 
@@ -338,6 +461,7 @@ def build(scan, cutoff, *, manifest=None, feed=None):
         raise ValueError('决策时点须带时区且不早于研究日')
     cutoff = cutoff.astimezone(minute.BJ)
     stocks, world, gaps = {}, {}, Counter()
+    universe = scan.get('universe', {})
     folder = paths.DATA/'research-evidence'/day
     packs = _imports(day, cutoff, manifest, world, gaps)
     bars = packs.get(day, {}).get('rows', {})
@@ -345,7 +469,8 @@ def build(scan, cutoff, *, manifest=None, feed=None):
     for label, reader, args in [('快照',_snapshot,(scan,cutoff,stocks,gaps)),
                                 ('决策补数',_decisions,(day,cutoff,stocks,gaps,feed)),
                                 ('独立原件',_supplements,(folder,cutoff,stocks,bars,gaps)),
-                                ('市场背景',_world,(folder/'context',when,cutoff,world,gaps))]:
+                                 ('市场背景',_world,(folder/'context',when,cutoff,world,gaps)),
+                                 ('历史披露',_prior,(when,cutoff,universe,stocks,world,gaps))]:
         try:
             reader(*args)
         except history.BAD:
@@ -357,20 +482,26 @@ def build(scan, cutoff, *, manifest=None, feed=None):
     if comparison is None:
         gaps['跨源收盘对照待核'] += 1
     for c, row in stocks.items():
-        quote = row.get('quote',{}).get('value',{})
-        if c in bars and quote and (abs(quote['close']-bars[c][3]) > 1e-6 or abs(quote['volume']*100-bars[c][4]) > 50):
-            row['conflict'] = '收盘与通达信量价不一致'
+        if c in bars and _disagrees(row, bars[c]):
+            row['conflict'] = '收盘与通达信量价额不一致'
         if row.get('conflict'):
             gaps['行情冲突'] += 1
-            for key in ('quote','independent','valuation','flow','paired'):
+            for key in ('quote','minute','independent','valuation','flow','paired'):
                 row.pop(key, None)
             bars.pop(c, None)
     missing = sorted(set((*overseas._US, 'KOSPI','.N225','hkHSI','fx_susdcny','hf_GC','hf_CL','Shibor',*context._TOPICS))-world.keys())
     coverage = {key:sum(key in row for row in stocks.values()) for key in
                 ('quote','minute','flow','industry','financial','valuation','titles','notices','independent','paired','conflict')}
-    universe = scan.get('universe',{})
-    coverage['rates'] = {k:round(sum(k in stocks.get(c,{}) for c in universe)/len(universe),6) if universe else None
-                         for k in coverage}
+    counts = Counter({k:0 for k in (*coverage, 'amount', 'pm', 'prior_financial', 'prior_titles')})
+    for c in universe:
+        row = stocks.get(c, {})
+        counts.update(row.keys() & coverage.keys())
+        counts['amount'] += 'amount' in row.get('quote', {}).get('value', {})
+        counts['pm'] += row.get('flow', {}).get('value', {}).get('pm') is not None
+        for key in ('financial', 'titles'):
+            counts['prior_'+key] += key in row and row[key]['received'][:10] < day
+    coverage['in_universe'] = dict(counts)
+    coverage['rates'] = {k:round(n/len(universe),6) if universe else None for k,n in counts.items()}
     coverage.update(universe=len(universe), history_days=len(packs),
                     venues={m:dict(daily=sum(c.startswith(m) for c in bars),
                                    minute=sum(c.startswith(m) and 'minute' in r for c,r in stocks.items())) for m in ('sh','sz','bj')},

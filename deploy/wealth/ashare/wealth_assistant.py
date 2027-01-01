@@ -31,11 +31,19 @@ def desk_reading(data, tape, code, topic, now):
                                  首价=prices[0], 最低=min(prices), 最高=max(prices), 末价=last[2],
                                  昨收=tape['refs'].get(code), 累计成交手=last[4], 累计成交元=last[5])
         sources.append(f"腾讯分时 {tape['day']} {last[1]}（{len(points)} 点）")
+    elif '竞价' in tape['phase']:
+        auction = tape['auction'].get(code)
+        if auction:
+            fields = {'竞价价格元':auction['price']} if 'price' in auction else {'买一元':auction['bid'],'卖一元':auction['ask']}
+            packet['集合竞价'] = dict(日期=tape['day'], 截至=auction['at'][11:19], **fields)
+            sources.append(f"集合竞价 {tape['day']} {auction['at'][11:19]}")
+        else:
+            sources.append('缺当档竞价')
     else:
         sources.append('缺分时')
     if '收盘简报' not in packet:
         sources.append('缺收盘简报')
-    if tape['day'] < str(now.date()) or tape['phase']=='盘中' and (not points or points[-1][1]<now.strftime('%H:%M')):
+    if tape['day'] < str(now.date()) or tape['phase'] in ('盘中','上午','下午','尾盘') and (not points or points[-1][1]<now.strftime('%H:%M')):
         sources.append('历史采样，非实时')
     reply = dict(source=' · '.join(sources), at=now.isoformat(timespec='seconds'))
     if topic=='volume' and not points:

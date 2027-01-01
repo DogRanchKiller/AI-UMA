@@ -34,7 +34,13 @@ def folder(tmp_path, monkeypatch):
     return path
 
 
-def test_original_columns_units_and_splits(folder):
+@pytest.mark.parametrize('timed,ratios', [(False, {}), (True, {}), (True, {'pe':None, 'pb':None}),
+                                          (True, {'pe':-12.34, 'pb':1.67})])
+def test_original_columns_units_and_splits(folder, timed, ratios):
+    if timed:
+        path = folder / 'market.csv'
+        pd.read_csv(path).assign(quote_source='腾讯', available_at=DAY+'T15:39:56+08:00',
+                                 collected_at=DAY+'T15:40:08.864455+08:00', **ratios).to_csv(path, index=False)
     item = sessions.import_sessions()[DAY]
     revision = item['revision']
     close = sessions.read_market(DAY, revision)
@@ -103,7 +109,7 @@ def test_wrong_midday_digest_is_a_gap_not_zero(folder):
         sessions.read_session(DAY, item['revision'], 'midday')
 
 
-@pytest.mark.parametrize('change', ['day', 'source', 'duplicate', 'summary', 'nonmain'])
+@pytest.mark.parametrize('change', ['day', 'source', 'duplicate', 'summary', 'nonmain', 'unknown', 'volume'])
 def test_reject_mismatched_close_but_report_other_gaps(folder, change):
     path = folder / 'market.csv'
     frame = pd.read_csv(path)
@@ -115,6 +121,10 @@ def test_reject_mismatched_close_but_report_other_gaps(folder, change):
         frame.loc[0, 'code'] = 'sz000001'
     elif change == 'summary':
         (folder / 'summary.json').write_text('{"day":"2026-12-15"}', encoding='utf-8')
+    elif change == 'unknown':
+        frame['unexpected'] = 1
+    elif change == 'volume':
+        frame.loc[0, 'volume'] = -1
     else:
         frame.loc[0, 'code'] = 'sz300001'
     frame.to_csv(path, index=False)

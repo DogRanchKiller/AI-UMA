@@ -21,6 +21,7 @@ _FIELDS = {
     'auction': 'code name pct close amount',
 }
 _LABELS = {'market': 'source.txt', 'midday': 'midday_source.txt'}
+_QUOTE_FIELDS = {'quote_source', 'available_at', 'collected_at', 'pe', 'pb'}
 
 
 def _revision(identity):
@@ -60,7 +61,8 @@ def _snapshot(slot, files, identity, revision):
         basis = 'midday.sha256'
     frame = pd.read_csv(BytesIO(files[name]), dtype={'code': str}, encoding='utf-8-sig')
     expected = set(_FIELDS[slot].split())
-    if frame.empty or not expected <= set(frame) <= expected | {'trade_date'}:
+    optional = _QUOTE_FIELDS if slot == 'market' else {'trade_date'}
+    if frame.empty or not expected <= set(frame) <= expected | optional:
         raise ValueError('快照为空或列不符')
     if not frame.code.is_unique or not frame.code.fillna('').map(board.is_main).all():
         raise ValueError('主板代码无效或重复')
@@ -136,7 +138,7 @@ def read_session(day: str, revision: str, slot: str) -> pd.DataFrame:
 def read_market(day: str, revision: str) -> pd.DataFrame:
     """还原 CSV 的列、顺序和原值；保留 ST、缺失值、手数及未清洗资金。"""
     frame = read_session(day, revision, 'market')
-    return frame.loc[:, frame.columns.isin(_FIELDS['market'].split())]
+    return frame.loc[:, frame.columns.isin(set(_FIELDS['market'].split()) | _QUOTE_FIELDS)]
 
 
 def _splits(close, noon):

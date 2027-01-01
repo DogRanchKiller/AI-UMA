@@ -31,14 +31,6 @@ def _sessions(start, days):
         raise ValueError('缺退出复核日')
 
 
-def _size(code, cap, sellable):
-    """按盘口上限取最大合法股数。卖出可一次带走零股，买入时 sellable 为 None。"""
-    if code.startswith(('sh68', 'bj')):
-        return cap if cap >= (200 if code.startswith('sh68') else 100) or cap == sellable else 0
-    odd = sellable % 100 if sellable else 0
-    return cap // 100 * 100 + (odd if cap % 100 >= odd else 0)
-
-
 def _order(day, code, quote, requested, *, held=0, sellable=None, cash=0, reference=None, sale_at=None):
     sell = sellable is not None
     side = 'bid' if sell else 'ask'
@@ -64,7 +56,7 @@ def _order(day, code, quote, requested, *, held=0, sellable=None, cash=0, refere
     if any(type(n) is not int or n <= 0 for n in (last, price, depth)):
         return dict(trade, issues=['缺现价或无有效对手盘'])
     cap = min(requested, depth, sellable) if sell else ai_million._affordable(cash, price, min(requested, depth))
-    qty = _size(code, cap, sellable)
+    qty = ai_million._size(code, cap, sellable)
     if not qty:
         return dict(trade, issues=['数量、深度或含费资金不足一个合法交易单位'])
     row = dict(code=code, finish=trade['quote_at'], action=trade['action'], price_fen=last, market=quote)

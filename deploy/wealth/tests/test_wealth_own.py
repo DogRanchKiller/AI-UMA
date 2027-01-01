@@ -38,6 +38,53 @@ def run(tmp_path, own, script):
     assert not done.returncode, done.stderr[-1500:]
 
 
+def test_desk_respects_first_and_keeps_only_unsent_draft_between_pulses(tmp_path):
+    run(tmp_path,dict(research_status='缺资料',plans=[]),r"""
+desk.code='sh600000';desk.phase='竞价揭晓';desk.tape={samples:{sh600000:'quote1'}};
+own.pulse={id:'v1',at:own.opened_at,watch:{},sectors:[],gaps:[],first:null,ranked:[{code:desk.code,reason:'仅供观察',qualified:false}]};
+assert.match(plain(deskBrief({profit:null},desk.phase,'')),/本档暂无首选/);
+const before=deskThread();before.topic='plan';before.turns.push({q:'为何换股'});before.draft='还未发送';
+own.pulse.id='v2';const after=deskThread();assert.notEqual(before,after);
+assert.equal(after.draft,'还未发送');assert.equal(after.topic,'');assert.deepEqual(after.turns,[]);
+desk.tape.samples.sh600000='quote2';assert.notEqual(after,deskThread());
+own.pulse.first=desk.code;own.pulse.ranked[0].qualified=true;
+assert.match(plain(deskBrief({profit:null},desk.phase,'')),/仅供观察/);
+""")
+
+
+def test_desk_parallel_versions_and_empty_sample_reload(tmp_path):
+    run(tmp_path,dict(plans=[]),r"""
+const code='sh600000',base=own,host=byId('own'),pending={};
+view='home';host.contains=()=>false;
+Object.assign(data,{marketDay:'2026-12-30',marketIndex:true,groups:{short:[code]}});
+openingMarket=()=>'行情';ownPages.home=()=>`简报 ${own.pulse?.id} 分时 ${desk.tape?.pulse}`;
+globalThis.fetch=url=>new Promise(resolve=>pending[url]=body=>resolve({ok:true,json:async()=>body}));
+const tick=()=>new Promise(setImmediate);
+const book=id=>({...base,pulse:id?{id,ranked:[]}:null});
+const tape=pulse=>({pulse,phase:'尾盘',samples:{[code]:'empty'}});
+(async()=>{
+  for(const first of ['/office','/book']){
+    own=undefined;desk.tape=null;desk.stale=false;
+    const loading=renderOwn();
+    pending[first](first==='/office'?tape('v2'):book('v1'));await tick();
+    assert.equal(desk.stale,false);assert.equal(desk.tape?.pulse,first==='/office'?'v2':undefined);
+    if(first==='/office') pending['/book'](book('v1'));else pending['/office'](tape('v2'));
+    await loading;await tick();assert.match(host.innerHTML,/已暂停问答.*重新读取/);
+    assert.equal(desk.tape,null);assert.doesNotMatch(host.innerHTML,/v1|v2/);
+  }
+  const retry=renderBook();pending['/office'](tape('v2'));await tick();assert.equal(desk.tape,null);
+  pending['/book'](book('v2'));await retry;await tick();assert.match(host.innerHTML,/简报 v2 分时 v2/);
+  const old=deskThread();old.turns.push({q:'旧问题'});old.topic='trend';old.draft='草稿';
+  const same=loadDeskTape();pending['/office'](tape('v2'));await same;assert.equal(deskThread(),old);
+  const change=loadDeskTape();pending['/office'](tape('v3'));await change;
+  await deskSend('追问');assert.equal(desk.stale,true);assert.equal(desk.threads.size,0);
+  own=book('v3');alignDeskTape(tape('v3'));assert.equal(deskThread().draft,'草稿');
+  assert.equal(deskThread().topic,'');assert.deepEqual(deskThread().turns,[]);
+  own=book(null);alignDeskTape(tape(undefined));assert.equal(desk.stale,false);
+})().catch(e=>{console.error(e);process.exit(1)});
+""")
+
+
 def review(tmp_path, receipt=None, trade=None, **plan):
     root = tmp_path/'ai_million'
     (root/'delivery').mkdir(parents=True, exist_ok=True)

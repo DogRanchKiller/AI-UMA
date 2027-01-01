@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
+import os
 import threading
 
 import pytest
@@ -19,6 +20,44 @@ def record_form(ledger, form, expected='已确认'):
                                            signature=preview['signature'])))
     assert reply['result'] == expected
     return preview
+
+
+def test_private_confirmation_keeps_million_and_personal_separate(tmp_path,monkeypatch):
+    monkeypatch.setenv('HOME' if os.name=='posix' else 'USERPROFILE',str(tmp_path))
+    key = tmp_path/'.config/uma-private/personal.key'
+    key.parent.mkdir(parents=True)
+    key.write_bytes(os.urandom(32))
+    key.chmod(0o600)
+    root = tmp_path/'state/data'
+    (root/'ai_million').mkdir(parents=True)
+    for flag in ('formal','independent','personal_book'):
+        (root.parent/(flag+'_enabled')).touch()
+    account = root/'ai_million/account.json'
+    sim = dict(cash=99000000,capital=100000000,positions={'sh603926':dict(qty=700)},days=[],pending=[],trades=[])
+    account.write_text(json.dumps(sim))
+    before = account.read_bytes()
+    ledger = st.Ledger(root,personal_data=root)
+    assert ledger.dispatch('{"op":"read"}')['state']=={'version':0}
+    with pytest.raises(ValueError,match='原件'):
+        ledger.dispatch(b'isolated statement',file=True)
+    with pytest.raises(ValueError,match='原件'):
+        ledger.dispatch(json.dumps(dict(op='preview',form=dict(OPEN,screenshot='isolated'))))
+    record_form(ledger,dict(OPEN,cash='15000',lots='603926 200 200 2000 10'))
+    form = dict(BUY,deal='isolated-fill')
+    preview = ledger.dispatch(json.dumps(dict(op='preview',form=form)))
+    req = dict(op='confirm',form=form,confirmed=True,signature=preview['signature'])
+    for change in (dict(confirmed=False),dict(form=dict(form,qty='200'))):
+        with pytest.raises(ValueError,match='核对'):
+            ledger.dispatch(json.dumps(dict(req,**change)))
+    assert len(wealth_book.load(root,'personal')[0])==1
+    assert ledger.dispatch(json.dumps(req))['version']==2
+    with pytest.raises(ValueError,match='核对'):
+        ledger.dispatch(json.dumps(req))
+    data = st.Ledger(root,personal_data=root).dispatch('{"op":"read"}')
+    assert (data['state']['cash'],data['state']['positions'],data['state']['sellable'])==(
+        1399500,{'sh603926':300},{'sh603926':200})
+    assert data['simulation']['positions']==sim['positions'] and account.read_bytes()==before
+    assert all(set(json.loads(page.read_bytes()))=={'private_v1'} for page in (root/'personal').glob('*.json'))
 
 
 @pytest.mark.parametrize('code', ['sh510300', 'sz159915', 'sh518880', 'sh513100', 'sh511010', 'sz123001'])

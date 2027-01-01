@@ -146,6 +146,8 @@ def notify(slot):
             version, report = wechat_brief.scheduled(state/'data',clock)
         except (OSError,ValueError,KeyError,TypeError) as exc:
             print(day,slot,'决策待核',type(exc).__name__,flush=True)
+            if slot=='2200':
+                version,report = wechat_brief._failure_report(state/'data',clock,'资料、时间或版本核验失败')
         return wechat_brief.send(pre,state/'data',clock,key,wechat_brief.SLOTS[slot],version,report,allowed)
     receipt = pre.WX/f'analysis-{key}.json'
     if pre.recorded(receipt):
@@ -164,7 +166,7 @@ def notify(slot):
     pre.deliver_notice(receipt,'ai-'+key,text,url,allowed)
 
 
-def market(data, office, day, dest, *, final_batch=False):
+def market(data, office, day, dest, *, final_batch=False, cutoff=None):
     from ashare import bars, brief
     folder = data/'daily'/day
     src = data/'brief'/f'{day}.json'
@@ -197,6 +199,15 @@ def market(data, office, day, dest, *, final_batch=False):
                   for key,entries in batch['groups'].items()}
     codes = sorted(set().union(*groups.values()))
     decision = json.loads(feed.read_bytes()) if feed.is_file() else {}
+    binding = {}
+    if cutoff and cutoff.strftime('%H%M') >= '2045':
+        from ashare import close_proof, finance_packet
+        scan = close_proof.final_scan(data,day,cutoff)
+        at = datetime.fromisoformat(scan['at'])
+        finance_packet.read(scan, at)
+        decision = finance_packet.closing_feed(day,at.replace(hour=20,minute=45,second=0,microsecond=0),at)
+        binding = close_proof.binding(data,day,scan,cutoff)
+        final_batch = True
     if decision and decision.get('day') != day:
         raise ValueError('决策日期不符')
     if final_batch:
@@ -236,7 +247,7 @@ def market(data, office, day, dest, *, final_batch=False):
         local.with_suffix('.tmp').replace(local)
     raw = json.dumps(detail,ensure_ascii=False,allow_nan=False,separators=(',',':'))
     payload = dict(marketDay=day,summary=rows,groups=groups,industryFallback=fallback,
-                   decisionUpdated=decision.get('updated'))
+                   decisionUpdated=decision.get('updated'), **binding)
     # 财富服务以 quoteVersion 热更新。同日简报仅调整分组时，K 线明细可能完全一致。
     digest = sha256(raw.encode())
     digest.update(json.dumps(payload,allow_nan=False).encode())
@@ -308,38 +319,56 @@ def archive(data, dest, day, stage, stamp, mode):
     print(day,stage,mode,'inputs',len(inputs),'gaps',len(result['gaps']),'issues',issues)
 
 
-def live(now, data, dest, office):
-    from ashare import finance_watch, wealth_feed
+def live(now, data, dest, office, *, sync=False):
+    from ashare import close_proof, finance_watch, paths, wealth_feed
     day = now.date().isoformat()
     hm = now.strftime('%H%M')
     due = [key for key,(start,_) in finance_watch.STAGES.items() if start<=hm]
     if not due:
         return
     stage = due[-1]
+    unified = paths.unified() and stage in ('close','final')
+    if sync and (not unified or not list((dest/day).glob(stage+'-*.json.gz'))):
+        raise ValueError('接续须有当日当档原始封存')
     done = dest/day/(stage+'.done')
+    print(now.isoformat(),stage,'接续' if sync else '开始',flush=True)
     with (office/'wealth.lock').open('a') as lock:
         try:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             print(now.isoformat(),stage,'财富任务执行中，本次跳过，完成以封存回执为准',flush=True)
             return
-        if done.is_file():
+        if done.is_file() and not sync:
             return
+        step = '核对封存'
         try:
             archive(data,dest,day,stage,now.isoformat(),'live')
             if stage in ('close','final'):
-                print('收盘行情',market(data,office,day,dest))
+                step = '核对同日简报'
+                if unified and not (data/'brief'/f'{day}.json').is_file():
+                    raise ValueError('缺当日收盘简报')
+                step = '同步行情'
+                print('收盘行情',market(data,office,day,dest,cutoff=now if unified else None,
+                                      final_batch=unified and stage=='final'),flush=True)
+            step = '核验财富输入'
             events = wealth_feed.inputs(office,dest)['events']
             if not events['gap'].startswith(f'{day} {stage} '):
                 raise ValueError('财富输入与本档不一致')
             if stage=='final':
-                print(wealth_feed.record_close(office,dest))
+                step = '收盘研究'
+                print(wealth_feed.record_close(office,dest,day=day if unified else None),flush=True)
                 if not (office/'close-research'/f'{day}.json').is_file():
                     raise ValueError('尚无当日收盘研究')
-            done.write_text(events['gap'])
-            print(now.isoformat(),stage,'已封存')
+            step = '核验完成标记'
+            end = datetime.now(now.tzinfo)
+            if unified and end.date()!=now.date():
+                raise ValueError('跨日停止恢复')
+            if not done.exists():
+                done.write_text(events['gap'],encoding='utf8')
+            digest, issues = close_proof.seal(dest/day,day,stage)
+            print(end.isoformat(),stage,'已完成',digest[:12],'待核项',issues,flush=True)
         except Exception as exc:
-            print('ALERT',now.isoformat(),stage,type(exc).__name__,flush=True)
+            print('ALERT',datetime.now(now.tzinfo).isoformat(),stage,step,type(exc).__name__,flush=True)
             raise
 
 
@@ -365,11 +394,13 @@ if __name__ == '__main__':
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
             print('财富行情',market(data,ROOT/'office',str(now.date()),data/'acceptance/wealth/W02/hongkong',
                                    final_batch=now.strftime('%H%M') >= '2138'))
-    elif mode == 'live':
+    elif mode in ('live','sync'):
         if exchange_calendar.is_session(now.date()) is not True:
             sys.exit(0)
         data = Path(os.environ['ASHARE_HOME'])/'data'
         dest = data/'acceptance/wealth/W02/hongkong'
-        live(now,data,dest,ROOT/'office')
+        if mode=='sync' and (data != ROOT/'state/data' or sys.argv[2:] != [str(now.date())]):
+            raise ValueError('只允许当日正式接续')
+        live(now,data,dest,ROOT/'office',sync=mode=='sync')
     else:
         raise ValueError(mode)

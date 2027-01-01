@@ -49,6 +49,10 @@ def research_jobs() -> bool:
     return not core_only() and private_jobs() and enabled('formal') and enabled('research_jobs')
 
 
+def unified() -> bool:
+    return core_only() and private_jobs() and all(enabled(k) for k in ('formal', 'independent', 'unified'))
+
+
 def day_dir(day) -> Path:
     return DAILY / str(day)
 

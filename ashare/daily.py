@@ -863,14 +863,44 @@ def write_factor_page(log) -> bool:
         return False
 
 
+def _record_close_brief(day, page):
+    """统一版按当日收盘原件归档，不依赖聚合页面打包成功。"""
+    today = date.today()
+    if day != str(today) or datetime.now().hour < 15 or reports_only.get():
+        raise ValueError('仅允许当天收盘后归档简报')
+    folder = paths.day_dir(day)
+    summary = json.loads((folder/'summary.json').read_bytes())
+    market = sources.saved_table(folder/'market.csv', require_date=True, log=log)
+    if (summary.get('day') != day or summary.get('partial_snapshot') or (folder/'rebuild_snapshot.pending').exists()
+            or market is None or not {'preclose','close','volume'} <= set(market)):
+        raise ValueError('收盘摘要或行情待核')
+    picks = _read_csv(folder/'picks.csv')
+    if picks is None:
+        raise ValueError('缺收盘名单')
+    _check_picks(picks, day, (paths.REPORTS/f'{day}.html').read_text('utf8'))
+    rows = picks.astype(object).where(picks.notna(), None).to_dict('records')
+    batch = brief.build(day, rows, summary, page)
+    if not batch['cover']['total'] or batch['cover']['total'] != summary.get('flow_total'):
+        raise ValueError('简报与同日有效行情覆盖不符')
+    brief.record(batch, market, _write_text, today)
+    log(f"{day} 正式简报已核，个股 {batch['cover']['total']}，名单 {len(rows)} 行")
+
+
 def write_stock_page(data, log, study=None) -> bool:
     try:
         from . import web_stock
         report = web_stock.build(data, study)
-        _write_text(web_stock.page(data, report=report), paths.REPORTS / '个股分析.html')
+        page = web_stock.page(data, report=report)
+        _write_text(page, paths.REPORTS / '个股分析.html')
     except Exception as exc:
         log(f'个股分析页更新失败：{type(exc).__name__}: {exc}')
         return False
+    if paths.unified() and not reports_only.get() and report['day'] == str(date.today()):
+        try:
+            _record_close_brief(report['day'], page)
+        except Exception as exc:
+            log(f'正式简报归档失败：{type(exc).__name__}: {exc}')
+            return False
     if paths.private_jobs():
         try:
             from . import dialogue
@@ -1087,7 +1117,7 @@ def write_local_live(data: dict, *, record=True) -> None:
             log(f'盘中计划核验缺档：{exc}')
             plans = dict(day=data['day'], issue='原计划或行情档无法读取')
         market = sources.saved_table(paths.day_dir(data['day']) / 'market.csv', require_date=True)
-        if record and market is not None and {'preclose', 'close', 'volume'} <= set(market) and datetime.now().hour >= 15:
+        if record and not paths.unified() and market is not None and {'preclose', 'close', 'volume'} <= set(market) and datetime.now().hour >= 15:
             try:
                 brief.record(data.get('brief'), market, _write_text, date.today())
             except (OSError, ValueError, KeyError, TypeError) as exc:

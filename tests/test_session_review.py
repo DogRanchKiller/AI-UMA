@@ -94,7 +94,8 @@ def test_replacement_and_suspend_stale_plan(root):
     write(inputs/'1012.json',day=DAY,at=at('10:12').isoformat(),notices={B:[dict(day=DAY,title='突发',url='公告')]})
     quote(root,'10:12',{A:10.1,B:10.1,C:10.1,D:10.1})
     event = sr.run(at('10:12'))
-    assert event['first']==C and event['ranked'][0]['origin']=='轮巡待研究'
+    assert event['first'] is None and event['change']['current'] is None
+    assert event['ranked'][0]['code']==C and event['ranked'][0]['origin']=='轮巡待研究'
     assert '新公告待核原文' in event['blocked'][B]
     monitor = million_jobs.monitor(None,at('10:12'),session=event)
     assert monitor['results']['10:12'][B]['decision']=='需重评'
@@ -142,3 +143,129 @@ def test_morning_collection(root,monkeypatch):
     for _ in range(2):
         sr.collect(at('08:05'))
     assert len(calls)==1 and sr.latest(root,at('08:30'))['research']=='缺资料'
+
+
+def market(root):
+    base = sr._base(root,at('08:05'))
+    base.update(formal=[A,B],ranked=[dict(code=c,low=980,high=1030,rank_sum=i) for i,c in enumerate((A,B),1)],
+                plans={c:dict(action='加仓' if c==D else '买入',low=980,high=1030) for c in (A,B,D)},
+                plan='已有预案')
+    return base
+
+
+def review(root, base, hm, previous=None):
+    clock = at(hm)
+    inputs = sr._inputs(root/'session-review'/DAY,clock)
+    return sr.evaluate(base,inputs,previous or {},clock)
+
+
+def test_qualified_only_zero_is_observed_and_expiry_is_per_batch(root):
+    base = market(root)
+    folder = root/'session-review'/DAY/'inputs'
+    write(folder/'1010.json',day=DAY,at=at('10:10').isoformat(),
+          flow={A:[10,5000,0],B:[10,5000,None],C:[10.2,5000,500],D:[10,5000,100]})
+    write(root/'minute'/DAY/'plan.json',day=DAY,codes=[A,B,D])
+    for hm in ('10:10','10:15','10:16'):
+        quote(root,hm,{A:10,B:10,C:10.2,D:10})
+        key=hm.replace(':','')+'.json'
+        raw=json.loads((root/'minute'/DAY/'slots'/key).read_bytes())
+        write(root/'minute'/DAY/'radar'/key,day=DAY,minute=hm,source='腾讯',rows={C:raw['rows'][C]})
+        row = review(root,base,hm)
+        assert row['layers']['slots']['quoted']==3 and row['layers']['radar']['quoted']==1
+        if hm=='10:16':
+            assert row['flow_status']=='已过期' and row['first'] is None and row['flow_count']==0
+            assert row['watch'][A]['net'] is None and A in row['blocked']
+        else:
+            assert row['first']==A and row['flow_zero']==row['layers']['focus']['zero']==1
+            assert row['watch'][A]['net']==0 and row['watch'][B]['net'] is None
+            assert row['layers']['held']['comparable']==1 and row['holdings'][D]['action']=='继续跟踪'
+            assert '新增仓位缺正式候选资格' in row['blocked'][D]
+            assert row['ranked'][1]['code']==C and not row['ranked'][1]['qualified']
+    base['formal']=[]
+    assert review(root,base,'10:10')['first'] is None
+
+
+def test_cross_tier_conflict_and_unavailable_funds_do_not_promote(root):
+    base = market(root)
+    folder = root/'session-review'/DAY/'inputs'
+    quote(root,'10:10',{A:10,B:10,D:10})
+    path = root/'minute'/DAY/'slots/1010.json'
+    rows = json.loads(path.read_bytes())['rows']
+    write(root/'minute'/DAY/'radar/1010.json',day=DAY,minute='10:10',source='腾讯',
+          rows={A:dict(rows[A],price=10.1),C:rows[B]})
+    write(folder/'1010.json',day=DAY,at=at('10:10').isoformat(),flow={A:[10,5000,1],B:[10,5040,5010],D:[10,5000,0]})
+    row=review(root,base,'10:10')
+    assert row['first'] is None and row['flow_count']==1
+    assert row['blocked'][A]==['报价冲突'] and row['blocked'][B]==['资金与行情价额冲突']
+    assert row['layers']['focus']['quote_conflicts']==row['layers']['focus']['flow_issues']==1
+    quote(root,'10:11',{A:10,B:10,D:10})
+    write(folder/'1011.json',day=DAY,at=at('10:11').isoformat(),flow_source='东财',flow={A:[10,5000,200]})
+    row=review(root,base,'10:11')
+    assert row['flow_status']=='资金口径不符' and not row['flow_count'] and not row['first']
+    write(folder/'1012.json',day=DAY,at=at('10:13').isoformat(),flow={A:[10,5000,200]})
+    quote(root,'10:12',{A:10})
+    assert '1012' not in review(root,base,'10:12')['refs']
+
+
+def test_auction_drop_replacement_and_return_requires_recheck(root):
+    import os
+    base = market(root)
+    folder=root/'session-review'/DAY/'inputs'
+    row=review(root,base,'08:05')
+    assert row['first']==A
+    for hm,bid in [('09:19',10.2),('09:20',10.0),('09:25',10.2)]:
+        write(folder/(hm.replace(':','')+'.json'),day=DAY,at=at(hm).isoformat(),requested=[A,B,C],
+              books={c:dict(time=hm+(':59' if c==C else ':05'),bid=[[bid if c==A else 10,10]],ask=[[10,10]],imbalance=0)
+                     for c in (A,B,C)})
+        row=review(root,base,hm,row)
+        assert row['layers']['auction']['quoted']==2 and row['layers']['auction']['expected']==3
+        assert row['first']==(A if hm=='09:19' else B)
+        if hm=='09:20':
+            assert row['change']['reason']=='竞价买一回落'
+    file=root/'daily'/DAY/'auction.csv'
+    file.parent.mkdir(parents=True)
+    file.write_text(f'code,name,pct,close,amount\n{A},天融信,2,10.2,1000\n{B},启明星辰,1,10.1,2000\n',encoding='utf8')
+    os.utime(file,(at('09:27').timestamp(),)*2)
+    assert review(root,base,'09:26',row)['first'] is None
+    row=review(root,base,'09:27',row)
+    assert row['first']==B and '二次复核' in str(row['blocked'][A])
+    for hm,price in [('09:40',9.7),('09:41',10.1)]:
+        quote(root,hm,{A:10.2,B:price})
+        write(folder/(hm.replace(':','')+'.json'),day=DAY,at=at(hm).isoformat(),flow={A:[10.2,5000,300],B:[price,5000,100]})
+        row=review(root,base,hm,row)
+        assert row['first'] is None
+    assert all('二次复核' in str(row['blocked'][c]) for c in (A,B))
+
+
+def test_noon_original_and_afternoon_tail_replacement(root):
+    import hashlib
+    from ashare import sources
+    base=market(root)
+    base['plans'][D]['action']='减仓'
+    folder=root/'session-review'/DAY/'inputs'
+    daily=root/'daily'/DAY
+    daily.mkdir(parents=True)
+    quote(root,'11:30',{A:10,B:10,D:10})
+    csv=daily/'midday.csv'
+    csv.write_text(f'code,name,pct,amount,net_main\n{A},天融信,0,5000,100\n{B},启明星辰,0,5000,200\n',encoding='utf8')
+    digest=hashlib.sha256(csv.read_bytes()).hexdigest()
+    (daily/'midday.sha256').write_text(DAY+' '+digest)
+    (daily/'midday_source.txt').write_text(sources.SINA_SOURCE,encoding='utf8')
+    write(daily/'midday.receipt.json',received=at('11:36').isoformat(),sha256=digest,source=sources.SINA_SOURCE)
+    assert review(root,base,'11:35')['first'] is None
+    write(folder/'1136.json',day=DAY,at=at('11:36').isoformat(),noon=sr._noon(daily,at('11:36')))
+    write(daily/'midday.receipt.json',received=at('12:15').isoformat(),sha256=digest,source=sources.SINA_SOURCE)
+    row=review(root,base,'11:36')
+    assert row['first']==B and row['flow_count']==2 and row['refs']['midday']==digest
+    assert row['holdings'][D]['action']=='核对原减仓条件' and D not in row['blocked']
+    quote(root,'13:00',{A:10,B:10})
+    row=review(root,base,'13:00',row)
+    assert not row['first'] and not row['flow_count']
+    for hm,a,b,lead in [('13:10',300,100,A),('14:25',-100,200,B),('14:45',100,100,None)]:
+        quote(root,hm,{A:10,B:10})
+        write(folder/(hm.replace(':','')+'.json'),day=DAY,at=at(hm).isoformat(),flow={A:[10,5000,a],B:[10,5000,b]})
+        row=review(root,base,hm,row)
+        assert row['first']==lead
+        if hm=='14:25':
+            assert row['phase']=='尾盘' and row['change']['reason']=='资金由正转负'
+    assert row['change']['reason']=='首位并列'
